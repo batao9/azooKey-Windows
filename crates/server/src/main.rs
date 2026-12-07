@@ -3,7 +3,19 @@
 use azookey_server::{CompositionOwner, PipeClient, TonicNamedPipeServer};
 use tonic::{transport::Server, Request, Response, Status};
 use tonic_reflection::server::Builder as ReflectionBuilder;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS};
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::{
+            Memory::{
+                CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE,
+                MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+            },
+            Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS},
+        },
+    },
+};
 
 use shared::proto::azookey_service_server::{AzookeyService, AzookeyServiceServer};
 use shared::proto::{
@@ -20,14 +32,17 @@ use shared::{server_pipe_path, AppConfig};
 
 use std::{
     backtrace::Backtrace,
+    borrow::Cow,
+    cell::Cell,
     collections::HashSet,
     ffi::{c_char, c_int, c_void, CStr, CString, OsStr},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
+    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -54,7 +69,9 @@ const MAX_RECONVERSION_SURFACE_COUNT: usize = 128;
 const MAX_RECONVERSION_READINGS: usize = 4;
 const MAX_RECONVERSION_SUGGESTIONS: usize = 100;
 
+const SERVER_CRASH_TRACE_SLOT_BYTES: usize = 4096;
 static SERVER_LOG_WORKER: OnceLock<ServerLogWorker> = OnceLock::new();
+static SERVER_CRASH_TRACE_SINK: OnceLock<Mutex<ServerCrashTraceSink>> = OnceLock::new();
 static SERVER_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static SERVER_PERFORMANCE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static SERVER_LOG_LEVEL: AtomicU8 = AtomicU8::new(ServerLogLevel::Warn as u8);
@@ -733,6 +750,7 @@ fn configure_server_logging(config: &AppConfig) -> Option<LogPaths> {
     let level = server_log_level_from_str(&config.debug.server_log_level);
     SERVER_LOG_LEVEL.store(level as u8, Ordering::Relaxed);
     SERVER_CRASH_TRACE_ENABLED.store(config.debug.server_crash_trace_enabled, Ordering::Relaxed);
+    reset_server_crash_trace_sink();
 
     let paths = config.debug.server_log_enabled.then(|| LogPaths {
         server_log: resolve_log_path(SERVER_LOG_FILE_NAME),
@@ -795,20 +813,251 @@ fn crash_trace_enabled() -> bool {
     SERVER_CRASH_TRACE_ENABLED.load(Ordering::Relaxed)
 }
 
-fn json_escape(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
+fn json_escape_into(out: &mut Vec<u8>, value: &str, max_bytes: Option<usize>) {
+    let limit = max_bytes.unwrap_or(usize::MAX);
+    let mut written = 0usize;
+    let mut encoded = [0u8; 4];
     for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push(' '),
-            ch => escaped.push(ch),
+        let slice: &[u8] = match ch {
+            '"' => b"\\\"",
+            '\\' => b"\\\\",
+            '\n' => b"\\n",
+            '\r' => b"\\r",
+            '\t' => b"\\t",
+            ch if ch.is_control() => b" ",
+            ch => ch.encode_utf8(&mut encoded).as_bytes(),
+        };
+        if written.saturating_add(slice.len()) > limit {
+            break;
+        }
+        out.extend_from_slice(slice);
+        written += slice.len();
+    }
+}
+
+struct CrashTraceFields<'a> {
+    component: &'a str,
+    operation: &'a str,
+    stage: &'a str,
+    state: &'a str,
+    details: &'a str,
+}
+
+fn format_crash_trace_json(
+    out: &mut Vec<u8>,
+    max_bytes: Option<usize>,
+    timestamp_ms: u128,
+    process_id: u32,
+    fields: &CrashTraceFields<'_>,
+) {
+    const DETAILS_SUFFIX: &[u8] = b"\"\n}\n";
+    out.clear();
+    let _ = write!(
+        out,
+        "{{\n  \"timestamp_ms\": {timestamp_ms},\n  \"process_id\": {process_id},\n  \"component\": \""
+    );
+    json_escape_into(out, fields.component, None);
+    out.extend_from_slice(b"\",\n  \"operation\": \"");
+    json_escape_into(out, fields.operation, None);
+    out.extend_from_slice(b"\",\n  \"stage\": \"");
+    json_escape_into(out, fields.stage, None);
+    out.extend_from_slice(b"\",\n  \"state\": \"");
+    json_escape_into(out, fields.state, None);
+    out.extend_from_slice(b"\",\n  \"details\": \"");
+    let details_budget = max_bytes.map(|limit| {
+        limit
+            .saturating_sub(out.len())
+            .saturating_sub(DETAILS_SUFFIX.len())
+    });
+    json_escape_into(out, fields.details, details_budget);
+    out.extend_from_slice(DETAILS_SUFFIX);
+}
+
+struct MappedCrashTrace {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    mapping: HANDLE,
+    _file: File,
+    len: usize,
+    last_written_len: usize,
+}
+
+unsafe impl Send for MappedCrashTrace {}
+
+impl MappedCrashTrace {
+    fn open(path: &Path, len: usize) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.set_len(len as u64)?;
+
+        let mapping = unsafe {
+            CreateFileMappingW(
+                HANDLE(file.as_raw_handle()),
+                None,
+                PAGE_READWRITE,
+                0,
+                u32::try_from(len).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "crash trace slot exceeds u32",
+                    )
+                })?,
+                PCWSTR::null(),
+            )
+            .map_err(|error| std::io::Error::other(format!("CreateFileMappingW failed: {error}")))?
+        };
+
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, len) };
+        if view.Value.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return Err(error);
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts_mut(view.Value.cast::<u8>(), len) };
+        if len > 0 {
+            slice[..len - 1].fill(b' ');
+            slice[len - 1] = b'\n';
+        }
+
+        Ok(Self {
+            view,
+            mapping,
+            _file: file,
+            len,
+            last_written_len: 0,
+        })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        if self.len == 0 {
+            return;
+        }
+        let writable = self.len.saturating_sub(1);
+        let copy_len = bytes.len().min(writable);
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(self.view.Value.cast::<u8>(), self.len) };
+        slice[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        if copy_len < self.last_written_len {
+            slice[copy_len..self.last_written_len].fill(b' ');
+        }
+        slice[self.len - 1] = b'\n';
+        self.last_written_len = copy_len;
+    }
+}
+
+impl Drop for MappedCrashTrace {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.mapping);
         }
     }
-    escaped
+}
+
+thread_local! {
+    static IN_CRASH_TRACE_WRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CrashTraceReentrancyGuard;
+
+impl CrashTraceReentrancyGuard {
+    fn try_enter() -> Option<Self> {
+        IN_CRASH_TRACE_WRITE.with(|active| {
+            if active.replace(true) {
+                None
+            } else {
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for CrashTraceReentrancyGuard {
+    fn drop(&mut self) {
+        IN_CRASH_TRACE_WRITE.with(|active| active.set(false));
+    }
+}
+
+#[derive(Default)]
+struct ServerCrashTraceSink {
+    mapped: Option<MappedCrashTrace>,
+    open_failed: bool,
+    buffer: Vec<u8>,
+}
+
+impl ServerCrashTraceSink {
+    fn write_formatted(&mut self, fields: &CrashTraceFields<'_>) {
+        format_crash_trace_json(
+            &mut self.buffer,
+            Some(SERVER_CRASH_TRACE_SLOT_BYTES - 1),
+            now_timestamp_millis(),
+            std::process::id(),
+            fields,
+        );
+        if let Some(mapped) = self.mapped.as_mut() {
+            mapped.write_bytes(&self.buffer);
+        }
+    }
+
+    fn write_to_path(&mut self, path: &Path, fields: &CrashTraceFields<'_>) -> std::io::Result<()> {
+        if self.mapped.is_none() {
+            if self.open_failed {
+                return Err(std::io::Error::other("crash trace mapping unavailable"));
+            }
+            match MappedCrashTrace::open(path, SERVER_CRASH_TRACE_SLOT_BYTES) {
+                Ok(mapped) => self.mapped = Some(mapped),
+                Err(error) => {
+                    self.open_failed = true;
+                    return Err(error);
+                }
+            }
+        }
+        self.write_formatted(fields);
+        Ok(())
+    }
+
+    fn write_or_open<F>(&mut self, resolve_path: F, fields: &CrashTraceFields<'_>)
+    where
+        F: FnOnce() -> PathBuf,
+    {
+        if self.mapped.is_some() {
+            self.write_formatted(fields);
+            return;
+        }
+        if self.open_failed {
+            return;
+        }
+        let path = resolve_path();
+        if let Err(error) = self.write_to_path(&path, fields) {
+            eprintln!("Failed to map server crash trace: {error}");
+        }
+    }
+
+    fn reset(&mut self) {
+        self.mapped = None;
+        self.open_failed = false;
+    }
+}
+
+fn server_crash_trace_sink() -> &'static Mutex<ServerCrashTraceSink> {
+    SERVER_CRASH_TRACE_SINK.get_or_init(|| Mutex::new(ServerCrashTraceSink::default()))
+}
+
+fn reset_server_crash_trace_sink() {
+    if let Some(sink) = SERVER_CRASH_TRACE_SINK.get() {
+        let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.reset();
+    }
 }
 
 fn compact_trace_for_log(trace: &str) -> String {
@@ -912,29 +1161,24 @@ fn write_crash_trace_file(
         }
     }
 
-    let trace = format!(
-        concat!(
-            "{{\n",
-            "  \"timestamp_ms\": {},\n",
-            "  \"process_id\": {},\n",
-            "  \"component\": \"{}\",\n",
-            "  \"operation\": \"{}\",\n",
-            "  \"stage\": \"{}\",\n",
-            "  \"state\": \"{}\",\n",
-            "  \"details\": \"{}\"\n",
-            "}}\n"
-        ),
+    let fields = CrashTraceFields {
+        component,
+        operation,
+        stage,
+        state,
+        details,
+    };
+    let mut trace = Vec::with_capacity(512);
+    format_crash_trace_json(
+        &mut trace,
+        None,
         now_timestamp_millis(),
         std::process::id(),
-        json_escape(component),
-        json_escape(operation),
-        json_escape(stage),
-        json_escape(state),
-        json_escape(details),
+        &fields,
     );
 
     match File::create(path).and_then(|mut file| {
-        file.write_all(trace.as_bytes())?;
+        file.write_all(&trace)?;
         file.flush()
     }) {
         Ok(()) => {}
@@ -949,14 +1193,28 @@ fn write_server_crash_trace(
     state: &str,
     details: &str,
 ) {
-    write_crash_trace_file(
-        SERVER_CRASH_TRACE_FILE_NAME,
+    if !crash_trace_enabled() {
+        return;
+    }
+    let Some(_reentrancy_guard) = CrashTraceReentrancyGuard::try_enter() else {
+        return;
+    };
+
+    let fields = CrashTraceFields {
         component,
         operation,
         stage,
         state,
         details,
-    );
+    };
+    let mut sink = server_crash_trace_sink()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !crash_trace_enabled() {
+        sink.reset();
+        return;
+    }
+    sink.write_or_open(|| resolve_log_path(SERVER_CRASH_TRACE_FILE_NAME), &fields);
 }
 
 fn sanitize_performance_field(value: &str) -> String {
@@ -995,25 +1253,40 @@ fn log_performance_event(
     send_server_log_command(ServerLogCommand::WritePerformance(line));
 }
 
-fn optional_cstr_lossy(ptr: *const c_char) -> String {
+fn optional_cstr_cow<'a>(ptr: *const c_char) -> Cow<'a, str> {
     if ptr.is_null() {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
-    unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned()
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy()
+}
+
+fn server_log_level_from_bytes(bytes: &[u8]) -> ServerLogLevel {
+    if bytes.eq_ignore_ascii_case(b"OFF") {
+        ServerLogLevel::Off
+    } else if bytes.eq_ignore_ascii_case(b"ERROR") {
+        ServerLogLevel::Error
+    } else if bytes.eq_ignore_ascii_case(b"WARN") || bytes.eq_ignore_ascii_case(b"WARNING") {
+        ServerLogLevel::Warn
+    } else if bytes.eq_ignore_ascii_case(b"INFO") {
+        ServerLogLevel::Info
+    } else if bytes.eq_ignore_ascii_case(b"DEBUG") {
+        ServerLogLevel::Debug
+    } else {
+        ServerLogLevel::Warn
+    }
 }
 
 fn server_log_level_from_str(level: &str) -> ServerLogLevel {
-    match level.to_ascii_uppercase().as_str() {
-        "OFF" => ServerLogLevel::Off,
-        "ERROR" => ServerLogLevel::Error,
-        "WARN" | "WARNING" => ServerLogLevel::Warn,
-        "INFO" => ServerLogLevel::Info,
-        "DEBUG" => ServerLogLevel::Debug,
-        _ => ServerLogLevel::Warn,
+    server_log_level_from_bytes(level.as_bytes())
+}
+
+fn server_log_level_from_cstr(level: *const c_char) -> ServerLogLevel {
+    if level.is_null() {
+        return ServerLogLevel::Warn;
     }
+
+    server_log_level_from_bytes(unsafe { CStr::from_ptr(level) }.to_bytes())
 }
 
 #[no_mangle]
@@ -1023,7 +1296,11 @@ pub extern "C" fn AzookeyServerLogEnabled() -> bool {
 
 #[no_mangle]
 pub extern "C" fn AzookeyServerLogLevelEnabled(level: *const c_char) -> bool {
-    should_log(server_log_level_from_str(&optional_cstr_lossy(level)))
+    if !SERVER_LOG_ENABLED.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    should_log(server_log_level_from_cstr(level))
 }
 
 #[no_mangle]
@@ -1033,12 +1310,16 @@ pub extern "C" fn AzookeyServerPerformanceLogEnabled() -> bool {
 
 #[no_mangle]
 pub extern "C" fn AzookeyServerLogFromSwift(level: *const c_char, message: *const c_char) {
-    let level = server_log_level_from_str(&optional_cstr_lossy(level));
+    if !SERVER_LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let level = server_log_level_from_cstr(level);
     if !should_log(level) {
         return;
     }
 
-    let message = optional_cstr_lossy(message);
+    let message = optional_cstr_cow(message);
     log_event_with_component(Some("SWIFT"), level, &message);
 }
 
@@ -1057,10 +1338,10 @@ pub extern "C" fn AzookeyServerPerformanceLogFromSwift(
     log_performance_event(
         request_id,
         "swift",
-        &optional_cstr_lossy(operation),
-        &optional_cstr_lossy(stage),
+        &optional_cstr_cow(operation),
+        &optional_cstr_cow(stage),
         elapsed_ms as u128,
-        &optional_cstr_lossy(details),
+        &optional_cstr_cow(details),
     );
 }
 
@@ -1081,12 +1362,16 @@ pub extern "C" fn AzookeyServerCrashTraceFromSwift(
     state: *const c_char,
     details: *const c_char,
 ) {
+    if !crash_trace_enabled() {
+        return;
+    }
+
     write_server_crash_trace(
         "swift",
-        &optional_cstr_lossy(operation),
-        &optional_cstr_lossy(stage),
-        &optional_cstr_lossy(state),
-        &optional_cstr_lossy(details),
+        &optional_cstr_cow(operation),
+        &optional_cstr_cow(stage),
+        &optional_cstr_cow(state),
+        &optional_cstr_cow(details),
     );
 }
 
@@ -3346,5 +3631,219 @@ mod path_tests {
 
         assert_eq!(path, Path::new("/users/test/temp/Azookey/logs/server.log"));
         assert!(!path.starts_with(install_directory));
+    }
+
+    #[test]
+    fn crash_trace_sink_overwrites_in_place_as_valid_json_without_stale_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("logs").join("server-crash-trace.json");
+        let mut sink = super::ServerCrashTraceSink::default();
+
+        sink.write_to_path(
+            &path,
+            &super::CrashTraceFields {
+                component: "swift",
+                operation: "GetComposedText",
+                stage: "requestCandidates",
+                state: "begin",
+                details: &"long_detail=1234567890;".repeat(20),
+            },
+        )
+        .expect("begin trace write should succeed");
+
+        let begin_text = std::fs::read_to_string(&path).expect("begin trace should be readable");
+        assert_eq!(begin_text.len(), super::SERVER_CRASH_TRACE_SLOT_BYTES);
+        assert!(super::crash_trace_is_in_progress(&begin_text));
+        let begin_json: serde_json::Value =
+            serde_json::from_str(&begin_text).expect("begin trace must be valid JSON");
+        assert_eq!(begin_json["state"], "begin");
+
+        sink.write_to_path(
+            &path,
+            &super::CrashTraceFields {
+                component: "swift",
+                operation: "GetComposedText",
+                stage: "requestCandidates",
+                state: "completed",
+                details: "ok",
+            },
+        )
+        .expect("completed trace write should succeed");
+
+        let completed_text =
+            std::fs::read_to_string(&path).expect("completed trace should be readable");
+        assert_eq!(completed_text.len(), super::SERVER_CRASH_TRACE_SLOT_BYTES);
+        assert!(!super::crash_trace_is_in_progress(&completed_text));
+        let completed_json: serde_json::Value =
+            serde_json::from_str(&completed_text).expect("completed trace must be valid JSON");
+        assert_eq!(completed_json["state"], "completed");
+        assert_eq!(completed_json["details"], "ok");
+
+        sink.reset();
+    }
+
+    #[test]
+    fn crash_trace_sink_truncates_oversized_details_to_valid_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("server-crash-trace.json");
+        let mut sink = super::ServerCrashTraceSink::default();
+        let oversized = "あ\"".repeat(2000);
+
+        sink.write_to_path(
+            &path,
+            &super::CrashTraceFields {
+                component: "swift",
+                operation: "GetComposedText",
+                stage: "requestCandidates",
+                state: "begin",
+                details: &oversized,
+            },
+        )
+        .expect("oversized trace write should succeed");
+
+        let text = std::fs::read_to_string(&path).expect("trace should be readable");
+        assert_eq!(text.len(), super::SERVER_CRASH_TRACE_SLOT_BYTES);
+        assert!(super::crash_trace_is_in_progress(&text));
+        let json: serde_json::Value =
+            serde_json::from_str(&text).expect("truncated trace must remain valid JSON");
+        assert_eq!(json["state"], "begin");
+        assert!(json["details"].as_str().is_some_and(|s| !s.is_empty()));
+
+        sink.reset();
+    }
+
+    #[test]
+    fn server_log_level_from_bytes_matches_all_levels_case_insensitively() {
+        use super::{server_log_level_from_bytes, ServerLogLevel};
+
+        assert_eq!(server_log_level_from_bytes(b"off"), ServerLogLevel::Off);
+        assert_eq!(server_log_level_from_bytes(b"ERROR"), ServerLogLevel::Error);
+        assert_eq!(server_log_level_from_bytes(b"warn"), ServerLogLevel::Warn);
+        assert_eq!(
+            server_log_level_from_bytes(b"WARNING"),
+            ServerLogLevel::Warn
+        );
+        assert_eq!(server_log_level_from_bytes(b"Info"), ServerLogLevel::Info);
+        assert_eq!(server_log_level_from_bytes(b"debug"), ServerLogLevel::Debug);
+        assert_eq!(server_log_level_from_bytes(b""), ServerLogLevel::Warn);
+    }
+
+    #[test]
+    fn crash_trace_sink_handles_concurrent_writers_and_poisoned_mutex_recovery() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = Arc::new(dir.path().join("server-crash-trace.json"));
+        let sink = Arc::new(Mutex::new(super::ServerCrashTraceSink::default()));
+
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let sink = Arc::clone(&sink);
+            let path = Arc::clone(&path);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..25 {
+                    let details = format!("worker={worker};iter={iter}");
+                    let fields = super::CrashTraceFields {
+                        component: "swift",
+                        operation: if worker % 2 == 0 {
+                            "GetComposedText"
+                        } else {
+                            "Warmup"
+                        },
+                        stage: "requestCandidates",
+                        state: if iter % 2 == 0 { "begin" } else { "completed" },
+                        details: &details,
+                    };
+                    let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.write_or_open(|| (*path).clone(), &fields);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker should not panic");
+        }
+
+        // Simulate a poisoned mutex while the crash trace file is mapped.
+        let sink_for_panic = Arc::clone(&sink);
+        let _ = std::thread::spawn(move || {
+            let _guard = sink_for_panic.lock().unwrap();
+            panic!("simulated crash inside sink lock");
+        })
+        .join();
+        assert!(sink.is_poisoned());
+
+        {
+            let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.write_or_open(
+                || (*path).clone(),
+                &super::CrashTraceFields {
+                    component: "rust",
+                    operation: "panic",
+                    stage: "panic_hook",
+                    state: "error",
+                    details: "recovered",
+                },
+            );
+        }
+
+        let text = std::fs::read_to_string(&*path).expect("trace should be readable");
+        let json: serde_json::Value =
+            serde_json::from_str(&text).expect("final trace must be valid JSON");
+        assert_eq!(json["state"], "error");
+        assert_eq!(json["details"], "recovered");
+
+        sink.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset();
+    }
+
+    #[test]
+    fn crash_trace_sink_latches_open_failure_until_reset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Using an existing directory path as the trace file path forces OpenOptions to fail.
+        let bad_path = dir.path().join("as_dir");
+        std::fs::create_dir(&bad_path).expect("create dir");
+        let mut sink = super::ServerCrashTraceSink::default();
+        let fields = super::CrashTraceFields {
+            component: "swift",
+            operation: "GetComposedText",
+            stage: "requestCandidates",
+            state: "begin",
+            details: "test",
+        };
+
+        let mut resolve_calls = 0usize;
+        sink.write_or_open(
+            || {
+                resolve_calls += 1;
+                bad_path.clone()
+            },
+            &fields,
+        );
+        sink.write_or_open(
+            || {
+                resolve_calls += 1;
+                bad_path.clone()
+            },
+            &fields,
+        );
+        assert_eq!(
+            resolve_calls, 1,
+            "latched open failure must skip repeated hot-path retries"
+        );
+
+        sink.reset();
+        let good_path = dir.path().join("server-crash-trace.json");
+        sink.write_or_open(
+            || {
+                resolve_calls += 1;
+                good_path.clone()
+            },
+            &fields,
+        );
+        assert_eq!(resolve_calls, 2);
+        let text = std::fs::read_to_string(&good_path).expect("trace after reset should succeed");
+        assert!(super::crash_trace_is_in_progress(&text));
+        sink.reset();
     }
 }
