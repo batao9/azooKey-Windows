@@ -2480,30 +2480,153 @@ func cursorPrefixBoundaryFirstClauseResults(
     zenzaiFirstClauseResults.isEmpty ? mergedFirstClauseResults : zenzaiFirstClauseResults
 }
 
-@MainActor private func requestNormalNBestSupplementCandidates(
+private let normalNBestSupplementQueue = DispatchQueue(
+    label: "azookey.server.normal-nbest-supplement",
+    qos: .userInteractive
+)
+
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private final class NormalNBestSupplementResultSlot: @unchecked Sendable {
+    var result: ConversionResult?
+    var elapsedMs: Int = 0
+}
+
+struct SupplementLearningSyncKey: Equatable {
+    let primaryConverterId: ObjectIdentifier
+    let supplementConverterId: ObjectIdentifier
+    let learningType: LearningType
+    let maxMemoryCount: Int
+    let memoryDirectoryURL: URL?
+}
+
+@MainActor var lastSupplementLearningSyncKey: SupplementLearningSyncKey?
+@MainActor var parallelNormalNBestSupplementDispatchCount = 0
+@MainActor var skippedRedundantExactClauseCount = 0
+@MainActor var exactClauseSupplementConverterUseCount = 0
+
+@MainActor private func canRunNormalNBestSupplementInParallel(
+    normalOptions: ConvertRequestOptions
+) -> (canParallelize: Bool, syncKey: SupplementLearningSyncKey) {
+    let syncKey = SupplementLearningSyncKey(
+        primaryConverterId: ObjectIdentifier(converter),
+        supplementConverterId: ObjectIdentifier(normalNBestSupplementConverter),
+        learningType: normalOptions.learningType,
+        maxMemoryCount: normalOptions.maxMemoryCount,
+        memoryDirectoryURL: normalOptions.memoryDirectoryURL
+    )
+    guard converter !== normalNBestSupplementConverter else {
+        return (false, syncKey)
+    }
+    if normalOptions.learningType == .nothing {
+        return (true, syncKey)
+    }
+    return (lastSupplementLearningSyncKey == syncKey, syncKey)
+}
+
+@MainActor private func requestCandidatesWithOptionalNormalNBestSupplement(
     inputData: ComposingText,
     options: ConvertRequestOptions,
+    useZenzai: Bool,
+    preferNormalNBestSupplementConverterWhenNotZenzai: Bool = false,
     operation: String,
+    supplementOperation: String,
     diagnosticDetails: String
-) -> ConversionResult {
+) -> (primary: ConversionResult, normalNBest: ConversionResult?, primaryElapsedMs: Int) {
+    guard useZenzai else {
+        let useSupplementConverter = preferNormalNBestSupplementConverterWhenNotZenzai
+            && converter !== normalNBestSupplementConverter
+        let targetConverter = useSupplementConverter ? normalNBestSupplementConverter : converter
+        if useSupplementConverter {
+            exactClauseSupplementConverterUseCount += 1
+        }
+        if options.learningType == .nothing {
+            lastSupplementLearningSyncKey = nil
+        } else if let lastSync = lastSupplementLearningSyncKey,
+           lastSync.primaryConverterId != ObjectIdentifier(converter)
+            || lastSync.supplementConverterId != ObjectIdentifier(normalNBestSupplementConverter)
+            || lastSync.learningType != options.learningType
+            || lastSync.maxMemoryCount != options.maxMemoryCount
+            || lastSync.memoryDirectoryURL != options.memoryDirectoryURL
+        {
+            lastSupplementLearningSyncKey = nil
+        }
+        let requestStart = performanceNow()
+        let converted = targetConverter.requestCandidates(inputData, options: options)
+        let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+        return (converted, nil, requestMs)
+    }
+
     var normalOptions = options
     normalOptions.zenzaiMode = .off
 
-    let requestStart = performanceNow()
-    let converted = normalNBestSupplementConverter.requestCandidates(inputData, options: normalOptions)
-    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+    let (canParallelize, syncKey) = canRunNormalNBestSupplementInParallel(normalOptions: normalOptions)
+    let normalNBestConverted: ConversionResult
+    let supplementMs: Int
+    let converted: ConversionResult
+    let requestMs: Int
+
+    if canParallelize {
+        if normalOptions.learningType == .nothing {
+            lastSupplementLearningSyncKey = nil
+        }
+        parallelNormalNBestSupplementDispatchCount += 1
+        let supplementBox = UncheckedSendableBox(value: normalNBestSupplementConverter)
+        let inputBox = UncheckedSendableBox(value: inputData)
+        let optionsBox = UncheckedSendableBox(value: normalOptions)
+        let slot = NormalNBestSupplementResultSlot()
+        let semaphore = DispatchSemaphore(value: 0)
+
+        normalNBestSupplementQueue.async {
+            let supplementStart = performanceNow()
+            slot.result = supplementBox.value.requestCandidates(
+                inputBox.value,
+                options: optionsBox.value
+            )
+            slot.elapsedMs = elapsedPerformanceMilliseconds(since: supplementStart)
+            semaphore.signal()
+        }
+
+        let requestStart = performanceNow()
+        converted = converter.requestCandidates(inputData, options: options)
+        requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+
+        semaphore.wait()
+        normalNBestConverted = slot.result!
+        supplementMs = slot.elapsedMs
+    } else {
+        let requestStart = performanceNow()
+        converted = converter.requestCandidates(inputData, options: options)
+        requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+
+        let supplementStart = performanceNow()
+        normalNBestConverted = normalNBestSupplementConverter.requestCandidates(
+            inputData,
+            options: normalOptions
+        )
+        supplementMs = elapsedPerformanceMilliseconds(since: supplementStart)
+
+        if converter !== normalNBestSupplementConverter && normalOptions.learningType != .nothing {
+            lastSupplementLearningSyncKey = syncKey
+        } else {
+            lastSupplementLearningSyncKey = nil
+        }
+    }
+
     performanceLog(
-        operation: operation,
+        operation: supplementOperation,
         stage: "request_normal_nbest_supplement",
-        elapsedMs: requestMs,
-        details: "candidate_count=\(converted.mainResults.count);\(diagnosticDetails)"
+        elapsedMs: supplementMs,
+        details: "candidate_count=\(normalNBestConverted.mainResults.count);parallel=\(canParallelize);\(diagnosticDetails)"
     )
     serverLog(
         "DEBUG",
-        "\(operation): normal N-best supplement returned candidateCount=\(converted.mainResults.count) \(diagnosticDetails)"
+        "\(operation): normal N-best supplement returned candidateCount=\(normalNBestConverted.mainResults.count) parallel=\(canParallelize) \(diagnosticDetails)"
     )
 
-    return converted
+    return (converted, normalNBestConverted, requestMs)
 }
 
 @_silgen_name("LoadConfig")
@@ -2676,6 +2799,7 @@ func cursorPrefixBoundaryFirstClauseResults(
         || previousLearningMemoryDirectoryURL != currentLearningMemoryDirectoryURL
     {
         clearLearningCandidateCache()
+        lastSupplementLearningSyncKey = nil
     }
     let conversionDictionary = makeConversionDictionaryEntries(userEntries: dynamicUserDictionary,
         experimentalTypoCorrectionEnabled: currentExperimentalTypoCorrection)
@@ -3215,6 +3339,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     let resetDirectory = resetLearningMemoryDirectory()
     converter.resetMemory()
     normalNBestSupplementConverter.resetMemory()
+    lastSupplementLearningSyncKey = nil
     clearLearningCandidateCache()
     learningSelectionOverrides.removeAll(keepingCapacity: false)
     serverLog("INFO", "ResetLearningMemory: completed resetDirectory=\(resetDirectory)")
@@ -3356,20 +3481,15 @@ public func free_candidate_list(
             details: diagnosticDetails
         )
     }
-    let normalNBestConverted: ConversionResult?
-    if useZenzai {
-        normalNBestConverted = requestNormalNBestSupplementCandidates(
+    let (converted, normalNBestConverted, requestMs) =
+        requestCandidatesWithOptionalNormalNBestSupplement(
             inputData: previewComposingText,
             options: options,
+            useZenzai: useZenzai,
             operation: "get_composed_text",
+            supplementOperation: "get_composed_text",
             diagnosticDetails: diagnosticDetails
         )
-    } else {
-        normalNBestConverted = nil
-    }
-    let requestStart = performanceNow()
-    let converted = converter.requestCandidates(previewComposingText, options: options)
-    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
     performanceLog(
         operation: "get_composed_text",
         stage: "request_candidates",
@@ -3587,20 +3707,15 @@ public func free_candidate_list(
         )
     }
     let totalStart = performanceNow()
-    let normalNBestConverted: ConversionResult?
-    if useZenzai {
-        normalNBestConverted = requestNormalNBestSupplementCandidates(
+    let (converted, normalNBestConverted, requestMs) =
+        requestCandidatesWithOptionalNormalNBestSupplement(
             inputData: previewPrefixComposingText,
             options: options,
+            useZenzai: useZenzai,
             operation: "get_composed_text_for_cursor_prefix",
+            supplementOperation: "get_composed_text_for_cursor_prefix",
             diagnosticDetails: "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
         )
-    } else {
-        normalNBestConverted = nil
-    }
-    let requestStart = performanceNow()
-    let converted = converter.requestCandidates(previewPrefixComposingText, options: options)
-    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
     performanceLog(
         operation: "get_composed_text_for_cursor_prefix",
         stage: "request_candidates",
@@ -3674,73 +3789,80 @@ public func free_candidate_list(
         let exactClausePreviewState = makeCandidatePreviewComposingText(
             from: exactClauseComposingText
         )
-        let exactClauseDiagnosticDetails = zenzaiDiagnosticDetails(
-            snapshot: diagnosticSnapshot,
-            contextLength: contextString.count,
+        let useZenzaiForExactClause = effectiveZenzaiEnabledForCandidates(
+            isConfigured: runtimeZenzaiEnabled,
             inputCount: exactClauseComposingText.input.count,
-            hiraganaLength: exactClauseComposingText.convertTarget.count,
-            previewHiraganaLength: exactClausePreviewState.composingText.convertTarget.count,
-            useZenzai: useZenzai,
-            syntheticEndOfText: exactClausePreviewState.syntheticEndOfText
+            hiraganaCount: exactClauseComposingText.convertTarget.count
         )
-        candidateCrashTrace(
-            useZenzai: useZenzai,
-            operation: "GetComposedTextForCursorPrefix",
-            stage: "requestCandidatesExactClause",
-            state: "begin",
-            details: "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-        )
-        serverLog(
-            "DEBUG",
-            "GetComposedTextForCursorPrefix: requestCandidates exactClause begin correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
-        )
-        let exactClauseNormalNBestConverted: ConversionResult?
-        if useZenzai {
-            exactClauseNormalNBestConverted = requestNormalNBestSupplementCandidates(
-                inputData: exactClausePreviewState.composingText,
-                options: options,
-                operation: "get_composed_text_for_cursor_prefix_exact_clause",
-                diagnosticDetails: "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-            )
+        if useZenzaiForExactClause == useZenzai
+            && exactClausePreviewState.composingText == previewPrefixComposingText
+        {
+            skippedRedundantExactClauseCount += 1
         } else {
-            exactClauseNormalNBestConverted = nil
-        }
-        let exactClauseRequestStart = performanceNow()
-        let exactClauseConverted = converter.requestCandidates(
-            exactClausePreviewState.composingText,
-            options: options
-        )
-        exactClauseResults = exactClauseNormalNBestConverted.map {
-            mergeZenzaiMainResultsWithNormalNBest(
-                zenzaiResults: exactClauseConverted.mainResults,
-                normalNBestResults: $0.mainResults,
-                hiragana: exactClausePreviewState.composingText.convertTarget
+            let exactClauseOptions = useZenzaiForExactClause == useZenzai
+                ? options
+                : getOptions(context: contextString, zenzaiEnabled: useZenzaiForExactClause)
+            let exactClauseDiagnosticDetails = zenzaiDiagnosticDetails(
+                snapshot: diagnosticSnapshot,
+                contextLength: contextString.count,
+                inputCount: exactClauseComposingText.input.count,
+                hiraganaLength: exactClauseComposingText.convertTarget.count,
+                previewHiraganaLength: exactClausePreviewState.composingText.convertTarget.count,
+                useZenzai: useZenzaiForExactClause,
+                syntheticEndOfText: exactClausePreviewState.syntheticEndOfText
             )
-        } ?? exactClauseConverted.mainResults
-        if let exactClauseNormalNBestConverted {
+            candidateCrashTrace(
+                useZenzai: useZenzaiForExactClause,
+                operation: "GetComposedTextForCursorPrefix",
+                stage: "requestCandidatesExactClause",
+                state: "begin",
+                details: "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
+            )
             serverLog(
                 "DEBUG",
-                "GetComposedTextForCursorPrefix: merged exactClause Zenzai candidates candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted.mainResults.count) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
+                "GetComposedTextForCursorPrefix: requestCandidates exactClause begin correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
+            )
+            let (exactClauseConverted, exactClauseNormalNBestConverted, exactClauseRequestMs) =
+                requestCandidatesWithOptionalNormalNBestSupplement(
+                    inputData: exactClausePreviewState.composingText,
+                    options: exactClauseOptions,
+                    useZenzai: useZenzaiForExactClause,
+                    preferNormalNBestSupplementConverterWhenNotZenzai: useZenzai && !useZenzaiForExactClause,
+                    operation: "GetComposedTextForCursorPrefix",
+                    supplementOperation: "get_composed_text_for_cursor_prefix_exact_clause",
+                    diagnosticDetails: "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
+                )
+            exactClauseResults = exactClauseNormalNBestConverted.map {
+                mergeZenzaiMainResultsWithNormalNBest(
+                    zenzaiResults: exactClauseConverted.mainResults,
+                    normalNBestResults: $0.mainResults,
+                    hiragana: exactClausePreviewState.composingText.convertTarget
+                )
+            } ?? exactClauseConverted.mainResults
+            if let exactClauseNormalNBestConverted {
+                serverLog(
+                    "DEBUG",
+                    "GetComposedTextForCursorPrefix: merged exactClause Zenzai candidates candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted.mainResults.count) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
+                )
+            }
+            performanceLog(
+                operation: "get_composed_text_for_cursor_prefix",
+                stage: "request_candidates_exact_clause",
+                elapsedMs: exactClauseRequestMs,
+                details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
+            )
+            candidateCrashTrace(
+                useZenzai: useZenzaiForExactClause,
+                operation: "GetComposedTextForCursorPrefix",
+                stage: "requestCandidatesExactClause",
+                state: "completed",
+                details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
+            )
+            serverLog(
+                "DEBUG",
+                "GetComposedTextForCursorPrefix: requestCandidates exactClause returned candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
             )
         }
-        let exactClauseRequestMs = elapsedPerformanceMilliseconds(since: exactClauseRequestStart)
-        performanceLog(
-            operation: "get_composed_text_for_cursor_prefix",
-            stage: "request_candidates_exact_clause",
-            elapsedMs: exactClauseRequestMs,
-            details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-        )
-        candidateCrashTrace(
-            useZenzai: useZenzai,
-            operation: "GetComposedTextForCursorPrefix",
-            stage: "requestCandidatesExactClause",
-            state: "completed",
-            details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-        )
-        serverLog(
-            "DEBUG",
-            "GetComposedTextForCursorPrefix: requestCandidates exactClause returned candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
-        )
     }
     candidateCrashTrace(
         useZenzai: useZenzai,
