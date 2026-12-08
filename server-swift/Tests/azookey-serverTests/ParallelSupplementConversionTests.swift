@@ -55,6 +55,7 @@ struct ParallelSupplementConversionTests {
         let oldDispatchCount = parallelNormalNBestSupplementDispatchCount
         let oldSkippedExactCount = skippedRedundantExactClauseCount
         let oldExactClauseSupplementCount = exactClauseSupplementConverterUseCount
+        let oldExactClauseThreshold = cursorPrefixExactClauseSupplementCandidateThreshold
         let oldComposingText = composingText
         let oldSnapshots = composingTextSnapshots
         let oldConfig = config
@@ -71,6 +72,7 @@ struct ParallelSupplementConversionTests {
             parallelNormalNBestSupplementDispatchCount = oldDispatchCount
             skippedRedundantExactClauseCount = oldSkippedExactCount
             exactClauseSupplementConverterUseCount = oldExactClauseSupplementCount
+            cursorPrefixExactClauseSupplementCandidateThreshold = oldExactClauseThreshold
             composingText = oldComposingText
             composingTextSnapshots = oldSnapshots
             config = oldConfig
@@ -199,7 +201,11 @@ struct ParallelSupplementConversionTests {
     func cursorPrefixExactClauseSkipsRedundantAndRoutesShortClauseToSupplement() async throws {
         try await MainActor.run {
             try Self.withIsolatedServerState { _, _ in
-                // Full-prefix single clause with < 5 candidates skips redundant exactClause conversion.
+                // Raise threshold so both single-clause and short-first-clause paths deterministically
+                // enter the exactClause supplement branch regardless of dictionary candidate counts.
+                cursorPrefixExactClauseSupplementCandidateThreshold = 100
+
+                // Full-prefix single clause skips redundant exactClause conversion.
                 composingText.insertAtCursorPosition("pupupupupu", inputStyle: .roman2kana)
                 var fullLength: CInt = 0
                 let fullList = get_composed_text_for_cursor_prefix(
@@ -209,7 +215,8 @@ struct ParallelSupplementConversionTests {
                 defer { free_candidate_list(fullList, fullLength) }
                 let fullCandidates = try Self.extractCandidates(from: fullList, length: fullLength)
 
-                #expect(!fullCandidates.isEmpty && fullCandidates.count < cursorPrefixExactClauseSupplementCandidateThreshold)
+                #expect(!fullCandidates.isEmpty)
+                #expect(fullCandidates.count < cursorPrefixExactClauseSupplementCandidateThreshold)
                 #expect(skippedRedundantExactClauseCount == 1)
                 #expect(parallelNormalNBestSupplementDispatchCount == 1)
 

@@ -49,7 +49,7 @@ let minHiraganaCountForZenzaiCandidates = 2
 let zenzaiWarmupRomanInput = "nihongo"
 let warmupRequestCandidatesWarningMs = 5_000
 // Request exact-clause supplements only when boundary-matched candidates are sparse.
-let cursorPrefixExactClauseSupplementCandidateThreshold = 5
+@MainActor var cursorPrefixExactClauseSupplementCandidateThreshold = 5
 // Bound bulk candidate generations while retaining the current clause plus at
 // most 16 prepared future clauses with more than 2x slot headroom at the
 // observed high-water mark of 201 candidates per generation. Past clauses can
