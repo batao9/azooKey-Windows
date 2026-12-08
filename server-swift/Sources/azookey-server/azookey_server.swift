@@ -1022,6 +1022,175 @@ private func learningCandidateOutput(_ candidate: Candidate) -> String {
     candidate.data.reduce(into: "") { $0 += $1.word }
 }
 
+final class LearningSelectionOverridesWriter: @unchecked Sendable {
+    private struct PendingWrite {
+        let generation: UInt64
+        let url: URL
+        let snapshot: [String: String]
+        let requestId: UInt64
+    }
+
+    private let queue = DispatchQueue(
+        label: "azookey.server.selection-overrides-write",
+        qos: .utility
+    )
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var pendingWorkItem: DispatchWorkItem?
+    private var pendingWrite: PendingWrite?
+    private var completedWrites = 0
+    private var skippedStaleWrites = 0
+    private var lastWriteFailed = false
+
+    var completedWriteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return completedWrites
+    }
+
+    var skippedStaleWriteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return skippedStaleWrites
+    }
+
+    var hasPendingWrite: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingWrite != nil
+    }
+
+    var needsRetryAfterWriteFailure: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastWriteFailed
+    }
+
+    func resetCountersForTesting() {
+        lock.lock()
+        completedWrites = 0
+        skippedStaleWrites = 0
+        lastWriteFailed = false
+        lock.unlock()
+    }
+
+    func schedule(
+        snapshot: [String: String],
+        to url: URL,
+        requestId: UInt64,
+        delay: TimeInterval
+    ) {
+        let workItem: DispatchWorkItem
+        lock.lock()
+        generation &+= 1
+        let targetGeneration = generation
+        pendingWorkItem?.cancel()
+        pendingWrite = PendingWrite(
+            generation: targetGeneration,
+            url: url,
+            snapshot: snapshot,
+            requestId: requestId
+        )
+        workItem = DispatchWorkItem { [weak self] in
+            self?.performScheduledWrite(expectedGeneration: targetGeneration)
+        }
+        pendingWorkItem = workItem
+        lock.unlock()
+
+        if delay <= 0 {
+            queue.async(execute: workItem)
+        } else {
+            queue.asyncAfter(deadline: .now() + delay, execute: workItem)
+        }
+    }
+
+    func flush() {
+        lock.lock()
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        let payload = pendingWrite
+        pendingWrite = nil
+        lock.unlock()
+
+        queue.sync {
+            guard let payload else {
+                return
+            }
+            lock.lock()
+            let isCurrent = generation == payload.generation
+            if !isCurrent {
+                skippedStaleWrites += 1
+            }
+            lock.unlock()
+            guard isCurrent else {
+                return
+            }
+            writeSnapshot(payload)
+        }
+    }
+
+    func cancelAndDrain() {
+        lock.lock()
+        generation &+= 1
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        pendingWrite = nil
+        lock.unlock()
+
+        queue.sync {}
+
+        lock.lock()
+        lastWriteFailed = false
+        lock.unlock()
+    }
+
+    private func performScheduledWrite(expectedGeneration: UInt64) {
+        lock.lock()
+        guard generation == expectedGeneration,
+              let payload = pendingWrite,
+              payload.generation == expectedGeneration else {
+            skippedStaleWrites += 1
+            lock.unlock()
+            return
+        }
+        pendingWrite = nil
+        pendingWorkItem = nil
+        lock.unlock()
+
+        writeSnapshot(payload)
+    }
+
+    private func writeSnapshot(_ payload: PendingWrite) {
+        do {
+            let directoryURL = payload.url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(payload.snapshot)
+            try data.write(to: payload.url, options: .atomic)
+            lock.lock()
+            completedWrites += 1
+            lastWriteFailed = false
+            lock.unlock()
+        } catch {
+            lock.lock()
+            lastWriteFailed = true
+            lock.unlock()
+            serverLog(
+                requestId: payload.requestId,
+                "WARN",
+                "Failed to save learning selection overrides at \(payload.url.path): \(error)"
+            )
+        }
+    }
+}
+
+let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
+@MainActor var learningSelectionOverridesSaveDebounceSeconds: TimeInterval = 0.5
+
 @MainActor private func learningSelectionOverridesURL() -> URL? {
     currentLearningMemoryDirectoryURL?.appendingPathComponent(
         learningSelectionOverridesFilename,
@@ -1030,6 +1199,7 @@ private func learningCandidateOutput(_ candidate: Candidate) -> String {
 }
 
 @MainActor func loadLearningSelectionOverrides() {
+    learningSelectionOverridesWriter.flush()
     guard currentLearningType != .nothing,
           let overridesURL = learningSelectionOverridesURL() else {
         learningSelectionOverrides.removeAll(keepingCapacity: false)
@@ -1063,18 +1233,12 @@ private func learningCandidateOutput(_ candidate: Candidate) -> String {
         return
     }
 
-    do {
-        ensureLearningMemoryDirectoryIfNeeded()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(learningSelectionOverrides)
-        try data.write(to: overridesURL, options: .atomic)
-    } catch {
-        serverLog(
-            "WARN",
-            "Failed to save learning selection overrides at \(overridesURL.path): \(error)"
-        )
-    }
+    learningSelectionOverridesWriter.schedule(
+        snapshot: learningSelectionOverrides,
+        to: overridesURL,
+        requestId: currentRequestId,
+        delay: learningSelectionOverridesSaveDebounceSeconds
+    )
 }
 
 @MainActor private func updateLearningSelectionOverride(_ candidate: Candidate) -> Bool {
@@ -1086,6 +1250,10 @@ private func learningCandidateOutput(_ candidate: Candidate) -> String {
     let output = learningCandidateOutput(candidate)
     guard !ruby.isEmpty, !output.isEmpty else {
         return false
+    }
+
+    if learningSelectionOverrides[ruby] == output {
+        return learningSelectionOverridesWriter.needsRetryAfterWriteFailure
     }
 
     if learningSelectionOverrides[ruby] == nil,
@@ -2536,6 +2704,8 @@ func cursorPrefixBoundaryFirstClauseResults(
         serverLog("ERROR", "LoadConfig: settings could not be read: \(settingsLoadError!)")
         return false
     }
+    // Persist any debounced learning selection overrides before switching config or directories.
+    learningSelectionOverridesWriter.flush()
     // Resource contents are immutable between explicit reloads.
     emojiTextReplacerCache.invalidate()
     _ = currentEmojiTextReplacer()
@@ -3210,8 +3380,14 @@ func cursorPrefixBoundaryFirstClauseResults(
     return Int32(candidates.count)
 }
 
+@_silgen_name("FlushLearningSelectionOverrides")
+@MainActor public func flush_learning_selection_overrides() {
+    learningSelectionOverridesWriter.flush()
+}
+
 @_silgen_name("ResetLearningMemory")
 @MainActor public func reset_learning_memory() -> Bool {
+    learningSelectionOverridesWriter.cancelAndDrain()
     let resetDirectory = resetLearningMemoryDirectory()
     converter.resetMemory()
     normalNBestSupplementConverter.resetMemory()
