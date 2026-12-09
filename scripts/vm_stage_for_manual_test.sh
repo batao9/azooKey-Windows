@@ -596,7 +596,7 @@ function Assert-PreviousInnoMigrated {
         $isScheduledLockedDll = $AllowScheduledLegacyDll -and
           [string]::Equals($_.FullName, (Join-Path $appDataRoot "azookey.dll"), [System.StringComparison]::OrdinalIgnoreCase)
         ((!$_.PSIsContainer -and $_.Extension -in @(".exe", ".dll", ".vbs", ".gguf") -and !$isScheduledLockedDll) -or
-        ($_.PSIsContainer -and $_.Name -in @("Dictionary", "EmojiDictionary", "llama_cpu", "llama_cuda", "llama_vulkan", "backend")))
+        ($_.PSIsContainer -and $_.Name -in @("Dictionary", "EmojiDictionary", "llama_cpu", "llama_cpu_avx2", "llama_cuda", "llama_vulkan", "backend")))
       }
   )
   if ($legacyPayload.Count -gt 0) {
@@ -672,6 +672,13 @@ function Assert-RequiredInstallFiles {
     "EmojiDictionary",
     "zenz.gguf",
     "llama_cpu",
+    "llama_cpu_avx2",
+    "llama_cpu_avx2\llama.dll",
+    "llama_cpu_avx2\ggml.dll",
+    "llama_cpu_avx2\ggml-base.dll",
+    "llama_cpu_avx2\ggml-cpu.dll",
+    "llama_cpu_avx2\ggml-rpc.dll",
+    "llama_cpu_avx2\llava_shared.dll",
     "llama_cuda",
     "llama_vulkan"
   )

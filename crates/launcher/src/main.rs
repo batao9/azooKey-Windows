@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use shared::{launcher_pipe_path, zenzai_cpu_backend_supported, AppConfig};
+use shared::{
+    launcher_pipe_path, zenzai_cpu_avx2_supported, zenzai_cpu_backend_supported, AppConfig,
+};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -131,23 +133,27 @@ fn restart_delay_after_server_exit(
 
 fn start_server_process(install_dir: &Path, cpu_backend_supported: bool) -> anyhow::Result<Child> {
     let config = load_config();
+    let cpu_avx2_supported = zenzai_cpu_avx2_supported();
+    let resolved_backend_dir = backend_dir_for_install(install_dir, &config, cpu_avx2_supported);
 
     if config.zenzai.enable && config.zenzai.backend == "cpu" && !cpu_backend_supported {
         eprintln!("[launcher] CPU backend requires AVX support. Zenzai will fall back to standard conversion.");
     }
 
-    let mut command = process_command_with_backend(install_dir, "azookey-server.exe", &config)?;
+    let mut command =
+        process_command_with_backend(install_dir, "azookey-server.exe", resolved_backend_dir)?;
     command.env(
         "AZOOKEY_ZENZAI_CPU_SUPPORTED",
         if cpu_backend_supported { "1" } else { "0" },
     );
 
     let startup_details = format!(
-        "backend={};backend_dir={};zenzai_enable={};cpu_backend_supported={}",
+        "backend={};backend_dir={};zenzai_enable={};cpu_backend_supported={};cpu_avx2_supported={}",
         config.zenzai.backend,
-        backend_dir(&config),
+        resolved_backend_dir,
         config.zenzai.enable,
-        cpu_backend_supported
+        cpu_backend_supported,
+        cpu_avx2_supported
     );
     write_launcher_crash_trace(
         &config,
@@ -182,16 +188,18 @@ fn start_server_process(install_dir: &Path, cpu_backend_supported: bool) -> anyh
 
 fn start_ui_process(install_dir: &Path) -> anyhow::Result<Child> {
     let config = load_config();
-    let command = process_command_with_backend(install_dir, "ui.exe", &config)?;
+    let resolved_backend_dir =
+        backend_dir_for_install(install_dir, &config, zenzai_cpu_avx2_supported());
+    let command = process_command_with_backend(install_dir, "ui.exe", resolved_backend_dir)?;
     spawn_process(command, "ui.exe", "[ui]")
 }
 
 fn process_command_with_backend(
     install_dir: &Path,
     exe: &str,
-    config: &AppConfig,
+    backend_subdir: &str,
 ) -> anyhow::Result<Command> {
-    let backend_path = install_dir.join(backend_dir(config));
+    let backend_path = install_dir.join(backend_subdir);
     let mut command = process_command(install_dir, exe)?;
     command.env("PATH", prepend_to_path(&backend_path));
     Ok(command)
@@ -628,10 +636,33 @@ fn load_config() -> AppConfig {
     })
 }
 
-fn backend_dir(config: &AppConfig) -> &'static str {
+const LLAMA_CPU_AVX2_REQUIRED_DLLS: &[&str] = &[
+    "llama.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu.dll",
+    "ggml-rpc.dll",
+    "llava_shared.dll",
+];
+
+fn has_complete_llama_cpu_avx2_runtime(install_dir: &Path) -> bool {
+    let avx2_dir = install_dir.join("llama_cpu_avx2");
+    LLAMA_CPU_AVX2_REQUIRED_DLLS
+        .iter()
+        .all(|dll| avx2_dir.join(dll).is_file())
+}
+
+fn backend_dir_for_install(
+    install_dir: &Path,
+    config: &AppConfig,
+    cpu_avx2_supported: bool,
+) -> &'static str {
     match config.zenzai.backend.as_str() {
         "cuda" => "llama_cuda",
         "vulkan" => "llama_vulkan",
+        _ if cpu_avx2_supported && has_complete_llama_cpu_avx2_runtime(install_dir) => {
+            "llama_cpu_avx2"
+        }
         _ => "llama_cpu",
     }
 }
@@ -660,11 +691,13 @@ enum LauncherCommandKind {
 #[cfg(test)]
 mod tests {
     use super::{
-        launcher_pipe_sddl, launcher_response, parse_launcher_command, process_command,
-        restart_delay_after_server_exit, LauncherCommandKind, SERVER_RESTART_BURST_LIMIT,
-        SERVER_RESTART_COOLDOWN, SERVER_RESTART_DELAY,
+        backend_dir_for_install, launcher_pipe_sddl, launcher_response, parse_launcher_command,
+        process_command, restart_delay_after_server_exit, AppConfig, LauncherCommandKind,
+        LLAMA_CPU_AVX2_REQUIRED_DLLS, SERVER_RESTART_BURST_LIMIT, SERVER_RESTART_COOLDOWN,
+        SERVER_RESTART_DELAY,
     };
     use std::collections::VecDeque;
+    use std::fs;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -837,5 +870,50 @@ mod tests {
             Some(SERVER_RESTART_COOLDOWN)
         );
         assert!(recent_restarts.is_empty());
+    }
+
+    #[test]
+    fn backend_dir_selects_avx2_only_when_supported_and_complete() {
+        let root = std::env::temp_dir().join(format!(
+            "azookey-launcher-avx2-backend-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut config = AppConfig::default();
+        config.zenzai.backend = "cpu".to_string();
+
+        // Missing llama_cpu_avx2 falls back to llama_cpu even on AVX2 CPUs.
+        assert_eq!(backend_dir_for_install(&root, &config, true), "llama_cpu");
+
+        // Partial llama_cpu_avx2 falls back to llama_cpu.
+        let avx2_dir = root.join("llama_cpu_avx2");
+        fs::create_dir_all(&avx2_dir).unwrap();
+        for dll in &LLAMA_CPU_AVX2_REQUIRED_DLLS[..LLAMA_CPU_AVX2_REQUIRED_DLLS.len() - 1] {
+            fs::write(avx2_dir.join(dll), b"stub").unwrap();
+        }
+        assert_eq!(backend_dir_for_install(&root, &config, true), "llama_cpu");
+
+        // Complete llama_cpu_avx2 is selected when AVX2+FMA is supported,
+        // and bypassed when unsupported.
+        let last_dll = LLAMA_CPU_AVX2_REQUIRED_DLLS.last().unwrap();
+        fs::write(avx2_dir.join(last_dll), b"stub").unwrap();
+        assert_eq!(
+            backend_dir_for_install(&root, &config, true),
+            "llama_cpu_avx2"
+        );
+        assert_eq!(backend_dir_for_install(&root, &config, false), "llama_cpu");
+
+        // Explicit GPU backends are unaffected.
+        config.zenzai.backend = "cuda".to_string();
+        assert_eq!(backend_dir_for_install(&root, &config, true), "llama_cuda");
+        config.zenzai.backend = "vulkan".to_string();
+        assert_eq!(
+            backend_dir_for_install(&root, &config, true),
+            "llama_vulkan"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

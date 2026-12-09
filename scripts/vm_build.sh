@@ -462,7 +462,8 @@ $emojiDictDir = Join-Path $SourceDir "server-swift\\azooKey_emoji_dictionary_sto
 $mainDictDir = Join-Path $SourceDir "server-swift\\azooKey_dictionary_storage\\Dictionary"
 
 $llamaCpuDir = Copy-LlamaCpuRuntimeForBuild -CacheRoot $cacheRoot -SourceDir $SourceDir
-Write-Host "prepared validated llama cpu assets"
+$llamaCpuAvx2Dir = Copy-LlamaCpuAvx2RuntimeForBuild -CacheRoot $cacheRoot -SourceDir $SourceDir
+Write-Host "prepared validated llama cpu and avx2 assets"
 
 if ($downloadAllAssets) {
   if (!(Test-Path (Join-Path $llamaCudaDir "llama.dll"))) {
