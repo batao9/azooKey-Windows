@@ -2,7 +2,7 @@ use std::{
     fs, io,
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex, MutexGuard},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use shared::AppConfig;
@@ -12,6 +12,8 @@ use windows::{
 };
 
 use super::{input_mode::InputMode, ipc_service::IPCService, romaji_lookup::RomajiLookup};
+
+const APP_CONFIG_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AppConfigCacheKey {
@@ -54,10 +56,12 @@ mod tests {
         fs,
         path::PathBuf,
         sync::{Mutex, MutexGuard, OnceLock},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
-    use super::{AppConfigCacheKey, IMEState};
+    use shared::AppConfig;
+
+    use super::{AppConfigCacheKey, IMEState, APP_CONFIG_REFRESH_INTERVAL};
 
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -143,14 +147,41 @@ mod tests {
         let _appdata = AppDataGuard::set(&root);
 
         IMEState::get().unwrap().app_config_snapshot = None;
+        IMEState::mark_app_config_stale();
 
-        let snapshot = IMEState::app_config_snapshot().unwrap();
+        let start = Instant::now();
+        let snapshot = IMEState::app_config_snapshot_at(start).unwrap();
         assert!(matches!(
-            &snapshot.cache_key,
+            snapshot.cache_key.as_ref(),
             AppConfigCacheKey::Unavailable { .. }
         ));
         assert!(IMEState::get().unwrap().app_config_snapshot.is_none());
 
+        // Replace the directory with a valid settings file and verify retries are throttled
+        // within APP_CONFIG_REFRESH_INTERVAL without caching the fallback as a loaded config.
+        fs::remove_dir(config_root.join("settings.json"))
+            .expect("settings directory should be removed");
+        let mut config = AppConfig::default();
+        config.debug.server_log_enabled = true;
+        config.debug.server_log_level = "debug".to_string();
+        config.write().expect("valid settings should be written");
+
+        let throttled =
+            IMEState::app_config_snapshot_at(start + Duration::from_millis(200)).unwrap();
+        assert!(matches!(
+            throttled.cache_key.as_ref(),
+            AppConfigCacheKey::Unavailable { .. }
+        ));
+        assert!(!throttled.performance_log_enabled());
+        assert!(IMEState::get().unwrap().app_config_snapshot.is_none());
+
+        let recovered =
+            IMEState::app_config_snapshot_at(start + APP_CONFIG_REFRESH_INTERVAL).unwrap();
+        assert!(recovered.performance_log_enabled());
+        assert!(IMEState::get().unwrap().app_config_snapshot.is_some());
+
+        IMEState::get().unwrap().app_config_snapshot = None;
+        IMEState::mark_app_config_stale();
         fs::remove_dir_all(root).ok();
     }
 
@@ -162,14 +193,16 @@ mod tests {
         let _appdata = AppDataGuard::set(&root);
 
         IMEState::get().unwrap().app_config_snapshot = None;
+        IMEState::mark_app_config_stale();
         let initial = IMEState::app_config_snapshot().unwrap();
         assert!(matches!(
-            &initial.cache_key,
+            initial.cache_key.as_ref(),
             AppConfigCacheKey::Missing { .. }
         ));
 
         fs::create_dir(config_root.join("settings.json"))
             .expect("settings path directory should cause read_to_string to fail");
+        IMEState::mark_app_config_stale();
         let after_error = IMEState::app_config_snapshot().unwrap();
         assert_eq!(&after_error.cache_key, &initial.cache_key);
         assert_eq!(
@@ -183,6 +216,62 @@ mod tests {
         );
 
         IMEState::get().unwrap().app_config_snapshot = None;
+        IMEState::mark_app_config_stale();
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn app_config_snapshot_reuses_cache_within_refresh_interval_and_refreshes_when_stale() {
+        let root = unique_test_dir("config-refresh-interval");
+        let _appdata = AppDataGuard::set(&root);
+
+        let mut config = AppConfig::default();
+        assert!(!config.debug.server_log_enabled);
+        config.write().expect("initial settings should be written");
+
+        {
+            let mut state = IMEState::get().unwrap();
+            state.app_config_snapshot = None;
+            state.app_config_last_checked = None;
+        }
+
+        let start = Instant::now();
+        let initial = IMEState::app_config_snapshot_at(start).unwrap();
+        assert!(!initial.performance_log_enabled());
+
+        config.debug.server_log_enabled = true;
+        config.debug.server_log_level = "debug".to_string();
+        // Change byte length as well so the cache key updates deterministically even within one mtime tick.
+        config.zenzai.profile = "refresh-interval-updated".to_string();
+        config.write().expect("updated settings should be written");
+
+        // Within the refresh interval, no metadata check or reload happens.
+        let within_interval =
+            IMEState::app_config_snapshot_at(start + Duration::from_millis(200)).unwrap();
+        assert!(!within_interval.performance_log_enabled());
+        assert_eq!(within_interval.cache_key, initial.cache_key);
+
+        // Once the refresh interval elapses, the updated settings are loaded.
+        let after_interval =
+            IMEState::app_config_snapshot_at(start + APP_CONFIG_REFRESH_INTERVAL).unwrap();
+        assert!(after_interval.performance_log_enabled());
+        assert_ne!(after_interval.cache_key, initial.cache_key);
+
+        // Explicit stale invalidation (e.g. on focus change) refreshes immediately.
+        let restored = AppConfig::default();
+        restored
+            .write()
+            .expect("restored settings should be written");
+        IMEState::mark_app_config_stale();
+        let after_focus =
+            IMEState::app_config_snapshot_at(start + APP_CONFIG_REFRESH_INTERVAL).unwrap();
+        assert!(!after_focus.performance_log_enabled());
+
+        {
+            let mut state = IMEState::get().unwrap();
+            state.app_config_snapshot = None;
+            state.app_config_last_checked = None;
+        }
         fs::remove_dir_all(root).ok();
     }
 }
@@ -191,7 +280,8 @@ mod tests {
 pub(crate) struct AppConfigSnapshot {
     app_config: Arc<AppConfig>,
     romaji_lookup: Arc<RomajiLookup>,
-    cache_key: AppConfigCacheKey,
+    cache_key: Arc<AppConfigCacheKey>,
+    performance_log_enabled: bool,
 }
 
 impl AppConfigSnapshot {
@@ -205,10 +295,16 @@ impl AppConfigSnapshot {
 
     fn new(app_config: AppConfig, cache_key: AppConfigCacheKey) -> Self {
         let romaji_lookup = RomajiLookup::from_rows(&app_config.romaji_table.rows);
+        let performance_log_enabled = app_config.debug.server_log_enabled
+            && app_config
+                .debug
+                .server_log_level
+                .eq_ignore_ascii_case("debug");
         Self {
             app_config: Arc::new(app_config),
             romaji_lookup: Arc::new(romaji_lookup),
-            cache_key,
+            cache_key: Arc::new(cache_key),
+            performance_log_enabled,
         }
     }
 
@@ -219,6 +315,10 @@ impl AppConfigSnapshot {
     pub(super) fn romaji_lookup(&self) -> &RomajiLookup {
         self.romaji_lookup.as_ref()
     }
+
+    pub(crate) fn performance_log_enabled(&self) -> bool {
+        self.performance_log_enabled
+    }
 }
 
 #[derive(Debug)]
@@ -227,6 +327,8 @@ pub struct IMEState {
     pub input_mode: InputMode,
     pub keyboard_disabled: bool,
     app_config_snapshot: Option<AppConfigSnapshot>,
+    app_config_read_error_fallback: Option<AppConfigSnapshot>,
+    app_config_last_checked: Option<Instant>,
 }
 
 pub static IME_STATE: LazyLock<Mutex<IMEState>> = LazyLock::new(|| {
@@ -236,6 +338,8 @@ pub static IME_STATE: LazyLock<Mutex<IMEState>> = LazyLock::new(|| {
         input_mode: InputMode::default(),
         keyboard_disabled: false,
         app_config_snapshot: None,
+        app_config_read_error_fallback: None,
+        app_config_last_checked: None,
     })
 });
 
@@ -244,10 +348,40 @@ impl IMEState {
     pub(super) fn swap_app_config_snapshot_for_test(
         snapshot: Option<AppConfigSnapshot>,
     ) -> anyhow::Result<Option<AppConfigSnapshot>> {
-        Ok(std::mem::replace(
-            &mut Self::get()?.app_config_snapshot,
-            snapshot,
-        ))
+        let mut state = Self::get()?;
+        state.app_config_read_error_fallback = None;
+        state.app_config_last_checked = snapshot.as_ref().map(|_| Instant::now());
+        Ok(std::mem::replace(&mut state.app_config_snapshot, snapshot))
+    }
+
+    pub(crate) fn mark_app_config_stale() {
+        if let Ok(mut state) = Self::get() {
+            state.app_config_read_error_fallback = None;
+            state.app_config_last_checked = None;
+        }
+    }
+
+    fn fresh_app_config_snapshot(state: &IMEState, now: Instant) -> Option<&AppConfigSnapshot> {
+        let last_checked = state.app_config_last_checked?;
+        if now.saturating_duration_since(last_checked) >= APP_CONFIG_REFRESH_INTERVAL {
+            return None;
+        }
+        state
+            .app_config_snapshot
+            .as_ref()
+            .or(state.app_config_read_error_fallback.as_ref())
+    }
+
+    pub(crate) fn performance_log_enabled() -> bool {
+        let now = Instant::now();
+        if let Ok(state) = Self::get() {
+            if let Some(snapshot) = Self::fresh_app_config_snapshot(&state, now) {
+                return snapshot.performance_log_enabled();
+            }
+        }
+        Self::app_config_snapshot_at(now)
+            .map(|snapshot| snapshot.performance_log_enabled())
+            .unwrap_or(false)
     }
 
     pub fn get() -> anyhow::Result<MutexGuard<'static, IMEState>> {
@@ -307,6 +441,17 @@ impl IMEState {
     }
 
     pub(super) fn app_config_snapshot() -> anyhow::Result<AppConfigSnapshot> {
+        Self::app_config_snapshot_at(Instant::now())
+    }
+
+    fn app_config_snapshot_at(now: Instant) -> anyhow::Result<AppConfigSnapshot> {
+        {
+            let state = Self::get()?;
+            if let Some(snapshot) = Self::fresh_app_config_snapshot(&state, now) {
+                return Ok(snapshot.clone());
+            }
+        }
+
         let (cache_key, inspect_error) = match AppConfigCacheKey::current() {
             Ok(cache_key) => (cache_key, None),
             Err(error) => {
@@ -321,10 +466,15 @@ impl IMEState {
         };
 
         let mut state = Self::get()?;
-        if let Some(snapshot) = &state.app_config_snapshot {
-            if snapshot.cache_key == cache_key {
-                return Ok(snapshot.clone());
-            }
+        if let Some(snapshot) = state
+            .app_config_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.cache_key.as_ref() == &cache_key)
+            .cloned()
+        {
+            state.app_config_read_error_fallback = None;
+            state.app_config_last_checked = Some(now);
+            return Ok(snapshot);
         }
         if let Some(error) = inspect_error {
             tracing::error!("Failed to inspect settings; using cached/default config: {error}");
@@ -333,6 +483,8 @@ impl IMEState {
             Ok(app_config) => {
                 let snapshot = AppConfigSnapshot::new(app_config, cache_key);
                 state.app_config_snapshot = Some(snapshot.clone());
+                state.app_config_read_error_fallback = None;
+                state.app_config_last_checked = Some(now);
                 Ok(snapshot)
             }
             Err(shared::ConfigError::Read { path, source }) => {
@@ -341,21 +493,28 @@ impl IMEState {
                     path.display(),
                     source
                 );
-                if let Some(snapshot) = &state.app_config_snapshot {
-                    return Ok(snapshot.clone());
+                if let Some(snapshot) = state.app_config_snapshot.clone() {
+                    state.app_config_read_error_fallback = None;
+                    state.app_config_last_checked = Some(now);
+                    return Ok(snapshot);
                 }
 
-                Ok(AppConfigSnapshot::new(
+                let fallback = AppConfigSnapshot::new(
                     AppConfig::default(),
                     AppConfigCacheKey::Unavailable {
                         reason: format!("read failed: {}: {}", path.display(), source),
                     },
-                ))
+                );
+                state.app_config_read_error_fallback = Some(fallback.clone());
+                state.app_config_last_checked = Some(now);
+                Ok(fallback)
             }
             Err(error) => {
                 tracing::error!("Failed to load settings; using defaults: {error}");
                 let snapshot = AppConfigSnapshot::new(AppConfig::default(), cache_key);
                 state.app_config_snapshot = Some(snapshot.clone());
+                state.app_config_read_error_fallback = None;
+                state.app_config_last_checked = Some(now);
                 Ok(snapshot)
             }
         }

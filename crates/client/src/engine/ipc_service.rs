@@ -1,14 +1,12 @@
-use super::window_state::{
-    CandidateWindowRevision, CandidateWindowUpdate, CandidateWindowUpdateKind,
+use super::{
+    state::IMEState,
+    window_state::{CandidateWindowRevision, CandidateWindowUpdate, CandidateWindowUpdateKind},
 };
 use anyhow::Result;
 use hyper_util::rt::TokioIo;
-use shared::{
-    proto::{
-        azookey_service_client::AzookeyServiceClient, window_service_client::WindowServiceClient,
-        PerformanceLogRequest, StartReconversionRequest,
-    },
-    AppConfig,
+use shared::proto::{
+    azookey_service_client::AzookeyServiceClient, window_service_client::WindowServiceClient,
+    PerformanceLogRequest, StartReconversionRequest,
 };
 use std::{
     cell::Cell,
@@ -20,7 +18,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -36,7 +34,6 @@ use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERR
 
 const INPUT_STYLE_ROMAN2KANA: i32 = 0;
 const INPUT_STYLE_DIRECT: i32 = 1;
-const CLIENT_LOG_CONFIG_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const PIPE_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const SERVER_PIPE_BUSY_TIMEOUT: Duration = Duration::from_millis(750);
 const UI_PIPE_BUSY_TIMEOUT: Duration = Duration::ZERO;
@@ -49,7 +46,6 @@ const PERFORMANCE_RPC_DEADLINE: Duration = Duration::from_millis(100);
 
 static CLIENT_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static IPC_CONNECTION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static CLIENT_LOG_CONFIG_CACHE: OnceLock<Mutex<ClientLogConfigCache>> = OnceLock::new();
 
 thread_local! {
     static CLIENT_INPUT_TRACE_REQUEST_ID: Cell<Option<u64>> = const { Cell::new(None) };
@@ -58,12 +54,6 @@ thread_local! {
 fn open_named_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
     let handle = shared::open_named_pipe_client_handle(pipe_name)?;
     unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }
-}
-
-#[derive(Debug, Default)]
-struct ClientLogConfigCache {
-    last_checked: Option<Instant>,
-    enabled: bool,
 }
 
 // connect to kkc server
@@ -520,30 +510,8 @@ pub(crate) fn current_input_trace_request_id() -> Option<u64> {
     CLIENT_INPUT_TRACE_REQUEST_ID.with(|current| current.get())
 }
 
-fn client_log_config_cache() -> &'static Mutex<ClientLogConfigCache> {
-    CLIENT_LOG_CONFIG_CACHE.get_or_init(|| Mutex::new(ClientLogConfigCache::default()))
-}
-
 pub(crate) fn client_performance_log_enabled() -> bool {
-    let Ok(mut cache) = client_log_config_cache().lock() else {
-        return false;
-    };
-
-    let should_refresh = cache
-        .last_checked
-        .map(|last_checked| last_checked.elapsed() >= CLIENT_LOG_CONFIG_REFRESH_INTERVAL)
-        .unwrap_or(true);
-    if should_refresh {
-        cache.enabled = AppConfig::read()
-            .map(|config| {
-                config.debug.server_log_enabled
-                    && config.debug.server_log_level.eq_ignore_ascii_case("debug")
-            })
-            .unwrap_or(false);
-        cache.last_checked = Some(Instant::now());
-    }
-
-    cache.enabled
+    IMEState::performance_log_enabled()
 }
 
 fn duration_millis_u64(duration: Duration) -> u64 {

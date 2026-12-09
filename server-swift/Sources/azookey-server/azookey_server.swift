@@ -633,11 +633,24 @@ private func readAppSettings(at path: URL) throws -> AppSettings {
     return try JSONDecoder().decode(AppSettings.self, from: data)
 }
 
+@MainActor private var cachedConverterRuntimeDirectoryURL: URL?
+@MainActor private var cachedCpuZenzaiBackendSupported: Bool?
+
+@MainActor private func invalidateCachedEnvironment() {
+    cachedConverterRuntimeDirectoryURL = nil
+    cachedCpuZenzaiBackendSupported = nil
+}
+
 @MainActor private func converterRuntimeDirectoryURL() -> URL {
-    engineRuntimeDirectoryURL(
+    if let cachedConverterRuntimeDirectoryURL {
+        return cachedConverterRuntimeDirectoryURL
+    }
+    let resolved = engineRuntimeDirectoryURL(
         appDataPath: ProcessInfo.processInfo.environment["APPDATA"],
         temporaryDirectoryURL: FileManager.default.temporaryDirectory
     )
+    cachedConverterRuntimeDirectoryURL = resolved
+    return resolved
 }
 
 @MainActor private func ensureConverterRuntimeDirectory() {
@@ -668,6 +681,8 @@ private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> 
 
 // Last configuration dispatched to the SDK, not a detected offload result.
 @MainActor var engineRuntimeGpuLayerCount: Int32 = 0
+@MainActor private var hasConfiguredEngineRuntimeGpuLayerCount = false
+@MainActor var engineRuntimeConfigureCallCount = 0
 
 @MainActor func configureEngineRuntime() {
     let shouldOffloadToGpu = shouldOffloadZenzaiToGpu(
@@ -675,8 +690,13 @@ private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> 
         backend: config["backend"] as? String
     )
     let layers: Int32 = shouldOffloadToGpu ? Int32.max : 0
+    if hasConfiguredEngineRuntimeGpuLayerCount && engineRuntimeGpuLayerCount == layers {
+        return
+    }
     KanaKanjiConverterEngineRuntime.configure(gpuLayerCount: layers)
     engineRuntimeGpuLayerCount = layers
+    hasConfiguredEngineRuntimeGpuLayerCount = true
+    engineRuntimeConfigureCallCount += 1
 }
 
 @MainActor private func learningMemoryDirectoryURL(settingsPath: URL?) -> URL {
@@ -1437,8 +1457,13 @@ func effectiveZenzaiRuntimeEnabled(
     return true
 }
 
-private func cpuZenzaiBackendSupportedFromEnvironment() -> Bool {
-    ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_CPU_SUPPORTED"] != "0"
+@MainActor private func cpuZenzaiBackendSupportedFromEnvironment() -> Bool {
+    if let cachedCpuZenzaiBackendSupported {
+        return cachedCpuZenzaiBackendSupported
+    }
+    let supported = ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_CPU_SUPPORTED"] != "0"
+    cachedCpuZenzaiBackendSupported = supported
+    return supported
 }
 
 @MainActor private func setRoman2KanaInputStyle() {
@@ -2150,6 +2175,8 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     return String(text.prefix(maxLength))
 }
 
+@MainActor var zenzaiDiagnosticDetailsBuildCount = 0
+
 @MainActor private func zenzaiDiagnosticDetails(
     snapshot: ZenzaiDiagnosticSnapshot,
     contextLength: Int,
@@ -2159,6 +2186,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     useZenzai: Bool,
     syntheticEndOfText: Bool? = nil
 ) -> String {
+    zenzaiDiagnosticDetailsBuildCount += 1
     var fields = [
         "configured_zenzai=\(snapshot.configuredEnabled)",
         "runtime_zenzai=\(snapshot.runtimeEnabled)",
@@ -2652,23 +2680,26 @@ func cursorPrefixBoundaryFirstClauseResults(
     inputData: ComposingText,
     options: ConvertRequestOptions,
     operation: String,
-    diagnosticDetails: String
+    diagnosticDetails: () -> String
 ) -> ConversionResult {
     var normalOptions = options
     normalOptions.zenzaiMode = .off
 
-    let requestStart = performanceNow()
+    let performanceEnabled = serverLogCallbacks.isPerformanceLogEnabled()
+    let requestStart = performanceEnabled ? performanceNow() : 0
     let converted = normalNBestSupplementConverter.requestCandidates(inputData, options: normalOptions)
-    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
-    performanceLog(
-        operation: operation,
-        stage: "request_normal_nbest_supplement",
-        elapsedMs: requestMs,
-        details: "candidate_count=\(converted.mainResults.count);\(diagnosticDetails)"
-    )
+    if performanceEnabled {
+        let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+        performanceLog(
+            operation: operation,
+            stage: "request_normal_nbest_supplement",
+            elapsedMs: requestMs,
+            details: "candidate_count=\(converted.mainResults.count);\(diagnosticDetails())"
+        )
+    }
     serverLog(
         "DEBUG",
-        "\(operation): normal N-best supplement returned candidateCount=\(converted.mainResults.count) \(diagnosticDetails)"
+        "\(operation): normal N-best supplement returned candidateCount=\(converted.mainResults.count) \(diagnosticDetails())"
     )
 
     return converted
@@ -2687,6 +2718,7 @@ func cursorPrefixBoundaryFirstClauseResults(
 }
 
 @MainActor private func applyLoadedConfig() -> Bool {
+    invalidateCachedEnvironment()
     let loadedSettingsPath = settingsPath()
     var loadedSettings: AppSettings?
     var settingsLoadError: Error?
@@ -2880,6 +2912,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     use_zenzai: Bool
 ) {
     let path = String(cString: path)
+    invalidateCachedEnvironment()
     serverLog("INFO", "Initialize: start path=\(path) use_zenzai=\(use_zenzai)")
     execURL = URL(filePath: path)
     converterDictionaryURL = execURL.appendingPathComponent("Dictionary")
@@ -3488,12 +3521,11 @@ public func free_candidate_list(
     lengthPtr: UnsafeMutablePointer<CInt>,
     allowZenzai: Bool
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
-    let functionStart = performanceNow()
     let performanceEnabled = serverLogCallbacks.isPerformanceLogEnabled()
+    let functionStart = performanceEnabled ? performanceNow() : 0
     let originalHiragana = composingText.convertTarget
     let contextString = (config["context"] as? String) ?? ""
-    let diagnosticSnapshot = zenzaiDiagnosticSnapshot()
-    let runtimeZenzaiEnabled = diagnosticSnapshot.runtimeEnabled && allowZenzai
+    let runtimeZenzaiEnabled = allowZenzai && currentRuntimeZenzaiEnabled()
     let previewState = makeCandidatePreviewComposingText(from: composingText)
     let previewComposingText = previewState.composingText
     let previewHiragana = previewComposingText.convertTarget
@@ -3502,18 +3534,26 @@ public func free_candidate_list(
         inputCount: composingText.input.count,
         hiraganaCount: originalHiragana.count
     )
-    let diagnosticDetails = zenzaiDiagnosticDetails(
-        snapshot: diagnosticSnapshot,
-        contextLength: contextString.count,
-        inputCount: composingText.input.count,
-        hiraganaLength: originalHiragana.count,
-        previewHiraganaLength: previewHiragana.count,
-        useZenzai: useZenzai,
-        syntheticEndOfText: previewState.syntheticEndOfText
-    )
+    var cachedDiagnosticDetails: String?
+    func diagnosticDetails() -> String {
+        if let cachedDiagnosticDetails {
+            return cachedDiagnosticDetails
+        }
+        let built = zenzaiDiagnosticDetails(
+            snapshot: zenzaiDiagnosticSnapshot(),
+            contextLength: contextString.count,
+            inputCount: composingText.input.count,
+            hiraganaLength: originalHiragana.count,
+            previewHiraganaLength: previewHiragana.count,
+            useZenzai: useZenzai,
+            syntheticEndOfText: previewState.syntheticEndOfText
+        )
+        cachedDiagnosticDetails = built
+        return built
+    }
     serverLog(
         "DEBUG",
-        "GetComposedText: start \(diagnosticDetails)"
+        "GetComposedText: start \(diagnosticDetails())"
     )
     let options = getOptions(context: contextString, zenzaiEnabled: useZenzai)
     candidateCrashTrace(
@@ -3521,15 +3561,15 @@ public func free_candidate_list(
         operation: "GetComposedText",
         stage: "requestCandidates",
         state: "begin",
-        details: diagnosticDetails
+        details: diagnosticDetails()
     )
-    serverLog("DEBUG", "GetComposedText: requestCandidates begin \(diagnosticDetails)")
+    serverLog("DEBUG", "GetComposedText: requestCandidates begin \(diagnosticDetails())")
     if performanceEnabled {
         performanceLog(
             operation: "get_composed_text",
             stage: "prepare_request",
             elapsedMs: elapsedPerformanceMilliseconds(since: functionStart),
-            details: diagnosticDetails
+            details: diagnosticDetails()
         )
     }
     let normalNBestConverted: ConversionResult?
@@ -3543,23 +3583,18 @@ public func free_candidate_list(
     } else {
         normalNBestConverted = nil
     }
-    let requestStart = performanceNow()
+    let requestStart = performanceEnabled ? performanceNow() : 0
     let converted = converter.requestCandidates(previewComposingText, options: options)
-    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
-    performanceLog(
-        operation: "get_composed_text",
-        stage: "request_candidates",
-        elapsedMs: requestMs,
-        details: "candidate_count=\(converted.mainResults.count);\(diagnosticDetails)"
-    )
-    candidateCrashTrace(
-        useZenzai: useZenzai,
-        operation: "GetComposedText",
-        stage: "requestCandidates",
-        state: "completed",
-        details: "candidate_count=\(converted.mainResults.count);\(diagnosticDetails)"
-    )
-    serverLog("DEBUG", "GetComposedText: requestCandidates returned candidateCount=\(converted.mainResults.count) \(diagnosticDetails)")
+    if performanceEnabled {
+        let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+        performanceLog(
+            operation: "get_composed_text",
+            stage: "request_candidates",
+            elapsedMs: requestMs,
+            details: "candidate_count=\(converted.mainResults.count);\(diagnosticDetails())"
+        )
+    }
+    serverLog("DEBUG", "GetComposedText: requestCandidates returned candidateCount=\(converted.mainResults.count) \(diagnosticDetails())")
     let mergedMainResults = normalNBestConverted.map {
         mergeZenzaiMainResultsWithNormalNBest(
             zenzaiResults: converted.mainResults,
@@ -3574,16 +3609,9 @@ public func free_candidate_list(
     if let normalNBestConverted {
         serverLog(
             "DEBUG",
-            "GetComposedText: merged Zenzai candidates candidateCount=\(mainResults.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted.mainResults.count) \(diagnosticDetails)"
+            "GetComposedText: merged Zenzai candidates candidateCount=\(mainResults.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted.mainResults.count) \(diagnosticDetails())"
         )
     }
-    candidateCrashTrace(
-        useZenzai: useZenzai,
-        operation: "GetComposedText",
-        stage: "postprocessCandidates",
-        state: "begin",
-        details: "candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);\(diagnosticDetails)"
-    )
     let buildStart = performanceEnabled ? performanceNow() : 0
     var constructCandidateStringMs = 0
     var resolveCandidateCompositionMs = 0
@@ -3641,36 +3669,36 @@ public func free_candidate_list(
             operation: "get_composed_text",
             stage: "construct_candidate_string",
             elapsedMs: constructCandidateStringMs,
-            details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails())"
         )
         performanceLog(
             operation: "get_composed_text",
             stage: "resolve_candidate_composition",
             elapsedMs: resolveCandidateCompositionMs,
-            details: "candidate_count=\(result.count);cache_entries=\(resolutionCache.count);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);cache_entries=\(resolutionCache.count);\(diagnosticDetails())"
         )
         performanceLog(
             operation: "get_composed_text",
             stage: "strdup_candidates",
             elapsedMs: strdupCandidatesMs,
-            details: "candidate_count=\(result.count);string_allocations=\(stringAllocationCount);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);string_allocations=\(stringAllocationCount);\(diagnosticDetails())"
         )
         performanceLog(
             operation: "get_composed_text",
             stage: "build_ffi_candidates_total",
             elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
-            details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);cache_entries=\(resolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);cache_entries=\(resolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
         )
     }
     candidateCrashTrace(
         useZenzai: useZenzai,
         operation: "GetComposedText",
-        stage: "postprocessCandidates",
+        stage: "requestCandidates",
         state: "completed",
-        details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails)"
+        details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails())"
     )
-    serverLog("DEBUG", "GetComposedText: postprocessCandidates completed candidateCount=\(result.count) mainCandidateCount=\(mainResults.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted?.mainResults.count ?? 0) \(diagnosticDetails)")
-    serverLog("DEBUG", "GetComposedText: completed candidateCount=\(result.count) \(diagnosticDetails)")
+    serverLog("DEBUG", "GetComposedText: postprocessCandidates completed candidateCount=\(result.count) mainCandidateCount=\(mainResults.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted?.mainResults.count ?? 0) \(diagnosticDetails())")
+    serverLog("DEBUG", "GetComposedText: completed candidateCount=\(result.count) \(diagnosticDetails())")
 
     return listPointer
 }
@@ -3703,8 +3731,8 @@ public func free_candidate_list(
     requiredInputCount: Int32,
     lengthPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
-    let functionStart = performanceNow()
     let performanceEnabled = serverLogCallbacks.isPerformanceLogEnabled()
+    let functionStart = performanceEnabled ? performanceNow() : 0
     let hiragana = composingText.convertTarget
     let suffixAfterCursor = String(hiragana.dropFirst(composingText.convertTargetCursorPosition))
     let prefixComposingText = composingText.prefixToCursorPosition()
@@ -3725,25 +3753,32 @@ public func free_candidate_list(
     let prefixHiragana = prefixComposingText.convertTarget
     let previewPrefixHiragana = previewPrefixComposingText.convertTarget
     let contextString = (config["context"] as? String) ?? ""
-    let diagnosticSnapshot = zenzaiDiagnosticSnapshot()
-    let runtimeZenzaiEnabled = diagnosticSnapshot.runtimeEnabled
+    let runtimeZenzaiEnabled = currentRuntimeZenzaiEnabled()
     let useZenzai = effectiveZenzaiEnabledForCandidates(
         isConfigured: runtimeZenzaiEnabled,
         inputCount: prefixComposingText.input.count,
         hiraganaCount: prefixHiragana.count
     )
-    let diagnosticDetails = zenzaiDiagnosticDetails(
-        snapshot: diagnosticSnapshot,
-        contextLength: contextString.count,
-        inputCount: prefixComposingText.input.count,
-        hiraganaLength: prefixHiragana.count,
-        previewHiraganaLength: previewPrefixHiragana.count,
-        useZenzai: useZenzai,
-        syntheticEndOfText: previewState.syntheticEndOfText
-    )
+    var cachedDiagnosticDetails: String?
+    func diagnosticDetails() -> String {
+        if let cachedDiagnosticDetails {
+            return cachedDiagnosticDetails
+        }
+        let built = zenzaiDiagnosticDetails(
+            snapshot: zenzaiDiagnosticSnapshot(),
+            contextLength: contextString.count,
+            inputCount: prefixComposingText.input.count,
+            hiraganaLength: prefixHiragana.count,
+            previewHiraganaLength: previewPrefixHiragana.count,
+            useZenzai: useZenzai,
+            syntheticEndOfText: previewState.syntheticEndOfText
+        )
+        cachedDiagnosticDetails = built
+        return built
+    }
     serverLog(
         "DEBUG",
-        "GetComposedTextForCursorPrefix: start suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+        "GetComposedTextForCursorPrefix: start suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
     )
     let options = getOptions(context: contextString, zenzaiEnabled: useZenzai)
     candidateCrashTrace(
@@ -3751,46 +3786,41 @@ public func free_candidate_list(
         operation: "GetComposedTextForCursorPrefix",
         stage: "requestCandidates",
         state: "begin",
-        details: "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+        details: "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
     )
-    serverLog("DEBUG", "GetComposedTextForCursorPrefix: requestCandidates begin suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)")
+    serverLog("DEBUG", "GetComposedTextForCursorPrefix: requestCandidates begin suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())")
     if performanceEnabled {
         performanceLog(
             operation: "get_composed_text_for_cursor_prefix",
             stage: "prepare_request",
             elapsedMs: elapsedPerformanceMilliseconds(since: functionStart),
-            details: "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+            details: "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
         )
     }
-    let totalStart = performanceNow()
+    let totalStart = performanceEnabled ? performanceNow() : 0
     let normalNBestConverted: ConversionResult?
     if useZenzai {
         normalNBestConverted = requestNormalNBestSupplementCandidates(
             inputData: previewPrefixComposingText,
             options: options,
             operation: "get_composed_text_for_cursor_prefix",
-            diagnosticDetails: "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+            diagnosticDetails: { "suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())" }
         )
     } else {
         normalNBestConverted = nil
     }
-    let requestStart = performanceNow()
+    let requestStart = performanceEnabled ? performanceNow() : 0
     let converted = converter.requestCandidates(previewPrefixComposingText, options: options)
-    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
-    performanceLog(
-        operation: "get_composed_text_for_cursor_prefix",
-        stage: "request_candidates",
-        elapsedMs: requestMs,
-        details: "first_clause_candidate_count=\(converted.firstClauseResults.count);main_candidate_count=\(converted.mainResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
-    )
-    candidateCrashTrace(
-        useZenzai: useZenzai,
-        operation: "GetComposedTextForCursorPrefix",
-        stage: "requestCandidates",
-        state: "completed",
-        details: "first_clause_candidate_count=\(converted.firstClauseResults.count);main_candidate_count=\(converted.mainResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
-    )
-    serverLog("DEBUG", "GetComposedTextForCursorPrefix: requestCandidates returned firstClauseCandidateCount=\(converted.firstClauseResults.count) mainCandidateCount=\(converted.mainResults.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)")
+    if performanceEnabled {
+        let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
+        performanceLog(
+            operation: "get_composed_text_for_cursor_prefix",
+            stage: "request_candidates",
+            elapsedMs: requestMs,
+            details: "first_clause_candidate_count=\(converted.firstClauseResults.count);main_candidate_count=\(converted.mainResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
+        )
+    }
+    serverLog("DEBUG", "GetComposedTextForCursorPrefix: requestCandidates returned firstClauseCandidateCount=\(converted.firstClauseResults.count) mainCandidateCount=\(converted.mainResults.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())")
     let cursorPrefixMainResults = normalNBestConverted.map {
         mergeZenzaiMainResultsWithNormalNBest(
             zenzaiResults: converted.mainResults,
@@ -3809,16 +3839,9 @@ public func free_candidate_list(
     if let normalNBestConverted {
         serverLog(
             "DEBUG",
-            "GetComposedTextForCursorPrefix: merged Zenzai candidates firstClauseCandidateCount=\(cursorPrefixFirstClauseResults.count) mainCandidateCount=\(cursorPrefixMainResults.count) zenzaiFirstClauseCandidateCount=\(converted.firstClauseResults.count) zenzaiMainCandidateCount=\(converted.mainResults.count) normalNBestFirstClauseCandidateCount=\(normalNBestConverted.firstClauseResults.count) normalNBestMainCandidateCount=\(normalNBestConverted.mainResults.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+            "GetComposedTextForCursorPrefix: merged Zenzai candidates firstClauseCandidateCount=\(cursorPrefixFirstClauseResults.count) mainCandidateCount=\(cursorPrefixMainResults.count) zenzaiFirstClauseCandidateCount=\(converted.firstClauseResults.count) zenzaiMainCandidateCount=\(converted.mainResults.count) normalNBestFirstClauseCandidateCount=\(normalNBestConverted.firstClauseResults.count) normalNBestMainCandidateCount=\(normalNBestConverted.mainResults.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
         )
     }
-    candidateCrashTrace(
-        useZenzai: useZenzai,
-        operation: "GetComposedTextForCursorPrefix",
-        stage: "postprocessCandidates",
-        state: "begin",
-        details: "phase=first_clause;first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
-    )
     var cursorPrefixResolutionCache: [String: CandidateDisplayResolution] = [:]
     let boundaryFirstClauseResults = cursorPrefixBoundaryFirstClauseResults(
         zenzaiFirstClauseResults: converted.firstClauseResults,
@@ -3850,25 +3873,26 @@ public func free_candidate_list(
         let exactClausePreviewState = makeCandidatePreviewComposingText(
             from: exactClauseComposingText
         )
-        let exactClauseDiagnosticDetails = zenzaiDiagnosticDetails(
-            snapshot: diagnosticSnapshot,
-            contextLength: contextString.count,
-            inputCount: exactClauseComposingText.input.count,
-            hiraganaLength: exactClauseComposingText.convertTarget.count,
-            previewHiraganaLength: exactClausePreviewState.composingText.convertTarget.count,
-            useZenzai: useZenzai,
-            syntheticEndOfText: exactClausePreviewState.syntheticEndOfText
-        )
-        candidateCrashTrace(
-            useZenzai: useZenzai,
-            operation: "GetComposedTextForCursorPrefix",
-            stage: "requestCandidatesExactClause",
-            state: "begin",
-            details: "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-        )
+        var cachedExactClauseDiagnosticDetails: String?
+        func exactClauseDiagnosticDetails() -> String {
+            if let cachedExactClauseDiagnosticDetails {
+                return cachedExactClauseDiagnosticDetails
+            }
+            let built = zenzaiDiagnosticDetails(
+                snapshot: zenzaiDiagnosticSnapshot(),
+                contextLength: contextString.count,
+                inputCount: exactClauseComposingText.input.count,
+                hiraganaLength: exactClauseComposingText.convertTarget.count,
+                previewHiraganaLength: exactClausePreviewState.composingText.convertTarget.count,
+                useZenzai: useZenzai,
+                syntheticEndOfText: exactClausePreviewState.syntheticEndOfText
+            )
+            cachedExactClauseDiagnosticDetails = built
+            return built
+        }
         serverLog(
             "DEBUG",
-            "GetComposedTextForCursorPrefix: requestCandidates exactClause begin correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
+            "GetComposedTextForCursorPrefix: requestCandidates exactClause begin correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails())"
         )
         let exactClauseNormalNBestConverted: ConversionResult?
         if useZenzai {
@@ -3876,12 +3900,12 @@ public func free_candidate_list(
                 inputData: exactClausePreviewState.composingText,
                 options: options,
                 operation: "get_composed_text_for_cursor_prefix_exact_clause",
-                diagnosticDetails: "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
+                diagnosticDetails: { "corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails())" }
             )
         } else {
             exactClauseNormalNBestConverted = nil
         }
-        let exactClauseRequestStart = performanceNow()
+        let exactClauseRequestStart = performanceEnabled ? performanceNow() : 0
         let exactClauseConverted = converter.requestCandidates(
             exactClausePreviewState.composingText,
             options: options
@@ -3896,35 +3920,23 @@ public func free_candidate_list(
         if let exactClauseNormalNBestConverted {
             serverLog(
                 "DEBUG",
-                "GetComposedTextForCursorPrefix: merged exactClause Zenzai candidates candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted.mainResults.count) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
+                "GetComposedTextForCursorPrefix: merged exactClause Zenzai candidates candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted.mainResults.count) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails())"
             )
         }
-        let exactClauseRequestMs = elapsedPerformanceMilliseconds(since: exactClauseRequestStart)
-        performanceLog(
-            operation: "get_composed_text_for_cursor_prefix",
-            stage: "request_candidates_exact_clause",
-            elapsedMs: exactClauseRequestMs,
-            details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-        )
-        candidateCrashTrace(
-            useZenzai: useZenzai,
-            operation: "GetComposedTextForCursorPrefix",
-            stage: "requestCandidatesExactClause",
-            state: "completed",
-            details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails)"
-        )
+        if performanceEnabled {
+            let exactClauseRequestMs = elapsedPerformanceMilliseconds(since: exactClauseRequestStart)
+            performanceLog(
+                operation: "get_composed_text_for_cursor_prefix",
+                stage: "request_candidates_exact_clause",
+                elapsedMs: exactClauseRequestMs,
+                details: "candidate_count=\(exactClauseResults.count);zenzai_candidate_count=\(exactClauseConverted.mainResults.count);normal_nbest_candidate_count=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0);corresponding_count=\(firstClauseCorrespondingCount);\(exactClauseDiagnosticDetails())"
+            )
+        }
         serverLog(
             "DEBUG",
-            "GetComposedTextForCursorPrefix: requestCandidates exactClause returned candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails)"
+            "GetComposedTextForCursorPrefix: requestCandidates exactClause returned candidateCount=\(exactClauseResults.count) zenzaiCandidateCount=\(exactClauseConverted.mainResults.count) normalNBestCandidateCount=\(exactClauseNormalNBestConverted?.mainResults.count ?? 0) correspondingCount=\(firstClauseCorrespondingCount) \(exactClauseDiagnosticDetails())"
         )
     }
-    candidateCrashTrace(
-        useZenzai: useZenzai,
-        operation: "GetComposedTextForCursorPrefix",
-        stage: "postprocessCandidates",
-        state: "begin",
-        details: "phase=merge;preliminary_candidate_count=\(preliminaryCursorPrefixResults.count);exact_clause_candidate_count=\(exactClauseResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
-    )
     let rawCursorPrefixResults = exactClauseResults.isEmpty
         ? preliminaryCursorPrefixResults
         : cursorPrefixCandidateDisplayResults(
@@ -3941,13 +3953,15 @@ public func free_candidate_list(
         prioritizeLearningSelectionOverrides(rawCursorPrefixResults, ruby: previewPrefixHiragana) { $0.candidate },
         hiragana: previewPrefixHiragana + suffixAfterCursor
     ) { $0.candidate }
-    let totalMs = elapsedPerformanceMilliseconds(since: totalStart)
-    performanceLog(
-        operation: "get_composed_text_for_cursor_prefix",
-        stage: "total_before_ffi_candidates",
-        elapsedMs: totalMs,
-        details: "candidate_count=\(cursorPrefixResults.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
-    )
+    if performanceEnabled {
+        let totalMs = elapsedPerformanceMilliseconds(since: totalStart)
+        performanceLog(
+            operation: "get_composed_text_for_cursor_prefix",
+            stage: "total_before_ffi_candidates",
+            elapsedMs: totalMs,
+            details: "candidate_count=\(cursorPrefixResults.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
+        )
+    }
     let buildStart = performanceEnabled ? performanceNow() : 0
     var resolveCandidateCompositionMs = 0
     var strdupCandidatesMs = 0
@@ -4001,30 +4015,30 @@ public func free_candidate_list(
             operation: "get_composed_text_for_cursor_prefix",
             stage: "resolve_candidate_composition",
             elapsedMs: resolveCandidateCompositionMs,
-            details: "candidate_count=\(result.count);cache_entries=\(cursorPrefixResolutionCache.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);cache_entries=\(cursorPrefixResolutionCache.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
         )
         performanceLog(
             operation: "get_composed_text_for_cursor_prefix",
             stage: "strdup_candidates",
             elapsedMs: strdupCandidatesMs,
-            details: "candidate_count=\(result.count);string_allocations=\(stringAllocationCount);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);string_allocations=\(stringAllocationCount);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
         )
         performanceLog(
             operation: "get_composed_text_for_cursor_prefix",
             stage: "build_ffi_candidates_total",
             elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
-            details: "candidate_count=\(result.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);cache_entries=\(cursorPrefixResolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+            details: "candidate_count=\(result.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);cache_entries=\(cursorPrefixResolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
         )
     }
     candidateCrashTrace(
         useZenzai: useZenzai,
         operation: "GetComposedTextForCursorPrefix",
-        stage: "postprocessCandidates",
+        stage: "requestCandidates",
         state: "completed",
-        details: "candidate_count=\(result.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)"
+        details: "candidate_count=\(result.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
     )
-    serverLog("DEBUG", "GetComposedTextForCursorPrefix: postprocessCandidates completed candidateCount=\(result.count) firstClauseCandidateCount=\(cursorPrefixFirstClauseResults.count) mainCandidateCount=\(cursorPrefixMainResults.count) zenzaiFirstClauseCandidateCount=\(converted.firstClauseResults.count) zenzaiMainCandidateCount=\(converted.mainResults.count) normalNBestFirstClauseCandidateCount=\(normalNBestConverted?.firstClauseResults.count ?? 0) normalNBestMainCandidateCount=\(normalNBestConverted?.mainResults.count ?? 0) exactClauseCandidateCount=\(exactClauseResults.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)")
-    serverLog("DEBUG", "GetComposedTextForCursorPrefix: completed candidateCount=\(result.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails)")
+    serverLog("DEBUG", "GetComposedTextForCursorPrefix: postprocessCandidates completed candidateCount=\(result.count) firstClauseCandidateCount=\(cursorPrefixFirstClauseResults.count) mainCandidateCount=\(cursorPrefixMainResults.count) zenzaiFirstClauseCandidateCount=\(converted.firstClauseResults.count) zenzaiMainCandidateCount=\(converted.mainResults.count) normalNBestFirstClauseCandidateCount=\(normalNBestConverted?.firstClauseResults.count ?? 0) normalNBestMainCandidateCount=\(normalNBestConverted?.mainResults.count ?? 0) exactClauseCandidateCount=\(exactClauseResults.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())")
+    serverLog("DEBUG", "GetComposedTextForCursorPrefix: completed candidateCount=\(result.count) suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())")
 
     return listPointer
 }

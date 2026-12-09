@@ -78,6 +78,7 @@ impl ITfThreadMgrEventSink_Impl for TextServiceFactory_Impl {
         // A modifier key-up can be delivered to the newly focused thread or
         // document instead of this text service.
         self.clear_tracked_modifier_key_state();
+        IMEState::mark_app_config_stale();
 
         // if focus is changed, the text layout sink should be updated
         if let Some(focus) = focus {
@@ -114,6 +115,7 @@ impl ITfThreadFocusSink_Impl for TextServiceFactory_Impl {
     #[macros::anyhow]
     fn OnSetThreadFocus(&self) -> Result<()> {
         self.clear_tracked_modifier_key_state();
+        IMEState::mark_app_config_stale();
         let focus = {
             let text_service = self.borrow()?;
             let thread_mgr = text_service.thread_mgr()?;

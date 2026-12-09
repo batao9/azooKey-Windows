@@ -6187,24 +6187,17 @@ impl TextServiceFactory {
                 }
             }
 
-            #[allow(clippy::let_and_return)]
-            let (composition, mode) = {
+            let mode = IMEState::input_mode()?;
+            let has_deferred_input = self.native_replay_pending()? || {
                 let text_service = self.borrow()?;
-                let composition = text_service.borrow_composition()?.clone();
-                let mode = IMEState::input_mode()?;
-                (composition, mode)
+                let composition = text_service.borrow_composition()?;
+                !composition.deferred_actions.is_empty() || !composition.deferred_inputs.is_empty()
             };
-            let has_deferred_input = self.native_replay_pending()?
-                || !composition.deferred_actions.is_empty()
-                || !composition.deferred_inputs.is_empty();
-            let projected =
-                has_deferred_input.then(|| Self::deferred_projection(&composition, mode.clone()));
-            let temporary_latin = projected
-                .as_ref()
-                .map(|projection| projection.temporary_latin)
-                .unwrap_or(composition.temporary_latin);
-            if temporary_latin && is_shift_key && !is_shift_left && !is_shift_right {
-                if let Some(projection) = projected {
+
+            if has_deferred_input {
+                let composition = self.borrow()?.borrow_composition()?.clone();
+                let projection = Self::deferred_projection(&composition, mode);
+                if projection.temporary_latin && is_shift_key && !is_shift_left && !is_shift_right {
                     if phase == KeyEventPhase::Handle {
                         self.enqueue_deferred_actions(
                             &composition,
@@ -6220,40 +6213,36 @@ impl TextServiceFactory {
                         config_snapshot,
                     )));
                 }
-                return Ok(Some((
-                    vec![ClientAction::SetTemporaryLatinShiftPending(true)],
-                    composition.state.clone(),
-                    config_snapshot,
-                )));
-            }
 
-            let should_clear_shift_pending =
-                composition.temporary_latin_shift_pending && !is_shift_key;
+                let should_clear_shift_pending =
+                    composition.temporary_latin_shift_pending && !is_shift_key;
 
-            let action = if is_alt_backquote || is_eisu {
-                UserAction::ToggleInputMode
-            } else if is_ctrl_enter {
-                UserAction::CommitFirstClause
-            } else if is_ctrl_down {
-                UserAction::CommitAndNextClause
-            } else if let Some(function) = ctrl_conversion_function {
-                UserAction::Function(function)
-            } else if is_shift_left {
-                UserAction::AdjustClauseBoundary(-1)
-            } else if is_shift_right {
-                UserAction::AdjustClauseBoundary(1)
-            } else {
-                UserAction::try_from(wparam.0)?
-            };
+                let action = if is_alt_backquote || is_eisu {
+                    UserAction::ToggleInputMode
+                } else if is_ctrl_enter {
+                    UserAction::CommitFirstClause
+                } else if is_ctrl_down {
+                    UserAction::CommitAndNextClause
+                } else if let Some(function) = ctrl_conversion_function {
+                    UserAction::Function(function)
+                } else if is_shift_left {
+                    UserAction::AdjustClauseBoundary(-1)
+                } else if is_shift_right {
+                    UserAction::AdjustClauseBoundary(1)
+                } else {
+                    UserAction::try_from(wparam.0)?
+                };
 
-            let deferred_user_action = DeferredUserAction {
-                action,
-                is_shift_pressed,
-                is_shift_key,
-                shift_alphabet_shortcut: Self::is_shift_alphabet_shortcut(wparam, is_shift_pressed),
-            };
+                let deferred_user_action = DeferredUserAction {
+                    action,
+                    is_shift_pressed,
+                    is_shift_key,
+                    shift_alphabet_shortcut: Self::is_shift_alphabet_shortcut(
+                        wparam,
+                        is_shift_pressed,
+                    ),
+                };
 
-            if has_deferred_input {
                 if !self.process_deferred_user_action(
                     &composition,
                     deferred_user_action,
@@ -6275,13 +6264,61 @@ impl TextServiceFactory {
                 )));
             }
 
-            let Some((transition, actions)) = Self::plan_deferred_user_action(
-                &composition,
-                &deferred_user_action,
-                &mode,
-                app_config,
-                romaji_lookup,
-            ) else {
+            let action = if is_alt_backquote || is_eisu {
+                Some(UserAction::ToggleInputMode)
+            } else if is_ctrl_enter {
+                Some(UserAction::CommitFirstClause)
+            } else if is_ctrl_down {
+                Some(UserAction::CommitAndNextClause)
+            } else if let Some(function) = ctrl_conversion_function {
+                Some(UserAction::Function(function))
+            } else if is_shift_left {
+                Some(UserAction::AdjustClauseBoundary(-1))
+            } else if is_shift_right {
+                Some(UserAction::AdjustClauseBoundary(1))
+            } else {
+                None
+            };
+
+            let (planned, should_clear_shift_pending) = {
+                let text_service = self.borrow()?;
+                let composition = text_service.borrow_composition()?;
+                if composition.temporary_latin && is_shift_key && !is_shift_left && !is_shift_right
+                {
+                    return Ok(Some((
+                        vec![ClientAction::SetTemporaryLatinShiftPending(true)],
+                        composition.state.clone(),
+                        config_snapshot,
+                    )));
+                }
+                let should_clear_shift_pending =
+                    composition.temporary_latin_shift_pending && !is_shift_key;
+                let action = match action {
+                    Some(action) => action,
+                    None => UserAction::try_from(wparam.0)?,
+                };
+                let deferred_user_action = DeferredUserAction {
+                    action,
+                    is_shift_pressed,
+                    is_shift_key,
+                    shift_alphabet_shortcut: Self::is_shift_alphabet_shortcut(
+                        wparam,
+                        is_shift_pressed,
+                    ),
+                };
+                (
+                    Self::plan_deferred_user_action(
+                        &composition,
+                        &deferred_user_action,
+                        &mode,
+                        app_config,
+                        romaji_lookup,
+                    ),
+                    should_clear_shift_pending,
+                )
+            };
+
+            let Some((transition, actions)) = planned else {
                 if phase == KeyEventPhase::Handle {
                     self.clear_temporary_latin_shift_pending_if_needed(should_clear_shift_pending)?;
                 }
@@ -6335,16 +6372,14 @@ impl TextServiceFactory {
         }
         let shift_only = !self.borrow()?.shift_key_used_in_chord;
 
-        let composition = {
+        let has_deferred_input = self.native_replay_pending()? || {
             let text_service = self.borrow()?;
-            let composition = text_service.borrow_composition()?.clone();
-            composition
+            let composition = text_service.borrow_composition()?;
+            !composition.deferred_actions.is_empty() || !composition.deferred_inputs.is_empty()
         };
 
-        if self.native_replay_pending()?
-            || !composition.deferred_actions.is_empty()
-            || !composition.deferred_inputs.is_empty()
-        {
+        if has_deferred_input {
+            let composition = self.borrow()?.borrow_composition()?.clone();
             let projection = Self::deferred_projection(&composition, IMEState::input_mode()?);
             if !projection.temporary_latin_shift_pending {
                 return Ok(None);
@@ -6368,12 +6403,22 @@ impl TextServiceFactory {
             return Ok(Some((Vec::new(), composition.state.clone())));
         }
 
-        if !composition.temporary_latin_shift_pending {
+        let (temporary_latin, temporary_latin_shift_pending, state) = {
+            let text_service = self.borrow()?;
+            let composition = text_service.borrow_composition()?;
+            (
+                composition.temporary_latin,
+                composition.temporary_latin_shift_pending,
+                composition.state.clone(),
+            )
+        };
+
+        if !temporary_latin_shift_pending {
             return Ok(None);
         }
 
         let mut actions = vec![ClientAction::SetTemporaryLatinShiftPending(false)];
-        if composition.temporary_latin && shift_only {
+        if temporary_latin && shift_only {
             actions.insert(0, ClientAction::SetTemporaryLatin(false));
         }
 
@@ -6383,7 +6428,7 @@ impl TextServiceFactory {
             return Ok(None);
         }
 
-        Ok(Some((actions, composition.state.clone())))
+        Ok(Some((actions, state)))
     }
 
     pub(crate) fn has_deferred_input(&self) -> Result<bool> {
@@ -7321,7 +7366,7 @@ impl TextServiceFactory {
         let trace_request_id = current_input_trace_request_id();
         let total_start = trace_request_id.map(|_| Instant::now());
         let requested_transition = transition.clone();
-        let mut retry_actions = None;
+        let mut effective_actions: Vec<DeferredClientAction> = Vec::new();
         let mut failed_action_index = 0usize;
         let mut failed_ledger_snapshot = None;
         let mut terminal_ui_cleanup_delegated_to_followup = false;
@@ -7335,27 +7380,26 @@ impl TextServiceFactory {
             };
             let app_config = config_snapshot.app_config();
             let romaji_lookup = config_snapshot.romaji_lookup();
-            let mut effective_actions = composition.deferred_actions.clone();
+            let initial_has_tip_composition = composition.tip_composition.is_some();
+            let initial_state = composition.state;
+            let initial_temporary_latin = composition.temporary_latin;
+
+            effective_actions = composition.deferred_actions;
             effective_actions.extend(actions.iter().cloned().map(|action| DeferredClientAction {
                 action,
                 transition: transition.clone(),
             }));
-            retry_actions = Some(effective_actions.clone());
             let actions = effective_actions.as_slice();
-            let action_values = effective_actions
-                .iter()
-                .map(|deferred| deferred.action.clone())
-                .collect::<Vec<_>>();
 
-            let mut preview = composition.preview.clone();
-            let mut suffix = composition.suffix.clone();
-            let mut raw_input = composition.raw_input.clone();
-            let mut raw_hiragana = composition.raw_hiragana.clone();
-            let mut fixed_prefix = composition.fixed_prefix.clone();
+            let mut preview = composition.preview;
+            let mut suffix = composition.suffix;
+            let mut raw_input = composition.raw_input;
+            let mut raw_hiragana = composition.raw_hiragana;
+            let mut fixed_prefix = composition.fixed_prefix;
             let mut corresponding_count = composition.corresponding_count;
-            let mut candidates = composition.candidates.clone();
-            let mut clause_snapshots = composition.clause_snapshots.clone();
-            let mut future_clause_snapshots = composition.future_clause_snapshots.clone();
+            let mut candidates = composition.candidates;
+            let mut clause_snapshots = composition.clause_snapshots;
+            let mut future_clause_snapshots = composition.future_clause_snapshots;
             let mut current_clause_is_split_derived = composition.current_clause_is_split_derived;
             let mut current_clause_is_direct_split_remainder =
                 composition.current_clause_is_direct_split_remainder;
@@ -7366,17 +7410,16 @@ impl TextServiceFactory {
             let mut current_clause_right_boundary_displacement =
                 composition.current_clause_right_boundary_displacement;
             let mut current_clause_right_boundary_origin =
-                composition.current_clause_right_boundary_origin.clone();
+                composition.current_clause_right_boundary_origin;
             let mut current_clause_split_group_id = composition.current_clause_split_group_id;
             let mut current_clause_consumed_prefix_restore =
-                composition.current_clause_consumed_prefix_restore.clone();
-            let mut current_clause_remainder_origin =
-                composition.current_clause_remainder_origin.clone();
+                composition.current_clause_consumed_prefix_restore;
+            let mut current_clause_remainder_origin = composition.current_clause_remainder_origin;
             let mut next_split_group_id = composition.next_split_group_id;
             let mut selection_index = composition.selection_index;
             let mut temporary_latin = composition.temporary_latin;
             let mut temporary_latin_shift_pending = composition.temporary_latin_shift_pending;
-            let mut reconversion_original = composition.reconversion_original.clone();
+            let mut reconversion_original = composition.reconversion_original;
             let mut ipc_service;
             let mut transition = transition;
             let mut deferred_clause_navigation_ready_ui_sync = None;
@@ -7445,6 +7488,44 @@ impl TextServiceFactory {
                     persisted.temporary_latin = temporary_latin;
                     persisted.temporary_latin_shift_pending = temporary_latin_shift_pending;
                     persisted.reconversion_original = reconversion_original.clone();
+                }};
+            }
+
+            macro_rules! persist_local_state_move {
+                ($deferred_actions:expr) => {{
+                    let text_service = self.borrow()?;
+                    let mut persisted = text_service.borrow_mut_composition()?;
+                    persisted.preview = preview;
+                    persisted.state = transition;
+                    persisted.selection_index = selection_index;
+                    persisted.raw_input = raw_input;
+                    persisted.raw_hiragana = raw_hiragana;
+                    persisted.fixed_prefix = fixed_prefix;
+                    persisted.candidates = candidates;
+                    persisted.clause_snapshots = clause_snapshots;
+                    persisted.future_clause_snapshots = future_clause_snapshots;
+                    persisted.current_clause_is_split_derived = current_clause_is_split_derived;
+                    persisted.current_clause_is_direct_split_remainder =
+                        current_clause_is_direct_split_remainder;
+                    persisted.current_clause_is_pending_remainder =
+                        current_clause_is_pending_remainder;
+                    persisted.current_clause_has_split_left_neighbor =
+                        current_clause_has_split_left_neighbor;
+                    persisted.current_clause_right_boundary_displacement =
+                        current_clause_right_boundary_displacement;
+                    persisted.current_clause_right_boundary_origin =
+                        current_clause_right_boundary_origin;
+                    persisted.current_clause_split_group_id = current_clause_split_group_id;
+                    persisted.current_clause_consumed_prefix_restore =
+                        current_clause_consumed_prefix_restore;
+                    persisted.current_clause_remainder_origin = current_clause_remainder_origin;
+                    persisted.next_split_group_id = next_split_group_id;
+                    persisted.suffix = suffix;
+                    persisted.corresponding_count = corresponding_count;
+                    persisted.temporary_latin = temporary_latin;
+                    persisted.temporary_latin_shift_pending = temporary_latin_shift_pending;
+                    persisted.reconversion_original = reconversion_original;
+                    persisted.deferred_actions = $deferred_actions;
                 }};
             }
 
@@ -7574,7 +7655,7 @@ impl TextServiceFactory {
                                 Self::merge_preview_with_prefix(&fixed_prefix, &selected.text);
                             suffix = selected.sub_text.clone();
                             raw_hiragana = selected.hiragana;
-                            if composition.tip_composition.is_some() {
+                            if initial_has_tip_composition {
                                 render_local_text!();
                                 self.sync_candidate_window_after_text_update(
                                     &mut ipc_service,
@@ -7595,7 +7676,9 @@ impl TextServiceFactory {
                 failed_ledger_snapshot = Some(ipc_service.input_ledger_snapshot());
                 transition = deferred.transition.clone();
                 let action = &deferred.action;
-                if Self::action_needs_context_update(action, reconversion_original.is_some()) {
+                if Self::action_needs_context_update(action, reconversion_original.is_some())
+                    && !self.can_reuse_active_composition_context(&ipc_service)
+                {
                     IMEState::set_ipc_service(ipc_service.clone())?;
                     self.update_context(&format!("{preview}{suffix}"))?;
                     ipc_service = IMEState::ipc_service()?.context("ipc_service is None")?;
@@ -7663,8 +7746,8 @@ impl TextServiceFactory {
                     } => {
                         if learning_blocked
                             || (app_config.general.jev_conversion
-                                && composition.state == CompositionState::Composing
-                                && !composition.temporary_latin)
+                                && initial_state == CompositionState::Composing
+                                && !initial_temporary_latin)
                         {
                             tracing::debug!(
                                 ?scope,
@@ -8363,6 +8446,10 @@ impl TextServiceFactory {
                                 "clause_navigation_ready returned empty composition"
                             );
                         } else if effect.applied {
+                            let action_values = actions
+                                .iter()
+                                .map(|deferred| deferred.action.clone())
+                                .collect::<Vec<_>>();
                             let defer_ui_sync = Self::should_defer_clause_navigation_ready_sync(
                                 &action_values,
                                 action_index,
@@ -9304,22 +9391,20 @@ impl TextServiceFactory {
                     return Err(ipc_service.recovery_pending_error());
                 }
                 Self::reconcile_canonical_input_after_edit(action, &candidates, &mut raw_input);
-                persist_local_state!();
                 if yield_after_preview
                     && matches!(action, ClientAction::CommitPreviewAndAppend { .. })
                 {
-                    self.borrow()?.borrow_mut_composition()?.deferred_actions =
-                        deferred_action_suffix(actions, action_index + 1);
+                    let remaining_deferred = deferred_action_suffix(actions, action_index + 1);
+                    persist_local_state_move!(remaining_deferred);
                     IMEState::set_ipc_service(ipc_service)?;
                     return Ok(());
                 }
+                if action_index + 1 < actions.len() {
+                    persist_local_state!();
+                }
             }
 
-            persist_local_state!();
-            self.borrow()?
-                .borrow_mut_composition()?
-                .deferred_actions
-                .clear();
+            persist_local_state_move!(Vec::new());
 
             if let Err(error) = IMEState::set_ipc_service(ipc_service) {
                 tracing::warn!(
@@ -9361,8 +9446,8 @@ impl TextServiceFactory {
         }
 
         if result.as_ref().is_err_and(requires_action_recovery) {
-            if let Some(actions) = retry_actions.as_ref() {
-                let deferred = deferred_action_suffix(actions, failed_action_index);
+            if !effective_actions.is_empty() {
+                let deferred = deferred_action_suffix(&effective_actions, failed_action_index);
                 if let Ok(text_service) = self.borrow() {
                     if let Ok(mut composition) = text_service.borrow_mut_composition() {
                         composition.deferred_actions = deferred;
