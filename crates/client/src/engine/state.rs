@@ -193,15 +193,12 @@ mod tests {
     #[test]
     fn app_config_snapshot_reuses_cache_within_refresh_interval_and_refreshes_when_stale() {
         let root = unique_test_dir("config-refresh-interval");
-        let config_root = root.join("Azookey");
-        fs::create_dir_all(&config_root).expect("temp config dir should be created");
-        let settings_path = config_root.join("settings.json");
-        fs::write(
-            &settings_path,
-            r#"{"debug":{"server_log_enabled":false,"server_log_level":"info"}}"#,
-        )
-        .expect("initial settings should be written");
         let _appdata = AppDataGuard::set(&root);
+
+        let mut config = AppConfig::default();
+        config.debug.server_log_enabled = false;
+        config.debug.server_log_level = "info".to_string();
+        config.write().expect("initial settings should be written");
 
         {
             let mut state = IMEState::get().unwrap();
@@ -213,11 +210,11 @@ mod tests {
         let initial = IMEState::app_config_snapshot_at(start).unwrap();
         assert!(!initial.performance_log_enabled());
 
-        fs::write(
-            &settings_path,
-            r#"{ "debug": { "server_log_enabled": true, "server_log_level": "debug" } }"#,
-        )
-        .expect("updated settings should be written");
+        config.debug.server_log_enabled = true;
+        config.debug.server_log_level = "debug".to_string();
+        // Change byte length as well so the cache key updates deterministically even within one mtime tick.
+        config.zenzai.profile = "refresh-interval-updated".to_string();
+        config.write().expect("updated settings should be written");
 
         // Within the refresh interval, no metadata check or reload happens.
         let within_interval =
@@ -232,11 +229,10 @@ mod tests {
         assert_ne!(after_interval.cache_key, initial.cache_key);
 
         // Explicit stale invalidation (e.g. on focus change) refreshes immediately.
-        fs::write(
-            &settings_path,
-            r#"{"debug":{"server_log_enabled":false,"server_log_level":"info"}}"#,
-        )
-        .expect("restored settings should be written");
+        let restored = AppConfig::default();
+        restored
+            .write()
+            .expect("restored settings should be written");
         IMEState::mark_app_config_stale();
         let after_focus =
             IMEState::app_config_snapshot_at(start + APP_CONFIG_REFRESH_INTERVAL).unwrap();
