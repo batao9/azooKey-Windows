@@ -434,11 +434,14 @@ impl IMEState {
         };
 
         let mut state = Self::get()?;
-        if let Some(snapshot) = &state.app_config_snapshot {
-            if snapshot.cache_key.as_ref() == &cache_key {
-                state.app_config_last_checked = Some(now);
-                return Ok(snapshot.clone());
-            }
+        if let Some(snapshot) = state
+            .app_config_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.cache_key.as_ref() == &cache_key)
+            .cloned()
+        {
+            state.app_config_last_checked = Some(now);
+            return Ok(snapshot);
         }
         if let Some(error) = inspect_error {
             tracing::error!("Failed to inspect settings; using cached/default config: {error}");
@@ -456,9 +459,9 @@ impl IMEState {
                     path.display(),
                     source
                 );
-                if let Some(snapshot) = &state.app_config_snapshot {
+                if let Some(snapshot) = state.app_config_snapshot.clone() {
                     state.app_config_last_checked = Some(now);
-                    return Ok(snapshot.clone());
+                    return Ok(snapshot);
                 }
 
                 Ok(AppConfigSnapshot::new(

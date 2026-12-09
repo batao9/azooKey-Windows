@@ -1065,7 +1065,8 @@ impl TextServiceFactory {
     pub fn shift_start(&self, text: &str, subtext: &str) -> Result<()> {
         let shift_target = {
             let text_service = self.borrow()?;
-            if let Some(composition) = text_service.borrow_composition()?.tip_composition.clone() {
+            let composition = text_service.borrow_composition()?.tip_composition.clone();
+            if let Some(composition) = composition {
                 Some((
                     text_service.tid,
                     composition,
