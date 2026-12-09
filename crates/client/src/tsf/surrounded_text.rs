@@ -1,7 +1,11 @@
 // reference to the original code:
 // https://github.com/google/mozc/blob/master/src/win32/tip/tip_surrounding_text.cc
 
-use std::{mem::ManuallyDrop, rc::Rc, time::Instant};
+use std::{
+    mem::ManuallyDrop,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use windows::{
@@ -14,7 +18,10 @@ use windows::{
 };
 
 use crate::{
-    engine::{ipc_service::current_input_trace_request_id, state::IMEState},
+    engine::{
+        ipc_service::{current_input_trace_request_id, IPCService},
+        state::IMEState,
+    },
     extension::utf16_code_unit_len,
 };
 
@@ -22,6 +29,10 @@ use super::{edit_session::read_edit_session, factory::TextServiceFactory};
 
 fn preview_end_shift(preview: &str) -> anyhow::Result<i32> {
     Ok(-utf16_code_unit_len(preview)?)
+}
+
+fn com_identity<I: Interface>(interface: &I) -> Result<usize> {
+    Ok(interface.cast::<IUnknown>()?.as_raw() as usize)
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -209,6 +220,41 @@ impl TextServiceFactory {
         }
     }
 
+    pub(crate) fn can_reuse_active_composition_context(&self, ipc_service: &IPCService) -> bool {
+        let reusable = (|| -> Result<bool> {
+            let text_service = self.borrow()?;
+            let source_context = text_service.context::<ITfContext>()?;
+            let Some(composition) = text_service.borrow_composition()?.tip_composition.clone()
+            else {
+                return Ok(false);
+            };
+            let source_context_raw = com_identity(&source_context)?;
+            let tip_composition_raw = com_identity(&composition)?;
+            Ok(text_service
+                .surrounding_text_context_state
+                .can_reuse_for_active_composition(
+                    ipc_service.context_cache_key(),
+                    source_context_raw,
+                    tip_composition_raw,
+                ))
+        })()
+        .unwrap_or(false);
+
+        if reusable {
+            if let Some(request_id) = current_input_trace_request_id() {
+                ipc_service.log_client_performance(
+                    request_id,
+                    "update_context",
+                    "edit_session",
+                    Duration::ZERO,
+                    "status=skipped;reason=cached_active_composition".to_string(),
+                );
+            }
+        }
+
+        reusable
+    }
+
     pub fn update_context(&self, preview: &str) -> Result<Option<String>> {
         self.update_context_with_scope_check(preview, false, None)
     }
@@ -234,19 +280,58 @@ impl TextServiceFactory {
         let trace_request_id = current_input_trace_request_id();
         let total_start = trace_request_id.map(|_| Instant::now());
         let result: Result<Option<String>> = (|| unsafe {
-            let (tid, source_context, parent_context, composition, generation) = {
+            let (tid, source_context, composition, generation) = {
                 let text_service = self.borrow()?;
                 let context = text_service.context::<ITfContext>()?;
-                let parent_context = self.to_parent_context_if_exists(Some(context.clone()))?;
                 let composition = text_service.borrow_composition()?.tip_composition.clone();
                 (
                     text_service.tid,
                     context,
-                    parent_context,
                     composition,
                     text_service.surrounding_text_context_state.generation,
                 )
             };
+            let source_context_raw = com_identity(&source_context)?;
+            let tip_composition_raw = composition.as_ref().map(com_identity).transpose()?;
+
+            if !for_jev && committed.is_none() {
+                if let Some(tip_composition_raw) = tip_composition_raw {
+                    if let Some(ipc_service) = IMEState::ipc_service()? {
+                        let cached = {
+                            let text_service = self.borrow()?;
+                            text_service
+                                .surrounding_text_context_state
+                                .can_reuse_for_active_composition(
+                                    ipc_service.context_cache_key(),
+                                    source_context_raw,
+                                    tip_composition_raw,
+                                )
+                                .then(|| {
+                                    text_service
+                                        .surrounding_text_context_state
+                                        .cached_context()
+                                        .to_owned()
+                                })
+                        };
+                        if let Some(cached_context) = cached {
+                            if let Some(request_id) = trace_request_id {
+                                Self::log_update_context_performance(
+                                    request_id,
+                                    "edit_session",
+                                    Instant::now(),
+                                    format!(
+                                        "status=skipped;reason=cached_active_composition;preview_len={}",
+                                        preview.chars().count()
+                                    ),
+                                );
+                            }
+                            return Ok(Some(cached_context));
+                        }
+                    }
+                }
+            }
+
+            let parent_context = self.to_parent_context_if_exists(Some(source_context.clone()))?;
 
             let edit_session_start = trace_request_id.map(|_| Instant::now());
             let preview_end_shift = preview_end_shift(preview)?;
@@ -355,13 +440,28 @@ impl TextServiceFactory {
             };
 
             let connection_id = ipc_service.connection_id();
+            // Speculative pre-commit continuation reads (`committed.is_some()`) run before
+            // the TSF shift commits; never arm active-composition reuse until a post-commit
+            // read observes the committed document directly.
+            let active_composition_scope = (read_succeeded && committed.is_none())
+                .then(|| tip_composition_raw.map(|comp_raw| (source_context_raw, comp_raw)))
+                .flatten();
             let should_set_context = {
-                let text_service = self.borrow_mut()?;
-                text_service.surrounding_text_context_state.should_send(
+                let mut text_service = self.borrow_mut()?;
+                let should_send = text_service.surrounding_text_context_state.should_send(
                     ipc_service.context_cache_key(),
                     &preceding_text,
                     &surrounding.right,
-                )
+                );
+                if !should_send {
+                    text_service
+                        .surrounding_text_context_state
+                        .remember_active_composition_scope(
+                            ipc_service.context_cache_key(),
+                            active_composition_scope,
+                        );
+                }
+                should_send
             };
             if !should_set_context {
                 if let Some(request_id) = trace_request_id {
@@ -385,11 +485,14 @@ impl TextServiceFactory {
                 if text_service.surrounding_text_context_state.generation != generation {
                     return Err(SupersededContext.into());
                 }
-                text_service.surrounding_text_context_state.remember(
-                    ipc_service.context_cache_key(),
-                    &preceding_text,
-                    &surrounding.right,
-                );
+                text_service
+                    .surrounding_text_context_state
+                    .remember_active_composition_read(
+                        ipc_service.context_cache_key(),
+                        active_composition_scope,
+                        &preceding_text,
+                        &surrounding.right,
+                    );
             }
             IMEState::set_ipc_service(ipc_service)?;
 

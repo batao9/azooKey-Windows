@@ -115,6 +115,7 @@ pub struct SurroundingTextContextState {
     connection_id: Option<(u64, u64)>,
     context: String,
     right_context: String,
+    active_composition_scope: Option<(usize, usize)>,
     pub(crate) generation: u64,
 }
 
@@ -131,17 +132,53 @@ impl SurroundingTextContextState {
     }
 
     pub fn remember(&mut self, connection_id: (u64, u64), context: &str, right_context: &str) {
+        self.remember_active_composition_read(connection_id, None, context, right_context);
+    }
+
+    pub(crate) fn remember_active_composition_read(
+        &mut self,
+        connection_id: (u64, u64),
+        active_composition_scope: Option<(usize, usize)>,
+        context: &str,
+        right_context: &str,
+    ) {
         self.connection_id = Some(connection_id);
+        self.active_composition_scope = active_composition_scope;
         self.context.clear();
         self.context.push_str(context);
         self.right_context.clear();
         self.right_context.push_str(right_context);
     }
 
+    pub(crate) fn remember_active_composition_scope(
+        &mut self,
+        connection_id: (u64, u64),
+        active_composition_scope: Option<(usize, usize)>,
+    ) {
+        if self.connection_id == Some(connection_id) {
+            self.active_composition_scope = active_composition_scope;
+        }
+    }
+
+    pub(crate) fn can_reuse_for_active_composition(
+        &self,
+        connection_id: (u64, u64),
+        context_raw: usize,
+        tip_composition_raw: usize,
+    ) -> bool {
+        self.connection_id == Some(connection_id)
+            && self.active_composition_scope == Some((context_raw, tip_composition_raw))
+    }
+
+    pub(crate) fn cached_context(&self) -> &str {
+        &self.context
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.connection_id = None;
         self.context.clear();
         self.right_context.clear();
+        self.active_composition_scope = None;
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -264,6 +301,34 @@ mod tests {
         state.remember((1, 0), "", "");
         state.invalidate();
         assert!(state.should_send((1, 0), "", ""));
+    }
+
+    #[test]
+    fn surrounding_text_context_state_reuses_only_matching_active_composition_scope() {
+        let mut state = SurroundingTextContextState::default();
+
+        assert!(!state.can_reuse_for_active_composition((1, 1), 0x1000, 0x2000));
+
+        // Recording without an active composition scope (e.g. failed read or no composition)
+        // must not allow skipping subsequent edit sessions.
+        state.remember_active_composition_read((1, 1), None, "", "");
+        assert!(!state.can_reuse_for_active_composition((1, 1), 0x1000, 0x2000));
+
+        // Recording a valid active composition scope enables reuse for the exact same
+        // (connection/epoch, ITfContext, ITfComposition) tuple.
+        state.remember_active_composition_read((1, 1), Some((0x1000, 0x2000)), "前の文", "後の文");
+        assert!(state.can_reuse_for_active_composition((1, 1), 0x1000, 0x2000));
+        assert_eq!(state.cached_context(), "前の文");
+
+        // Any change in IPC connection, context epoch, ITfContext, or ITfComposition forces a read.
+        assert!(!state.can_reuse_for_active_composition((2, 1), 0x1000, 0x2000));
+        assert!(!state.can_reuse_for_active_composition((1, 2), 0x1000, 0x2000));
+        assert!(!state.can_reuse_for_active_composition((1, 1), 0x1001, 0x2000));
+        assert!(!state.can_reuse_for_active_composition((1, 1), 0x1000, 0x2001));
+
+        // Invalidating (composition start/end/shift_start/focus change) clears reuse immediately.
+        state.invalidate();
+        assert!(!state.can_reuse_for_active_composition((1, 1), 0x1000, 0x2000));
     }
 
     #[test]

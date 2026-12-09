@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
 };
 use windows::{
-    core::{implement, AsImpl, Error, IUnknown, GUID, HRESULT, PCWSTR, PWSTR, VARIANT},
+    core::{implement, AsImpl, Error, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR, VARIANT},
     Win32::{
         Foundation::{BOOL, E_NOTIMPL},
         System::Com::IDataObject,
@@ -594,4 +594,118 @@ fn preview_continuation_short_native_shift_does_not_commit_and_retry_cannot_dupl
     assert_eq!(state.writes, 2);
     assert_eq!(state.committed, ["api"]);
     assert_eq!(String::from_utf16(&state.text).unwrap(), "前😀文apiw後");
+}
+
+#[test]
+fn active_composition_context_cache_invalidates_on_shift_close_and_failed_continuation() {
+    let (processor, document) = fixture("前", "日本");
+    let factory: &TextServiceFactory = unsafe { processor.as_impl() };
+    let (context_raw, comp_raw) = {
+        let service = factory.borrow().unwrap();
+        let context_raw = service
+            .context::<ITfContext>()
+            .unwrap()
+            .cast::<IUnknown>()
+            .unwrap()
+            .as_raw() as usize;
+        let comp_raw = service
+            .borrow_composition()
+            .unwrap()
+            .tip_composition
+            .as_ref()
+            .unwrap()
+            .cast::<IUnknown>()
+            .unwrap()
+            .as_raw() as usize;
+        (context_raw, comp_raw)
+    };
+
+    // Failed preview continuation (both pre-edit validation and edit-session failure)
+    // must invalidate any cached surrounding text state.
+    {
+        let mut service = factory.borrow_mut().unwrap();
+        service
+            .surrounding_text_context_state
+            .remember_active_composition_read(
+                (1, 0),
+                Some((context_raw, comp_raw)),
+                "前日本",
+                "後",
+            );
+    }
+    assert!(factory.commit_preview_and_continue("日本", "").is_err());
+    assert!(!factory
+        .borrow()
+        .unwrap()
+        .surrounding_text_context_state
+        .can_reuse_for_active_composition((1, 0), context_raw, comp_raw));
+
+    {
+        let mut service = factory.borrow_mut().unwrap();
+        service
+            .surrounding_text_context_state
+            .remember_active_composition_read(
+                (1, 1),
+                Some((context_raw, comp_raw)),
+                "前日本",
+                "後",
+            );
+        assert!(service
+            .surrounding_text_context_state
+            .can_reuse_for_active_composition((1, 1), context_raw, comp_raw));
+    }
+    document.borrow_mut().movement_limit = Some(1);
+    assert!(factory.commit_preview_and_continue("日本", "w").is_err());
+    assert!(!factory
+        .borrow()
+        .unwrap()
+        .surrounding_text_context_state
+        .can_reuse_for_active_composition((1, 1), context_raw, comp_raw));
+
+    // Successful preview continuation keeps the post-commit cache intact.
+    document.borrow_mut().movement_limit = None;
+    {
+        let mut service = factory.borrow_mut().unwrap();
+        service
+            .surrounding_text_context_state
+            .remember_active_composition_read(
+                (1, 2),
+                Some((context_raw, comp_raw)),
+                "前日本",
+                "後",
+            );
+    }
+    factory.commit_preview_and_continue("日本", "w").unwrap();
+    assert!(factory
+        .borrow()
+        .unwrap()
+        .surrounding_text_context_state
+        .can_reuse_for_active_composition((1, 2), context_raw, comp_raw));
+
+    // shift_start commits a prefix and must invalidate the cached surrounding text.
+    factory.shift_start("w", "x").unwrap();
+    assert!(!factory
+        .borrow()
+        .unwrap()
+        .surrounding_text_context_state
+        .can_reuse_for_active_composition((1, 2), context_raw, comp_raw));
+
+    // end_composition must also invalidate the cached surrounding text.
+    {
+        let mut service = factory.borrow_mut().unwrap();
+        service
+            .surrounding_text_context_state
+            .remember_active_composition_read(
+                (1, 3),
+                Some((context_raw, comp_raw)),
+                "前日本w",
+                "後",
+            );
+    }
+    factory.end_composition().unwrap();
+    assert!(!factory
+        .borrow()
+        .unwrap()
+        .surrounding_text_context_state
+        .can_reuse_for_active_composition((1, 3), context_raw, comp_raw));
 }
