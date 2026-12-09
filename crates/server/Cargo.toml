@@ -20,6 +20,7 @@ features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Isolation",
+    "Win32_System_Memory",
     "Win32_System_RemoteDesktop",
     "Win32_System_Pipes",
     "Win32_System_Threading",
