@@ -1467,6 +1467,7 @@ func effectiveZenzaiRuntimeEnabled(
 @MainActor private func setRoman2KanaInputStyle() {
     currentInputStyle = .roman2kana
     currentRomajiInputTable = .defaultRomanToKana
+    currentPendingRomajiConsonantPrefixes = defaultPendingRomajiConsonantPrefixes
     customRomajiTableEnabled = false
 }
 
@@ -1492,6 +1493,7 @@ func effectiveZenzaiRuntimeEnabled(
         let tableName = "azookey-windows-custom-romaji"
         let table = try InputStyleManager.loadTable(from: fileURL)
         currentRomajiInputTable = table
+        currentPendingRomajiConsonantPrefixes = buildPendingRomajiConsonantPrefixes(from: rows)
         InputStyleManager.registerInputStyle(table: table, for: tableName)
         currentInputStyle = .mapped(id: .tableName(tableName))
         customRomajiTableEnabled = true
@@ -2688,6 +2690,241 @@ func cursorPrefixBoundaryFirstClauseResults(
     )
 }
 
+private let maxPendingRomajiConsonantSuffixLength = 3
+
+/// Proper consonant-only prefixes of multi-character rules in `InputTable.defaultRomanToKana`.
+/// Restricting the cache to real romaji prefixes prevents false hits on English abbreviations
+/// such as `pc`, `tv`, `cd`, `pdf`, `csv`, `sql`, etc.
+private let defaultPendingRomajiConsonantPrefixes: Set<String> = [
+    "b", "c", "d", "f", "g", "h", "j", "k", "l", "m",
+    "p", "q", "r", "s", "t", "v", "w", "x", "y", "z",
+    "by", "ch", "cy", "dh", "dw", "dy", "fw", "fy", "gw", "gy",
+    "hw", "hy", "jy", "kw", "ky", "lk", "lt", "lw", "ly", "my",
+    "py", "qw", "ry", "sh", "sw", "sy", "th", "ts", "tw", "ty",
+    "wh", "wy", "xk", "xt", "xw", "xy", "zy",
+    "lts", "xts"
+]
+
+func buildPendingRomajiConsonantPrefixes(from rows: [RomajiTableRow]) -> Set<String> {
+    var prefixes: Set<String> = []
+    for row in rows {
+        let input = normalizeRomajiCell(row.input)
+        let output = normalizeRomajiCell(row.output)
+        guard input.count >= 2, !output.isEmpty else {
+            continue
+        }
+        let maxPrefixLen = min(input.count - 1, maxPendingRomajiConsonantSuffixLength)
+        for length in 1...maxPrefixLen {
+            let candidate = String(input.prefix(length))
+            if candidate.allSatisfy(isPendingRomajiConsonantAsciiLowercase) {
+                prefixes.insert(candidate)
+            }
+        }
+    }
+    return prefixes
+}
+
+@MainActor var currentPendingRomajiConsonantPrefixes: Set<String> = defaultPendingRomajiConsonantPrefixes
+
+struct PendingConsonantPrefixCacheKey: Equatable {
+    let prefixConvertTarget: String
+    let prefixInputCount: Int
+    let context: String
+    let rightContext: String
+    let profile: String
+    let learningType: LearningType
+    let bundledDictionaryMode: BundledDictionaryMode
+    let experimentalMixedInput: Bool
+    let inputStyleDescription: String
+    let generation: UInt64
+}
+
+struct CachedPrefixCandidate {
+    let text: String
+    let remainingConvertTarget: String
+    let correspondingCount: Int
+    let candidate: Candidate
+}
+
+struct PendingConsonantPrefixCacheEntry {
+    let key: PendingConsonantPrefixCacheKey
+    let candidates: [CachedPrefixCandidate]
+}
+
+@MainActor var pendingConsonantPrefixCache: PendingConsonantPrefixCacheEntry?
+@MainActor var pendingConsonantPrefixCacheGeneration: UInt64 = 0
+@MainActor var pendingConsonantPrefixCacheHitCount = 0
+@MainActor var pendingConsonantPrefixCacheStoreCount = 0
+@MainActor var pendingConsonantPrefixCacheAllowNonZenzaiForTesting = false
+
+@MainActor func invalidatePendingConsonantPrefixCache(bumpGeneration: Bool = false) {
+    pendingConsonantPrefixCache = nil
+    if bumpGeneration {
+        pendingConsonantPrefixCacheGeneration &+= 1
+    }
+}
+
+private func isPendingRomajiConsonantAsciiLowercase(_ character: Character) -> Bool {
+    guard let ascii = character.asciiValue, ascii >= 0x61 && ascii <= 0x7A else {
+        return false
+    }
+    switch ascii {
+    case 0x61, 0x65, 0x69, 0x6F, 0x75, 0x6E: // a, e, i, o, u, n
+        return false
+    default:
+        return true
+    }
+}
+
+private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
+    guard character.unicodeScalars.count == 1, let scalar = character.unicodeScalars.first else {
+        return false
+    }
+    let value = scalar.value
+    return (0x3041...0x3096).contains(value)
+        || (0x309D...0x309F).contains(value)
+        || (0x30A1...0x30FA).contains(value)
+        || value == 0x30FC
+}
+
+@MainActor private func makePendingConsonantPrefixCacheKey(
+    prefixConvertTarget: String,
+    prefixInputCount: Int,
+    contextString: String
+) -> PendingConsonantPrefixCacheKey {
+    let rightContext = (config["rightContextSupported"] as? Bool) == true
+        ? ((config["rightContext"] as? String) ?? "")
+        : ""
+    return PendingConsonantPrefixCacheKey(
+        prefixConvertTarget: prefixConvertTarget,
+        prefixInputCount: prefixInputCount,
+        context: contextString,
+        rightContext: rightContext,
+        profile: (config["profile"] as? String) ?? "",
+        learningType: currentLearningType,
+        bundledDictionaryMode: activeBundledDictionaryMode,
+        experimentalMixedInput: (config["experimentalMixedInput"] as? Bool) ?? false,
+        inputStyleDescription: String(describing: currentInputStyle),
+        generation: pendingConsonantPrefixCacheGeneration
+    )
+}
+
+@MainActor private func matchPendingConsonantPrefixCache(
+    composingText: ComposingText,
+    previewState: (composingText: ComposingText, syntheticEndOfText: Bool),
+    contextString: String,
+    allowZenzai: Bool,
+    useZenzai: Bool
+) -> (entry: PendingConsonantPrefixCacheEntry, pendingSuffix: String)? {
+    guard allowZenzai,
+          useZenzai || pendingConsonantPrefixCacheAllowNonZenzaiForTesting,
+          ((config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
+          !previewState.syntheticEndOfText,
+          let cached = pendingConsonantPrefixCache,
+          !cached.candidates.isEmpty else {
+        return nil
+    }
+
+    let target = composingText.convertTarget
+    guard composingText.convertTargetCursorPosition == target.count,
+          !target.isEmpty,
+          composingText.input.count >= 2 else {
+        return nil
+    }
+
+    // Measure the exact contiguous unconverted ASCII letter run at the end of `target` first.
+    // This avoids scanning past consonant-terminated custom romaji rules (e.g. AZIK `kt -> こと`)
+    // and rejects any multi-letter non-consonant or over-long ASCII suffix immediately.
+    var targetTrailingChars: [Character] = []
+    targetTrailingChars.reserveCapacity(maxPendingRomajiConsonantSuffixLength)
+    var targetIndex = target.endIndex
+    while targetIndex > target.startIndex {
+        let prevIndex = target.index(before: targetIndex)
+        let ch = target[prevIndex]
+        if let ascii = ch.asciiValue, (0x41...0x5A).contains(ascii) || (0x61...0x7A).contains(ascii) {
+            guard isPendingRomajiConsonantAsciiLowercase(ch),
+                  targetTrailingChars.count < maxPendingRomajiConsonantSuffixLength else {
+                return nil
+            }
+            targetTrailingChars.append(ch)
+            targetIndex = prevIndex
+        } else {
+            break
+        }
+    }
+
+    let trailingCount = targetTrailingChars.count
+    guard trailingCount > 0 else {
+        return nil
+    }
+
+    let pendingSuffix = String(targetTrailingChars.reversed())
+    guard currentPendingRomajiConsonantPrefixes.contains(pendingSuffix) else {
+        return nil
+    }
+
+    let prefixInputCount = composingText.input.count - trailingCount
+    guard prefixInputCount > 0 else {
+        return nil
+    }
+
+    // Verify that the last `trailingCount` input elements match `pendingSuffix` 1:1
+    // under the active romaji input style (never `.direct` or mixed-input literal).
+    for offset in 0..<trailingCount {
+        let element = composingText.input[prefixInputCount + offset]
+        let expectedChar = targetTrailingChars[trailingCount - 1 - offset]
+        guard element.inputStyle == currentInputStyle,
+              element.inputStyle != .direct,
+              !isMixedInputLiteralStyle(element.inputStyle),
+              case .character(let ch) = element.piece,
+              ch == expectedChar else {
+            return nil
+        }
+    }
+
+    // Never skip when immediately preceded by a direct or mixed-input literal span.
+    let precedingElement = composingText.input[prefixInputCount - 1]
+    guard precedingElement.inputStyle != .direct,
+          !isMixedInputLiteralStyle(precedingElement.inputStyle) else {
+        return nil
+    }
+
+    let prefixConvertTarget = String(target[..<targetIndex])
+    guard let lastPrefixChar = prefixConvertTarget.last,
+          isJapaneseKanaOrProlongedMark(lastPrefixChar) else {
+        return nil
+    }
+
+    let expectedKey = makePendingConsonantPrefixCacheKey(
+        prefixConvertTarget: prefixConvertTarget,
+        prefixInputCount: prefixInputCount,
+        contextString: contextString
+    )
+    guard cached.key == expectedKey else {
+        return nil
+    }
+
+    return (entry: cached, pendingSuffix: pendingSuffix)
+}
+
+@MainActor private func canStorePendingConsonantPrefixCache(
+    composingText: ComposingText,
+    previewHiragana: String,
+    allowZenzai: Bool,
+    useZenzai: Bool
+) -> Bool {
+    guard allowZenzai,
+          useZenzai || pendingConsonantPrefixCacheAllowNonZenzaiForTesting,
+          ((config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
+          composingText.convertTargetCursorPosition == composingText.convertTarget.count,
+          !previewHiragana.isEmpty,
+          let lastChar = previewHiragana.last,
+          isJapaneseKanaOrProlongedMark(lastChar) else {
+        return false
+    }
+    return true
+}
+
 @_silgen_name("LoadConfig")
 @MainActor public func load_config() {
     lastConfigApplySucceeded = applyLoadedConfig()
@@ -2721,6 +2958,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     }
     // Persist any debounced learning selection overrides before switching config or directories.
     learningSelectionOverridesWriter.flush()
+    invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     // Resource contents are immutable between explicit reloads.
     emojiTextReplacerCache.invalidate()
     _ = currentEmojiTextReplacer()
@@ -2894,6 +3132,7 @@ func cursorPrefixBoundaryFirstClauseResults(
 ) {
     let path = String(cString: path)
     invalidateCachedEnvironment()
+    invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog("INFO", "Initialize: start path=\(path) use_zenzai=\(use_zenzai)")
     execURL = URL(filePath: path)
     converterDictionaryURL = execURL.appendingPathComponent("Dictionary")
@@ -3031,6 +3270,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     cursorPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<CChar> {
     discardPinnedLearningCandidatesBeforeCompositionEdit()
+    invalidatePendingConsonantPrefixCache()
     let inputString = String(cString: input)
     serverLog("DEBUG", "AppendTextDirect: start inputLength=\(inputString.count)")
     composingText.insertAtCursorPosition(inputString, inputStyle: .direct)
@@ -3049,6 +3289,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     cursorPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<CChar> {
     discardPinnedLearningCandidatesBeforeCompositionEdit()
+    invalidatePendingConsonantPrefixCache()
     serverLog("DEBUG", "RemoveText: start")
     if !removeMixedInputLiteralBeforeCursor() {
         composingText.deleteBackwardFromCursorPosition(count: 1)
@@ -3069,6 +3310,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     offset: Int32,
     cursorPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<CChar> {
+    invalidatePendingConsonantPrefixCache()
     serverLog("DEBUG", "MoveCursor: start offset=\(offset)")
     let cursor = composingText.moveCursorFromCursorPosition(count: Int(offset))
     serverLog("DEBUG", "MoveCursor: offset=\(offset) cursor=\(cursor)")
@@ -3154,6 +3396,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     adjustedInputCountPtr: UnsafeMutablePointer<CInt>,
     cursorOffsetPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<CChar> {
+    invalidatePendingConsonantPrefixCache()
     appliedPtr.pointee = 0
     adjustedInputCountPtr.pointee = currentInputCount
     cursorOffsetPtr.pointee = 0
@@ -3264,6 +3507,7 @@ func cursorPrefixBoundaryFirstClauseResults(
 
 @_silgen_name("PopComposingTextSnapshot")
 @MainActor public func pop_composing_text_snapshot(selectedCandidateId: UInt64) {
+    invalidatePendingConsonantPrefixCache()
     if selectedCandidateId != 0 && !pin_learning_candidate(candidateId: selectedCandidateId) {
         serverLog(
             "DEBUG",
@@ -3292,6 +3536,7 @@ func cursorPrefixBoundaryFirstClauseResults(
 @MainActor private func resetComposingText(applyDictionaryChange: Bool) {
     let operation = applyDictionaryChange ? "ClearText" : "ResetTextForRecovery"
     serverLog("DEBUG", "\(operation): start")
+    invalidatePendingConsonantPrefixCache()
     converter.stopComposition()
     composingText = ComposingText()
     composingTextSnapshots.removeAll()
@@ -3328,6 +3573,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     converter.updateLearningData(candidate)
     converter.commitUpdateLearningData()
     recordLearningSelectionOverride(candidate)
+    invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog(
         "DEBUG",
         "CommitLearningCandidate: completed candidateId=\(candidateId) commitKind=\(commitKind)"
@@ -3386,6 +3632,7 @@ func cursorPrefixBoundaryFirstClauseResults(
     if selectionOverrideChanged {
         saveLearningSelectionOverrides()
     }
+    invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog(
         "DEBUG",
         "CommitLearningCandidates: completed requestedCount=\(count) committedCount=\(candidates.count)"
@@ -3401,6 +3648,7 @@ func cursorPrefixBoundaryFirstClauseResults(
 @_silgen_name("ResetLearningMemory")
 @MainActor public func reset_learning_memory() -> Bool {
     learningSelectionOverridesWriter.cancelAndDrain()
+    invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     let resetDirectory = resetLearningMemoryDirectory()
     converter.resetMemory()
     clearLearningCandidateCache()
@@ -3534,6 +3782,82 @@ public func free_candidate_list(
         "DEBUG",
         "GetComposedText: start \(diagnosticDetails())"
     )
+    if let cacheHit = matchPendingConsonantPrefixCache(
+        composingText: composingText,
+        previewState: previewState,
+        contextString: contextString,
+        allowZenzai: allowZenzai,
+        useZenzai: useZenzai
+    ) {
+        pendingConsonantPrefixCacheHitCount += 1
+        if performanceEnabled {
+            performanceLog(
+                operation: "get_composed_text",
+                stage: "prepare_request",
+                elapsedMs: elapsedPerformanceMilliseconds(since: functionStart),
+                details: "cache_hit=pending_consonant;pending_suffix_len=\(cacheHit.pendingSuffix.count);\(diagnosticDetails())"
+            )
+            performanceLog(
+                operation: "get_composed_text",
+                stage: "request_candidates",
+                elapsedMs: 0,
+                details: "candidate_count=\(cacheHit.entry.candidates.count);normal_nbest_candidate_count=0;hybrid_supplement=false;cache_hit=pending_consonant;pending_suffix_len=\(cacheHit.pendingSuffix.count);\(diagnosticDetails())"
+            )
+        }
+        let buildStart = performanceEnabled ? performanceNow() : 0
+        let partialCandidates = cacheHit.entry.candidates.compactMap {
+            $0.remainingConvertTarget.isEmpty ? nil : $0.candidate
+        }
+        let partialBatchFirstId = cacheLearningCandidates(partialCandidates)
+        var partialIndex = 0
+        var result: [FFICandidate] = []
+        result.reserveCapacity(cacheHit.entry.candidates.count)
+        let fullInputCount = Int32(composingText.input.count)
+        let pendingSuffix = cacheHit.pendingSuffix
+
+        for (index, cached) in cacheHit.entry.candidates.enumerated() {
+            let isFullSpan = cached.remainingConvertTarget.isEmpty
+            let text = _strdup(isFullSpan ? (cached.text + pendingSuffix) : cached.text)
+            let subtext = _strdup(isFullSpan ? "" : (cached.remainingConvertTarget + pendingSuffix))
+            let hiragana = index == 0 ? _strdup(previewHiragana) : nil
+            let correspondingCount = isFullSpan ? fullInputCount : Int32(cached.correspondingCount)
+            let candidateId: UInt64
+            if isFullSpan {
+                // Do not learn synthesized strings with unfinished trailing romaji consonants.
+                candidateId = 0
+            } else {
+                candidateId = learningCandidateId(at: partialIndex, batchFirstId: partialBatchFirstId)
+                partialIndex += 1
+            }
+            result.append(
+                FFICandidate(
+                    text: text,
+                    subtext: subtext,
+                    hiragana: hiragana,
+                    correspondingCount: correspondingCount,
+                    candidateId: candidateId
+                )
+            )
+        }
+
+        lengthPtr.pointee = CInt(result.count)
+        let listPointer = to_list_pointer(result)
+        if performanceEnabled {
+            let stringAllocationCount = result.isEmpty ? 0 : result.count * 2 + 1
+            performanceLog(
+                operation: "get_composed_text",
+                stage: "build_ffi_candidates_total",
+                elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
+                details: "candidate_count=\(result.count);cache_hit=pending_consonant;pending_suffix_len=\(pendingSuffix.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
+            )
+        }
+        serverLog(
+            "DEBUG",
+            "GetComposedText: pending consonant cache hit candidateCount=\(result.count) pendingSuffixLen=\(pendingSuffix.count) \(diagnosticDetails())"
+        )
+        return listPointer
+    }
+
     let options = getOptions(context: contextString, zenzaiEnabled: useZenzai)
     candidateCrashTrace(
         useZenzai: useZenzai,
@@ -3595,6 +3919,17 @@ public func free_candidate_list(
     result.reserveCapacity(mainResults.count)
     let learningCandidateBatchFirstId = cacheLearningCandidates(mainResults)
 
+    let shouldStorePrefixCache = canStorePendingConsonantPrefixCache(
+        composingText: composingText,
+        previewHiragana: previewHiragana,
+        allowZenzai: allowZenzai,
+        useZenzai: useZenzai
+    )
+    var cachedPrefixCandidates: [CachedPrefixCandidate] = []
+    if shouldStorePrefixCache {
+        cachedPrefixCandidates.reserveCapacity(mainResults.count)
+    }
+
     for i in 0..<mainResults.count {
         let candidate = mainResults[i]
 
@@ -3615,6 +3950,16 @@ public func free_candidate_list(
             resolveCandidateCompositionMs += elapsedPerformanceMilliseconds(since: resolveStart)
         }
         let correspondingCount = resolvedCandidate.correspondingCount
+        if shouldStorePrefixCache {
+            cachedPrefixCandidates.append(
+                CachedPrefixCandidate(
+                    text: candidateText,
+                    remainingConvertTarget: resolvedCandidate.remainingConvertTarget,
+                    correspondingCount: correspondingCount,
+                    candidate: candidate
+                )
+            )
+        }
 
         let strdupStart = performanceEnabled ? performanceNow() : 0
         let text = _strdup(candidateText)
@@ -3633,6 +3978,20 @@ public func free_candidate_list(
                 candidateId: learningCandidateId(at: i, batchFirstId: learningCandidateBatchFirstId)
             )
         )
+    }
+
+    if shouldStorePrefixCache && !cachedPrefixCandidates.isEmpty {
+        pendingConsonantPrefixCache = PendingConsonantPrefixCacheEntry(
+            key: makePendingConsonantPrefixCacheKey(
+                prefixConvertTarget: previewHiragana,
+                prefixInputCount: composingText.input.count,
+                contextString: contextString
+            ),
+            candidates: cachedPrefixCandidates
+        )
+        pendingConsonantPrefixCacheStoreCount += 1
+    } else {
+        pendingConsonantPrefixCache = nil
     }
 
     lengthPtr.pointee = CInt(result.count)
@@ -3705,6 +4064,7 @@ public func free_candidate_list(
     requiredInputCount: Int32,
     lengthPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
+    invalidatePendingConsonantPrefixCache()
     let performanceEnabled = serverLogCallbacks.isPerformanceLogEnabled()
     let functionStart = performanceEnabled ? performanceNow() : 0
     let hiragana = composingText.convertTarget
@@ -4026,6 +4386,7 @@ public func free_candidate_list(
     offset: Int32
 ) -> UnsafeMutablePointer<CChar>  {
     discardPinnedLearningCandidatesBeforeCompositionEdit()
+    invalidatePendingConsonantPrefixCache()
     serverLog("DEBUG", "ShrinkText: start offset=\(offset)")
     var afterComposingText = composingText
     let boundedOffset = min(max(Int(offset), 0), afterComposingText.input.count)
@@ -4054,6 +4415,11 @@ public func free_candidate_list(
 @MainActor func setSurroundingContext(left: String, right: String) {
     // Keep external context separate from composition, including cursor-prefix
     // suffixes. The converter invalidates neural prefix constraints on mode changes.
-    config["context"] = String(left.suffix(40))
-    config["rightContext"] = String(right.prefix(40))
+    let nextLeft = String(left.suffix(40))
+    let nextRight = String(right.prefix(40))
+    if (config["context"] as? String) != nextLeft || (config["rightContext"] as? String) != nextRight {
+        invalidatePendingConsonantPrefixCache(bumpGeneration: true)
+    }
+    config["context"] = nextLeft
+    config["rightContext"] = nextRight
 }
