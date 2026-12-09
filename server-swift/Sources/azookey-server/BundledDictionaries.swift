@@ -26,7 +26,6 @@ private final class DictionaryResources: @unchecked Sendable {
     let mode: BundledDictionaryMode
     let directory: URL
     let main: KanaKanjiConverter
-    let supplement: KanaKanjiConverter
     let reverse: ReconversionDictionary
 
     init(mode: BundledDictionaryMode, base: URL, preload: Bool,
@@ -47,14 +46,11 @@ private final class DictionaryResources: @unchecked Sendable {
         try reverse.load(from: directory)
         reverse.replaceUserEntries(userEntries)
         let main = KanaKanjiConverter(dictionaryURL: directory, preloadDictionary: preload)
-        let supplement = KanaKanjiConverter(dictionaryURL: directory, preloadDictionary: preload)
         main.importDynamicUserDictionary(conversionEntries)
-        supplement.importDynamicUserDictionary(conversionEntries)
         self.mode = mode
         self.directory = directory
         self.reverse = reverse
         self.main = main
-        self.supplement = supplement
     }
 }
 
@@ -62,7 +58,6 @@ private final class DictionaryResources: @unchecked Sendable {
     let mode: BundledDictionaryMode
     let directory: URL
     let main: KanaKanjiConverter
-    let supplement: KanaKanjiConverter
     var reverse: ReconversionDictionary
     var normalizer: MixedInputConversion?
 
@@ -70,14 +65,12 @@ private final class DictionaryResources: @unchecked Sendable {
         mode = resources.mode
         directory = resources.directory
         main = resources.main
-        supplement = resources.supplement
         reverse = resources.reverse
         prepareNormalizer()
     }
 
     func configureOverlays(userEntries: [DicdataElement], conversionEntries: [DicdataElement]) {
         main.importDynamicUserDictionary(conversionEntries)
-        supplement.importDynamicUserDictionary(conversionEntries)
         reverse.replaceUserEntries(userEntries)
         prepareNormalizer()
     }
@@ -223,7 +216,6 @@ public func run_dictionary_model_preparation(job: UnsafeMutableRawPointer) -> In
 @MainActor func applyPendingBundledDictionaries() {
     guard let prepared = pendingBundledDictionaryConfiguration else { return }
     converter = prepared.main
-    normalNBestSupplementConverter = prepared.supplement
     reconversionDictionary = prepared.reverse
     mixedInputConversionCache = prepared.normalizer
     converterDictionaryURL = prepared.directory

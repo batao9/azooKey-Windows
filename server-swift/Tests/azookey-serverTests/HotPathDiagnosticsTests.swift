@@ -78,7 +78,6 @@ struct HotPathDiagnosticsTests {
     @Test func hotPathCandidateGenerationSkipsDiagnosticDetailsWhenTracingAndLoggingAreDisabled() async throws {
         try await MainActor.run {
             let oldConverter = converter
-            let oldSupplement = normalNBestSupplementConverter
             let oldText = composingText
             let oldConfig = config
             let oldStyle = currentInputStyle
@@ -87,7 +86,6 @@ struct HotPathDiagnosticsTests {
             defer {
                 set_server_log_callbacks(nil, nil, nil, nil, nil, nil, nil, nil)
                 converter = oldConverter
-                normalNBestSupplementConverter = oldSupplement
                 composingText = oldText
                 config = oldConfig
                 currentInputStyle = oldStyle
@@ -103,7 +101,6 @@ struct HotPathDiagnosticsTests {
             let dictionary = package
                 .appending(path: "azooKey_dictionary_storage/Dictionary")
             converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-            normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
             currentInputStyle = .roman2kana
             currentLearningType = .nothing
             set_server_log_callbacks(
@@ -144,7 +141,6 @@ struct HotPathDiagnosticsTests {
     @Test func hotPathCandidateGenerationEmitsAtMostBeginAndCompletedCrashTraces() async throws {
         try await MainActor.run {
             let oldConverter = converter
-            let oldSupplement = normalNBestSupplementConverter
             let oldText = composingText
             let oldConfig = config
             let oldStyle = currentInputStyle
@@ -154,7 +150,6 @@ struct HotPathDiagnosticsTests {
                 set_server_log_callbacks(nil, nil, nil, nil, nil, nil, nil, nil)
                 testCrashTraceRecorder.reset()
                 converter = oldConverter
-                normalNBestSupplementConverter = oldSupplement
                 composingText = oldText
                 config = oldConfig
                 currentInputStyle = oldStyle
@@ -170,7 +165,6 @@ struct HotPathDiagnosticsTests {
             let dictionary = package
                 .appending(path: "azooKey_dictionary_storage/Dictionary")
             converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-            normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
             currentInputStyle = .roman2kana
             currentLearningType = .nothing
             set_server_log_callbacks(

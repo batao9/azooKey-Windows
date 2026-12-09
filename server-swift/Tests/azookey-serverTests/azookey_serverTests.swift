@@ -792,7 +792,6 @@ private func testCandidate(
 
     try await MainActor.run {
         let previousConverter = converter
-        let previousSupplementConverter = normalNBestSupplementConverter
         let previousComposingText = composingText
         let previousComposingTextSnapshots = composingTextSnapshots
         let previousLearningType = currentLearningType
@@ -801,7 +800,6 @@ private func testCandidate(
         let previousLearningSelectionOverrides = learningSelectionOverrides
         defer {
             converter = previousConverter
-            normalNBestSupplementConverter = previousSupplementConverter
             composingText = previousComposingText
             composingTextSnapshots = previousComposingTextSnapshots
             currentLearningType = previousLearningType
@@ -814,10 +812,6 @@ private func testCandidate(
         source.insertAtCursorPosition("かとう", inputStyle: .direct)
         let options = testLearningConvertRequestOptions(memoryURL: memoryURL)
         converter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(
-            dictionaryURL: dictionaryURL,
-            preloadDictionary: false
-        )
         currentLearningType = .inputAndOutput
         currentLearningMemoryDirectoryURL = memoryURL
         learningCandidateCache.removeAll()
@@ -871,14 +865,12 @@ private func testCandidate(
 
     try await MainActor.run {
         let previousConverter = converter
-        let previousSupplementConverter = normalNBestSupplementConverter
         let previousLearningType = currentLearningType
         let previousLearningMemoryDirectoryURL = currentLearningMemoryDirectoryURL
         let previousLearningCandidateCache = learningCandidateCache
         let previousLearningSelectionOverrides = learningSelectionOverrides
         defer {
             converter = previousConverter
-            normalNBestSupplementConverter = previousSupplementConverter
             currentLearningType = previousLearningType
             currentLearningMemoryDirectoryURL = previousLearningMemoryDirectoryURL
             learningCandidateCache = previousLearningCandidateCache
@@ -886,10 +878,6 @@ private func testCandidate(
         }
 
         converter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(
-            dictionaryURL: dictionaryURL,
-            preloadDictionary: false
-        )
         currentLearningType = .inputAndOutput
         currentLearningMemoryDirectoryURL = memoryURL
         learningCandidateCache.removeAll()
@@ -1378,23 +1366,17 @@ private func testCandidate(
 
     await MainActor.run {
         let previousConverter = converter
-        let previousSupplementConverter = normalNBestSupplementConverter
         let previousComposingText = composingText
         let previousLearningType = currentLearningType
         let previousExecURL = execURL
         defer {
             converter = previousConverter
-            normalNBestSupplementConverter = previousSupplementConverter
             composingText = previousComposingText
             currentLearningType = previousLearningType
             execURL = previousExecURL
         }
 
         converter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(
-            dictionaryURL: dictionaryURL,
-            preloadDictionary: false
-        )
         currentLearningType = .nothing
         execURL = packageRoot
 
@@ -1501,7 +1483,6 @@ private func testCandidate(
 
     await MainActor.run {
         let previousConverter = converter
-        let previousSupplementConverter = normalNBestSupplementConverter
         let previousComposingText = composingText
         let previousLearningType = currentLearningType
         let previousLearningCandidateCache = learningCandidateCache
@@ -1509,7 +1490,6 @@ private func testCandidate(
         let previousExecURL = execURL
         defer {
             converter = previousConverter
-            normalNBestSupplementConverter = previousSupplementConverter
             composingText = previousComposingText
             currentLearningType = previousLearningType
             learningCandidateCache = previousLearningCandidateCache
@@ -1518,10 +1498,6 @@ private func testCandidate(
         }
 
         converter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(
-            dictionaryURL: dictionaryURL,
-            preloadDictionary: false
-        )
         currentLearningType = .nothing
         learningCandidateCache.removeAll()
         config["enable"] = false

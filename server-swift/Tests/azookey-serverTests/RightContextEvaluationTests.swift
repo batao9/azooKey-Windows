@@ -33,20 +33,19 @@ func rightContextEvaluation() async throws {
         let package = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let dictionary = package.deletingLastPathComponent().appending(path: "target/azookey-english-dictionary/Dictionary")
         try #require(FileManager.default.fileExists(atPath: dictionary.appending(path: "english-manifest.json").path))
-        let oldConverter = converter, oldSupplement = normalNBestSupplementConverter
+        let oldConverter = converter
         let oldText = composingText, oldSnapshots = composingTextSnapshots
         let oldConfig = config, oldURL = execURL, oldLearning = currentLearningType
         let oldStyle = currentInputStyle, oldTable = currentRomajiInputTable
         let oldCache = learningCandidateCache
         defer {
-            converter = oldConverter; normalNBestSupplementConverter = oldSupplement
+            converter = oldConverter
             composingText = oldText; composingTextSnapshots = oldSnapshots
             config = oldConfig; execURL = oldURL; currentLearningType = oldLearning
             currentInputStyle = oldStyle; currentRomajiInputTable = oldTable; learningCandidateCache = oldCache
         }
         KanaKanjiConverterEngineRuntime.configure(gpuLayerCount: 0)
         converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
         config = ["enable": true, "backend": "cpu", "rightContextSupported": true, "modelFilename": model.lastPathComponent]
         execURL = model.deletingLastPathComponent()
         currentLearningType = .nothing; currentInputStyle = .roman2kana; currentRomajiInputTable = .defaultRomanToKana
@@ -97,7 +96,7 @@ func rightContextEvaluation() async throws {
         for right in ["を渡る。", "でご飯を食べる。", "を渡る。", "", "\n😀を使う。"] {
             setSurroundingContext(left: "", right: right)
             let warm = candidates().texts
-            converter.stopComposition(); normalNBestSupplementConverter.stopComposition()
+            converter.stopComposition()
             let fresh = candidates().texts
             try #require(!warm.isEmpty && warm.first == fresh.first, "Stale right-context constraint: \(right)")
             transitions.append(["right": right, "warm_top": warm[0], "fresh_top": fresh[0]])
