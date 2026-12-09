@@ -224,7 +224,6 @@ public func run_dictionary_model_preparation(job: UnsafeMutableRawPointer) -> In
     guard let prepared = pendingBundledDictionaryConfiguration else { return }
     converter = prepared.main
     normalNBestSupplementConverter = prepared.supplement
-    lastSupplementLearningSyncKey = nil
     reconversionDictionary = prepared.reverse
     mixedInputConversionCache = prepared.normalizer
     converterDictionaryURL = prepared.directory

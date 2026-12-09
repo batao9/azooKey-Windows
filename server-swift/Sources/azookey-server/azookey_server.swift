@@ -2480,51 +2480,8 @@ func cursorPrefixBoundaryFirstClauseResults(
     zenzaiFirstClauseResults.isEmpty ? mergedFirstClauseResults : zenzaiFirstClauseResults
 }
 
-private let normalNBestSupplementQueue = DispatchQueue(
-    label: "azookey.server.normal-nbest-supplement",
-    qos: .userInteractive
-)
-
-private struct UncheckedSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-}
-
-private final class NormalNBestSupplementResultSlot: @unchecked Sendable {
-    var result: ConversionResult?
-    var elapsedMs: Int = 0
-}
-
-struct SupplementLearningSyncKey: Equatable {
-    let primaryConverterId: ObjectIdentifier
-    let supplementConverterId: ObjectIdentifier
-    let learningType: LearningType
-    let maxMemoryCount: Int
-    let memoryDirectoryURL: URL?
-}
-
-@MainActor var lastSupplementLearningSyncKey: SupplementLearningSyncKey?
-@MainActor var parallelNormalNBestSupplementDispatchCount = 0
 @MainActor var skippedRedundantExactClauseCount = 0
 @MainActor var exactClauseSupplementConverterUseCount = 0
-
-@MainActor private func canRunNormalNBestSupplementInParallel(
-    normalOptions: ConvertRequestOptions
-) -> (canParallelize: Bool, syncKey: SupplementLearningSyncKey) {
-    let syncKey = SupplementLearningSyncKey(
-        primaryConverterId: ObjectIdentifier(converter),
-        supplementConverterId: ObjectIdentifier(normalNBestSupplementConverter),
-        learningType: normalOptions.learningType,
-        maxMemoryCount: normalOptions.maxMemoryCount,
-        memoryDirectoryURL: normalOptions.memoryDirectoryURL
-    )
-    guard converter !== normalNBestSupplementConverter else {
-        return (false, syncKey)
-    }
-    if normalOptions.learningType == .nothing {
-        return (true, syncKey)
-    }
-    return (lastSupplementLearningSyncKey == syncKey, syncKey)
-}
 
 @MainActor private func requestCandidatesWithOptionalNormalNBestSupplement(
     inputData: ComposingText,
@@ -2542,17 +2499,6 @@ struct SupplementLearningSyncKey: Equatable {
         if useSupplementConverter {
             exactClauseSupplementConverterUseCount += 1
         }
-        if options.learningType == .nothing {
-            lastSupplementLearningSyncKey = nil
-        } else if let lastSync = lastSupplementLearningSyncKey,
-           lastSync.primaryConverterId != ObjectIdentifier(converter)
-            || lastSync.supplementConverterId != ObjectIdentifier(normalNBestSupplementConverter)
-            || lastSync.learningType != options.learningType
-            || lastSync.maxMemoryCount != options.maxMemoryCount
-            || lastSync.memoryDirectoryURL != options.memoryDirectoryURL
-        {
-            lastSupplementLearningSyncKey = nil
-        }
         let requestStart = performanceNow()
         let converted = targetConverter.requestCandidates(inputData, options: options)
         let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
@@ -2562,68 +2508,26 @@ struct SupplementLearningSyncKey: Equatable {
     var normalOptions = options
     normalOptions.zenzaiMode = .off
 
-    let (canParallelize, syncKey) = canRunNormalNBestSupplementInParallel(normalOptions: normalOptions)
-    let normalNBestConverted: ConversionResult
-    let supplementMs: Int
-    let converted: ConversionResult
-    let requestMs: Int
+    let requestStart = performanceNow()
+    let converted = converter.requestCandidates(inputData, options: options)
+    let requestMs = elapsedPerformanceMilliseconds(since: requestStart)
 
-    if canParallelize {
-        if normalOptions.learningType == .nothing {
-            lastSupplementLearningSyncKey = nil
-        }
-        parallelNormalNBestSupplementDispatchCount += 1
-        let supplementBox = UncheckedSendableBox(value: normalNBestSupplementConverter)
-        let inputBox = UncheckedSendableBox(value: inputData)
-        let optionsBox = UncheckedSendableBox(value: normalOptions)
-        let slot = NormalNBestSupplementResultSlot()
-        let semaphore = DispatchSemaphore(value: 0)
-
-        normalNBestSupplementQueue.async {
-            let supplementStart = performanceNow()
-            slot.result = supplementBox.value.requestCandidates(
-                inputBox.value,
-                options: optionsBox.value
-            )
-            slot.elapsedMs = elapsedPerformanceMilliseconds(since: supplementStart)
-            semaphore.signal()
-        }
-
-        let requestStart = performanceNow()
-        converted = converter.requestCandidates(inputData, options: options)
-        requestMs = elapsedPerformanceMilliseconds(since: requestStart)
-
-        semaphore.wait()
-        normalNBestConverted = slot.result!
-        supplementMs = slot.elapsedMs
-    } else {
-        let requestStart = performanceNow()
-        converted = converter.requestCandidates(inputData, options: options)
-        requestMs = elapsedPerformanceMilliseconds(since: requestStart)
-
-        let supplementStart = performanceNow()
-        normalNBestConverted = normalNBestSupplementConverter.requestCandidates(
-            inputData,
-            options: normalOptions
-        )
-        supplementMs = elapsedPerformanceMilliseconds(since: supplementStart)
-
-        if converter !== normalNBestSupplementConverter && normalOptions.learningType != .nothing {
-            lastSupplementLearningSyncKey = syncKey
-        } else {
-            lastSupplementLearningSyncKey = nil
-        }
-    }
+    let supplementStart = performanceNow()
+    let normalNBestConverted = normalNBestSupplementConverter.requestCandidates(
+        inputData,
+        options: normalOptions
+    )
+    let supplementMs = elapsedPerformanceMilliseconds(since: supplementStart)
 
     performanceLog(
         operation: supplementOperation,
         stage: "request_normal_nbest_supplement",
         elapsedMs: supplementMs,
-        details: "candidate_count=\(normalNBestConverted.mainResults.count);parallel=\(canParallelize);\(diagnosticDetails)"
+        details: "candidate_count=\(normalNBestConverted.mainResults.count);\(diagnosticDetails)"
     )
     serverLog(
         "DEBUG",
-        "\(operation): normal N-best supplement returned candidateCount=\(normalNBestConverted.mainResults.count) parallel=\(canParallelize) \(diagnosticDetails)"
+        "\(operation): normal N-best supplement returned candidateCount=\(normalNBestConverted.mainResults.count) \(diagnosticDetails)"
     )
 
     return (converted, normalNBestConverted, requestMs)
@@ -2799,7 +2703,6 @@ struct SupplementLearningSyncKey: Equatable {
         || previousLearningMemoryDirectoryURL != currentLearningMemoryDirectoryURL
     {
         clearLearningCandidateCache()
-        lastSupplementLearningSyncKey = nil
     }
     let conversionDictionary = makeConversionDictionaryEntries(userEntries: dynamicUserDictionary,
         experimentalTypoCorrectionEnabled: currentExperimentalTypoCorrection)
@@ -3339,7 +3242,6 @@ struct SupplementLearningSyncKey: Equatable {
     let resetDirectory = resetLearningMemoryDirectory()
     converter.resetMemory()
     normalNBestSupplementConverter.resetMemory()
-    lastSupplementLearningSyncKey = nil
     clearLearningCandidateCache()
     learningSelectionOverrides.removeAll(keepingCapacity: false)
     serverLog("INFO", "ResetLearningMemory: completed resetDirectory=\(resetDirectory)")
