@@ -12,7 +12,6 @@ private let typoTestPackageRoot = URL(fileURLWithPath: #filePath)
     _ body: () throws -> Void
 ) throws {
     let savedConverter = converter
-    let savedSupplement = normalNBestSupplementConverter
     let savedComposition = composingText
     let savedSnapshots = composingTextSnapshots
     let savedStyle = currentInputStyle
@@ -25,7 +24,6 @@ private let typoTestPackageRoot = URL(fileURLWithPath: #filePath)
     try FileManager.default.createDirectory(at: memory, withIntermediateDirectories: true)
     defer {
         converter = savedConverter
-        normalNBestSupplementConverter = savedSupplement
         composingText = savedComposition
         composingTextSnapshots = savedSnapshots
         currentInputStyle = savedStyle
@@ -53,10 +51,8 @@ private let typoTestPackageRoot = URL(fileURLWithPath: #filePath)
     currentInputStyle = inputStyle ?? .mapped(id: .tableName(name))
     let dictionary = typoTestPackageRoot.deletingLastPathComponent().appendingPathComponent("target/azookey-english-dictionary/Dictionary")
     converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-    normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionary)
     let entries = makeKeyboardTypoDictionaryEntries()
     converter.importDynamicUserDictionary(entries)
-    normalNBestSupplementConverter.importDynamicUserDictionary(entries)
     composingText = ComposingText()
     composingTextSnapshots = []
     config = ["enable": zenzaiModel != nil, "backend": "cpu", "experimentalTypoCorrection": true]

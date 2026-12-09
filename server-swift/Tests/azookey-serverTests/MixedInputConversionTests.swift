@@ -17,7 +17,6 @@ import Testing
     let savedTable = currentRomajiInputTable
     let savedConfig = config
     let savedConverter = converter
-    let savedSupplement = normalNBestSupplementConverter
     let savedLearning = currentLearningType
     let savedExecURL = execURL
     let savedLearningCache = learningCandidateCache
@@ -28,7 +27,6 @@ import Testing
         currentRomajiInputTable = savedTable
         config = savedConfig
         converter = savedConverter
-        normalNBestSupplementConverter = savedSupplement
         currentLearningType = savedLearning
         execURL = savedExecURL
         learningCandidateCache = savedLearningCache
@@ -48,7 +46,6 @@ import Testing
             .deletingLastPathComponent().deletingLastPathComponent()
         let dictionary = root.deletingLastPathComponent().appending(path: "target/azookey-english-dictionary/Dictionary")
         converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: false)
         execURL = root
     }
     try body()

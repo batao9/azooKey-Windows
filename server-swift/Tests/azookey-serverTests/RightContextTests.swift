@@ -58,16 +58,15 @@ import Testing
 
 @Test func rightContextRefreshUsesExactRawBoundaryAndRestoresTheLiveCursor() async throws {
     try await MainActor.run {
-        let oldConverter = converter, oldSupplement = normalNBestSupplementConverter
+        let oldConverter = converter
         let oldText = composingText, oldConfig = config, oldStyle = currentInputStyle
         let oldLearning = currentLearningType, oldCache = learningCandidateCache
-        defer { converter = oldConverter; normalNBestSupplementConverter = oldSupplement
+        defer { converter = oldConverter
             composingText = oldText; config = oldConfig; currentInputStyle = oldStyle
             currentLearningType = oldLearning; learningCandidateCache = oldCache }
         let package = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let dictionary = package.deletingLastPathComponent().appending(path: "target/azookey-english-dictionary/Dictionary")
         converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
         composingText = ComposingText(); currentInputStyle = .roman2kana; currentLearningType = .nothing
         config = ["enable": false, "backend": "cpu"]
         composingText.insertAtCursorPosition("kyouhaiitenkidesu", inputStyle: .roman2kana)

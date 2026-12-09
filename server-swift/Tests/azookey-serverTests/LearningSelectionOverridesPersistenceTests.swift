@@ -27,7 +27,6 @@ struct LearningSelectionOverridesPersistenceTests {
         learningSelectionOverridesWriter.cancelAndDrain()
 
         let oldConverter = converter
-        let oldSupplement = normalNBestSupplementConverter
         let oldLearningType = currentLearningType
         let oldLearningDir = currentLearningMemoryDirectoryURL
         let oldLearningCache = learningCandidateCache
@@ -36,7 +35,6 @@ struct LearningSelectionOverridesPersistenceTests {
         defer {
             learningSelectionOverridesWriter.cancelAndDrain()
             converter = oldConverter
-            normalNBestSupplementConverter = oldSupplement
             currentLearningType = oldLearningType
             currentLearningMemoryDirectoryURL = oldLearningDir
             learningCandidateCache = oldLearningCache
@@ -46,7 +44,6 @@ struct LearningSelectionOverridesPersistenceTests {
 
         let dictionaryURL = bundledDictionaryURL()
         converter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: true)
-        normalNBestSupplementConverter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: false)
         currentLearningType = .inputAndOutput
         currentLearningMemoryDirectoryURL = tempDir
         learningCandidateCache.removeAll()

@@ -66,7 +66,7 @@ private func englishOptions() -> ConvertRequestOptions {
 }
 
 @MainActor private func withDictionarySettingsServer(_ body: () throws -> Void) rethrows {
-    let saved = (converter, normalNBestSupplementConverter, reconversionDictionary, composingText,
+    let saved = (converter, reconversionDictionary, composingText,
                  composingTextSnapshots, config, converterBaseDictionaryURL, converterDictionaryURL,
                  converterPreloadDictionary, activeBundledDictionaryMode,
                  bundledDictionaryConfigurationInitialized, pendingBundledDictionaryConfiguration,
@@ -74,7 +74,7 @@ private func englishOptions() -> ConvertRequestOptions {
                  currentLearningType, currentLearningMemoryDirectoryURL, learningCandidateCache, learningSelectionOverrides,
                  lastConfigApplySucceeded)
     defer {
-        (converter, normalNBestSupplementConverter, reconversionDictionary, composingText,
+        (converter, reconversionDictionary, composingText,
          composingTextSnapshots, config, converterBaseDictionaryURL, converterDictionaryURL,
          converterPreloadDictionary, activeBundledDictionaryMode,
          bundledDictionaryConfigurationInitialized, pendingBundledDictionaryConfiguration,
@@ -155,7 +155,7 @@ func englishDictionaryMissingResourceFailsWithoutCrash() {
                         userEntries: [user], conversionEntries: [user]))
                     #expect(activeBundledDictionaryMode == mode)
                     #expect(converterDictionaryURL == mode.directory(in: converterBaseDictionaryURL))
-                    for engine in [converter, normalNBestSupplementConverter] {
+                    for engine in [converter] {
                         engine.stopComposition()
                         var text = ComposingText()
                         text.insertAtCursorPosition("algorithm", inputStyle: .direct)
