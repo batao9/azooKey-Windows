@@ -59,6 +59,8 @@ mod tests {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
+    use shared::AppConfig;
+
     use super::{AppConfigCacheKey, IMEState, APP_CONFIG_REFRESH_INTERVAL};
 
     fn env_lock() -> MutexGuard<'static, ()> {
@@ -196,8 +198,7 @@ mod tests {
         let _appdata = AppDataGuard::set(&root);
 
         let mut config = AppConfig::default();
-        config.debug.server_log_enabled = false;
-        config.debug.server_log_level = "info".to_string();
+        assert!(!config.debug.server_log_enabled);
         config.write().expect("initial settings should be written");
 
         {
