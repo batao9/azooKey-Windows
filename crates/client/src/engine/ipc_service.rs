@@ -1352,7 +1352,8 @@ impl IPCService {
         &mut self,
         commits: &[(u64, i32)],
         request_id: u64,
-    ) -> anyhow::Result<u32> {
+        clear_text: bool,
+    ) -> anyhow::Result<(u32, bool)> {
         let mut request = tonic::Request::new(shared::proto::CommitLearningCandidatesRequest {
             commits: commits
                 .iter()
@@ -1364,6 +1365,7 @@ impl IPCService {
                 )
                 .collect(),
             request_id,
+            clear_text,
         });
         request.set_timeout(LEARNING_RPC_DEADLINE);
         let response = Self::block_on_server_rpc(
@@ -1375,7 +1377,7 @@ impl IPCService {
         )?
         .into_inner();
         self.observe_server_session("commit_learning_candidates", response.server_session_id);
-        Ok(response.committed_count)
+        Ok((response.committed_count, response.text_cleared))
     }
 
     fn send_shrink_text(&mut self, offset: i32, request_id: u64) -> anyhow::Result<Candidates> {
@@ -2080,25 +2082,25 @@ impl IPCService {
         let performance_start = client_performance_start();
         // Learning is an external side effect and the server has no dedupe
         // ledger. Never replay a batch after an ambiguous failure.
-        let result = self.send_commit_learning_candidates(commits, request_id);
+        let result = self.send_commit_learning_candidates(commits, request_id, false);
         self.log_client_performance_from_start(
             performance_start,
             request_id,
             "commit_learning_candidates",
             "rpc_total",
             || match &result {
-                Ok(committed_count) => format!(
-                    "status=success;retry=false;requested_count={};committed_count={committed_count}",
+                Ok((committed_count, _)) => format!(
+                    "status=success;retry=false;clear_text=false;requested_count={};committed_count={committed_count}",
                     commits.len()
                 ),
                 Err(error) => format!(
-                    "status=error;requested_count={};error={error:?}",
+                    "status=error;clear_text=false;requested_count={};error={error:?}",
                     commits.len()
                 ),
             },
         );
         match result {
-            Ok(committed_count) => {
+            Ok((committed_count, _)) => {
                 if usize::try_from(committed_count).unwrap_or_default() != commits.len() {
                     tracing::warn!(
                         requested_count = commits.len(),
@@ -2109,6 +2111,80 @@ impl IPCService {
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    #[tracing::instrument(skip(self, commits))]
+    pub fn commit_learning_candidates_and_clear_text(
+        &mut self,
+        commits: &[(u64, i32)],
+    ) -> anyhow::Result<()> {
+        if commits.is_empty() {
+            return self.clear_text();
+        }
+
+        let request_id = current_or_next_request_id();
+        let performance_start = client_performance_start();
+        // Learning is an external side effect and the server has no dedupe
+        // ledger. Never replay the learning batch on failure; fall back to
+        // idempotent ClearText instead.
+        let result = self.send_commit_learning_candidates(commits, request_id, true);
+        self.log_client_performance_from_start(
+            performance_start,
+            request_id,
+            "commit_learning_candidates",
+            "rpc_total",
+            || match &result {
+                Ok((committed_count, text_cleared)) => format!(
+                    "status=success;retry=false;clear_text=true;text_cleared={text_cleared};requested_count={};committed_count={committed_count}",
+                    commits.len()
+                ),
+                Err(error) => format!(
+                    "status=error;clear_text=true;requested_count={};error={error:?}",
+                    commits.len()
+                ),
+            },
+        );
+        match result {
+            Ok((committed_count, text_cleared)) => {
+                if usize::try_from(committed_count).unwrap_or_default() != commits.len() {
+                    tracing::warn!(
+                        requested_count = commits.len(),
+                        committed_count,
+                        "Some conversion learning candidates were not committed"
+                    );
+                }
+                if text_cleared {
+                    // Mirror ClearText side effects across all IPC clones.
+                    self.recovery.context_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.clear_input_ledger();
+                    Ok(())
+                } else {
+                    self.clear_text()
+                }
+            }
+            Err(error) if is_ipc_deadline(&error) => {
+                // The timeout already requested a server restart, whose fresh process
+                // is empty. Do not send a second blocking ClearText RPC or advance the
+                // recovery generation a second time.
+                tracing::warn!(
+                    ?error,
+                    candidate_count = commits.len(),
+                    "Treating timed-out commit_learning_candidates_and_clear_text as best-effort clear"
+                );
+                self.recovery.context_epoch.fetch_add(1, Ordering::AcqRel);
+                self.clear_input_ledger();
+                Ok(())
+            }
+            Err(error) if is_ipc_permission_denied(&error) => Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    candidate_count = commits.len(),
+                    "Failed to commit conversion learning candidates; falling back to clear_text"
+                );
+                self.clear_text()
+            }
         }
     }
 
@@ -4371,5 +4447,222 @@ mod tests {
             }]
         );
         assert!(ledger.complete);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CommitProbeFailure {
+        None,
+        Unavailable,
+        DeadlineExceeded,
+        PermissionDenied,
+    }
+
+    #[derive(Clone)]
+    struct CommitClearProbe {
+        commit_requests: Arc<AtomicUsize>,
+        clear_requests: Arc<AtomicUsize>,
+        last_clear_text_flag: Arc<AtomicBool>,
+        report_text_cleared: Arc<AtomicBool>,
+        failure_mode: Arc<std::sync::Mutex<CommitProbeFailure>>,
+    }
+
+    impl tonic::server::NamedService for CommitClearProbe {
+        const NAME: &'static str = "azookey.AzookeyService";
+    }
+
+    impl tonic::server::UnaryService<shared::proto::CommitLearningCandidatesRequest>
+        for CommitClearProbe
+    {
+        type Response = shared::proto::CommitLearningCandidatesResponse;
+        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<shared::proto::CommitLearningCandidatesRequest>,
+        ) -> Self::Future {
+            self.commit_requests.fetch_add(1, Ordering::Relaxed);
+            let request = request.into_inner();
+            self.last_clear_text_flag
+                .store(request.clear_text, Ordering::Release);
+            let failure_mode = *self.failure_mode.lock().unwrap();
+            let text_cleared =
+                request.clear_text && self.report_text_cleared.load(Ordering::Acquire);
+            let committed_count = request.commits.len() as u32;
+            Box::pin(async move {
+                match failure_mode {
+                    CommitProbeFailure::None => {}
+                    CommitProbeFailure::Unavailable => {
+                        return Err(tonic::Status::unavailable("simulated learning failure"));
+                    }
+                    CommitProbeFailure::DeadlineExceeded => {
+                        return Err(tonic::Status::deadline_exceeded("simulated timeout"));
+                    }
+                    CommitProbeFailure::PermissionDenied => {
+                        return Err(tonic::Status::permission_denied("another live owner"));
+                    }
+                }
+                Ok(tonic::Response::new(
+                    shared::proto::CommitLearningCandidatesResponse {
+                        server_session_id: 9,
+                        committed_count,
+                        text_cleared,
+                    },
+                ))
+            })
+        }
+    }
+
+    impl tonic::server::UnaryService<shared::proto::ClearTextRequest> for CommitClearProbe {
+        type Response = shared::proto::ClearTextResponse;
+        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(&mut self, _: tonic::Request<shared::proto::ClearTextRequest>) -> Self::Future {
+            self.clear_requests.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(tonic::Response::new(shared::proto::ClearTextResponse {
+                    server_session_id: 9,
+                }))
+            })
+        }
+    }
+
+    impl Service<http::Request<tonic::body::BoxBody>> for CommitClearProbe {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::BoxBody>) -> Self::Future {
+            let path = request.uri().path().to_string();
+            let probe = self.clone();
+            Box::pin(async move {
+                match path.rsplit('/').next().unwrap() {
+                    "CommitLearningCandidates" => {
+                        let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                            shared::proto::CommitLearningCandidatesResponse,
+                            shared::proto::CommitLearningCandidatesRequest,
+                        >::default(
+                        ));
+                        Ok(grpc.unary(probe, request).await)
+                    }
+                    "ClearText" => {
+                        let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                            shared::proto::ClearTextResponse,
+                            shared::proto::ClearTextRequest,
+                        >::default(
+                        ));
+                        Ok(grpc.unary(probe, request).await)
+                    }
+                    _ => panic!("unexpected commit-clear probe RPC: {path}"),
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn commit_learning_candidates_and_clear_text_combines_rpcs_and_falls_back_safely() {
+        let mut service = IPCService::recovery_for_test(false);
+        let probe = CommitClearProbe {
+            commit_requests: Arc::default(),
+            clear_requests: Arc::default(),
+            last_clear_text_flag: Arc::new(AtomicBool::new(false)),
+            report_text_cleared: Arc::new(AtomicBool::new(true)),
+            failure_mode: Arc::new(std::sync::Mutex::new(CommitProbeFailure::None)),
+        };
+        let listener = service
+            .runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = service.runtime.spawn(
+            tonic::transport::Server::builder()
+                .add_service(probe.clone())
+                .serve_with_incoming(Incoming(listener)),
+        );
+        let channel = service
+            .runtime
+            .block_on(
+                tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+                    .unwrap()
+                    .connect(),
+            )
+            .unwrap();
+        service.reconnect_channel_for_test = Some(channel.clone());
+        service.azookey_client =
+            shared::proto::azookey_service_client::AzookeyServiceClient::new(channel);
+
+        // 1. Combined RPC succeeds with text_cleared=true: skips separate ClearText,
+        // bumps context_epoch, and clears input_ledger.
+        service.record_successful_append("ka", INPUT_STYLE_ROMAN2KANA);
+        let epoch_before = service.candidate_context_epoch();
+        service
+            .commit_learning_candidates_and_clear_text(&[(42, 1)])
+            .unwrap();
+        assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 0);
+        assert!(probe.last_clear_text_flag.load(Ordering::Acquire));
+        assert_eq!(service.candidate_context_epoch(), epoch_before + 1);
+        assert!(service.input_ledger_snapshot().0.operations.is_empty());
+
+        // 2. Older server ignoring clear_text (text_cleared=false): falls back to ClearText.
+        probe.report_text_cleared.store(false, Ordering::Release);
+        service.record_successful_append("na", INPUT_STYLE_ROMAN2KANA);
+        let epoch_before = service.candidate_context_epoch();
+        service
+            .commit_learning_candidates_and_clear_text(&[(43, 1)])
+            .unwrap();
+        assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(service.candidate_context_epoch(), epoch_before + 1);
+        assert!(service.input_ledger_snapshot().0.operations.is_empty());
+
+        // 3. Transport failure (Unavailable): never replays learning, falls back to ClearText.
+        *probe.failure_mode.lock().unwrap() = CommitProbeFailure::Unavailable;
+        service.record_successful_append("ha", INPUT_STYLE_ROMAN2KANA);
+        let epoch_before = service.candidate_context_epoch();
+        service
+            .commit_learning_candidates_and_clear_text(&[(44, 1)])
+            .unwrap();
+        assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 3);
+        assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(service.candidate_context_epoch(), epoch_before + 1);
+        assert!(service.input_ledger_snapshot().0.operations.is_empty());
+
+        // 4. PermissionDenied: returns error directly without sending ClearText or bumping epoch.
+        *probe.failure_mode.lock().unwrap() = CommitProbeFailure::PermissionDenied;
+        service.record_successful_append("ma", INPUT_STYLE_ROMAN2KANA);
+        let epoch_before = service.candidate_context_epoch();
+        let denied = service
+            .commit_learning_candidates_and_clear_text(&[(45, 1)])
+            .unwrap_err();
+        assert!(is_ipc_permission_denied(&denied));
+        assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 4);
+        assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(service.candidate_context_epoch(), epoch_before);
+        assert!(!service.input_ledger_snapshot().0.operations.is_empty());
+
+        // 5. DeadlineExceeded: treats as best-effort clear without sending a second ClearText RPC.
+        *probe.failure_mode.lock().unwrap() = CommitProbeFailure::DeadlineExceeded;
+        let epoch_before = service.candidate_context_epoch();
+        service
+            .commit_learning_candidates_and_clear_text(&[(46, 1)])
+            .unwrap();
+        assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 5);
+        assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(service.candidate_context_epoch(), epoch_before + 1);
+        assert!(service.input_ledger_snapshot().0.operations.is_empty());
+
+        // 6. Empty commits: sends only ClearText.
+        *probe.failure_mode.lock().unwrap() = CommitProbeFailure::None;
+        service
+            .commit_learning_candidates_and_clear_text(&[])
+            .unwrap();
+        assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 5);
+        assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 3);
+
+        server.abort();
     }
 }

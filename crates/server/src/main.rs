@@ -473,6 +473,7 @@ unsafe extern "C" {
         commitKinds: *const c_int,
         count: c_int,
     ) -> c_int;
+    fn FlushLearningSelectionOverrides();
     fn ResetLearningMemory() -> bool;
     fn LoadConfig();
     fn GetConfigApplyStatus() -> i32;
@@ -1704,6 +1705,10 @@ fn swift_commit_learning_candidates(commits: &[shared::proto::LearningCandidateC
     let committed =
         unsafe { CommitLearningCandidates(candidate_ids.as_ptr(), commit_kinds.as_ptr(), count) };
     usize::try_from(committed).unwrap_or_default()
+}
+
+fn swift_flush_learning_selection_overrides() {
+    unsafe { FlushLearningSelectionOverrides() };
 }
 
 fn swift_reset_learning_memory() -> bool {
@@ -3094,20 +3099,37 @@ impl AzookeyService for MyAzookeyService {
             "commit_learning_candidates",
             "swift_commit_learning_candidates",
             elapsed_ms(commit_start),
-            "requested_count={requested_count};committed_count={committed_count}"
+            "requested_count={requested_count};committed_count={committed_count};clear_text={}",
+            request.clear_text
         );
+        let text_cleared = if request.clear_text {
+            let clear_start = Instant::now();
+            release_composition_state();
+            mutation_guard.release();
+            performance_event_lazy!(
+                request_id,
+                "commit_learning_candidates",
+                "clear_text",
+                elapsed_ms(clear_start),
+                "status=success"
+            );
+            true
+        } else {
+            false
+        };
         performance_event_lazy!(
             request_id,
             "commit_learning_candidates",
             "total",
             elapsed_ms(handler_start),
-            "status=success;requested_count={requested_count};committed_count={committed_count}"
+            "status=success;requested_count={requested_count};committed_count={committed_count};text_cleared={text_cleared}"
         );
 
         Ok(Response::new(
             shared::proto::CommitLearningCandidatesResponse {
                 server_session_id: server_session_id(),
                 committed_count: u32::try_from(committed_count).unwrap_or(u32::MAX),
+                text_cleared,
             },
         ))
     }
@@ -3300,18 +3322,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     })?;
 
-    Server::builder()
+    async fn wait_for_shutdown_signal() {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
+        let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
+        let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff().ok();
+        let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+
+        tokio::select! {
+            _ = async {
+                match ctrl_c.as_mut() {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match ctrl_close.as_mut() {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match ctrl_logoff.as_mut() {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match ctrl_shutdown.as_mut() {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+        // Flush pending debounced selection overrides immediately on shutdown signal
+        // before waiting for active named-pipe clients to drain. (Abrupt TerminateProcess
+        // kills remain bounded by the 500ms debounce window.)
+        swift_flush_learning_selection_overrides();
+    }
+
+    let serve_result = Server::builder()
         .add_service(AzookeyServiceServer::new(service))
         .add_service(reflection_service)
-        .serve_with_incoming(incoming)
-        .await
-        .map_err(|error| {
-            log_event(
-                ServerLogLevel::Error,
-                &format!("AzookeyServer terminated with error: {error}"),
-            );
-            std::io::Error::other(error)
-        })?;
+        .serve_with_incoming_shutdown(incoming, wait_for_shutdown_signal())
+        .await;
+
+    swift_flush_learning_selection_overrides();
+
+    serve_result.map_err(|error| {
+        log_event(
+            ServerLogLevel::Error,
+            &format!("AzookeyServer terminated with error: {error}"),
+        );
+        std::io::Error::other(error)
+    })?;
 
     Ok(())
 }

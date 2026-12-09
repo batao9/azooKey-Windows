@@ -4684,6 +4684,17 @@ impl TextServiceFactory {
         }
     }
 
+    fn flush_pending_learning_commits_and_clear_text(
+        ipc_service: &mut IPCService,
+        pending_learning_commits: &mut Vec<PendingLearningCommit>,
+    ) -> Result<()> {
+        let commits = pending_learning_commits
+            .drain(..)
+            .map(|commit| (commit.candidate_id, commit.kind.proto_value()))
+            .collect::<Vec<_>>();
+        ipc_service.commit_learning_candidates_and_clear_text(&commits)
+    }
+
     #[inline]
     fn is_sensitive_input_scope(scope: InputScope) -> bool {
         matches!(
@@ -7024,8 +7035,15 @@ impl TextServiceFactory {
             }
         }
         let mut ipc_service = IMEState::ipc_service().ok().flatten();
-        if let Some(ipc_service) = ipc_service.as_mut() {
-            Self::flush_pending_learning_commits(ipc_service, &mut pending_learning_commits);
+        let mut server_cleared = false;
+        if !pending_learning_commits.is_empty() {
+            if let Some(ipc_service) = ipc_service.as_mut() {
+                server_cleared = Self::flush_pending_learning_commits_and_clear_text(
+                    ipc_service,
+                    &mut pending_learning_commits,
+                )
+                .is_ok();
+            }
         }
         self.end_composition_async_best_effort();
 
@@ -7043,7 +7061,9 @@ impl TextServiceFactory {
             {
                 self.remember_candidate_window_visibility_if_sent(delivery, Some(false));
             }
-            let _ = ipc_service.clear_text();
+            if !server_cleared {
+                let _ = ipc_service.clear_text();
+            }
             let _ = IMEState::set_ipc_service(ipc_service);
         }
     }
@@ -7823,11 +7843,10 @@ impl TextServiceFactory {
                         } else {
                             text.clone()
                         };
-                        Self::flush_pending_learning_commits(
+                        Self::flush_pending_learning_commits_and_clear_text(
                             &mut ipc_service,
                             &mut pending_learning_commits,
-                        );
-                        ipc_service.clear_text()?;
+                        )?;
                         // ClearText also clears context. Capture the document
                         // before this composition, then add the frozen selected
                         // display, rather than a recovery-generated candidate.
