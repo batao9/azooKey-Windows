@@ -5,10 +5,17 @@ $tokens = $null
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw 'VM runtime helper failed to parse' }
+$expectedFunctionNames = @(
+  'Resolve-LlamaRuntimeVariant',
+  'Resolve-LlamaCpuRuntime',
+  'Copy-LlamaCpuRuntimeForBuild',
+  'Resolve-LlamaCpuAvx2Runtime',
+  'Copy-LlamaCpuAvx2RuntimeForBuild'
+)
 $functions = @($ast.FindAll({param($node)
-  $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Resolve-LlamaCpuRuntime', 'Copy-LlamaCpuRuntimeForBuild')
+  $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $expectedFunctionNames
 }, $true))
-if ($functions.Count -ne 2) { throw 'Expected runtime resolver and build preparation functions' }
+if ($functions.Count -ne $expectedFunctionNames.Count) { throw 'Expected runtime resolver and build preparation functions' }
 foreach ($function in $functions) { . ([ScriptBlock]::Create($function.Extent.Text)) }
 
 function Assert-True([bool]$Condition, [string]$Message) {
@@ -83,6 +90,13 @@ try {
   }
   Assert-True (!(Test-Path (Join-Path $incompleteRuntime 'ggml.dll'))) 'Build modified the external partial cache'
 
+  $preparedAvx2 = Copy-LlamaCpuAvx2RuntimeForBuild -CacheRoot $incomplete -SourceDir $buildSource 6>$null
+  Assert-True ($preparedAvx2 -eq (Join-Path $buildSource 'llama_cpu_avx2')) 'AVX2 build runtime was not placed in the packaging tree'
+  foreach ($name in @('llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll', 'llava_shared.dll')) {
+    Assert-True (Test-Path (Join-Path $preparedAvx2 $name) -PathType Leaf) ('Packaged AVX2 runtime missing ' + $name)
+  }
+  Assert-True (!(Test-Path (Join-Path $preparedAvx2 'llama.lib'))) 'AVX2 packaging tree unexpectedly copied linker import library'
+
   $script:networkFailure = $true
   $failureSource = Join-Path $root 'network-failure-source'
   Assert-Fails { Resolve-LlamaCpuRuntime -CacheRoot $incomplete -SourceDir $failureSource 6>$null } 'Download failure was swallowed'
@@ -99,7 +113,7 @@ try {
   Assert-True (@(Get-ChildItem -Path $brokenSource -Filter '.llama_cpu-*').Count -eq 0) 'Incomplete extraction was retained'
   Assert-True (@(Get-ChildItem -Path $env:TEMP).Count -eq 0) 'Owned download archives were not cleaned up'
 
-  @{task_status='succeeded'; cases=7; downloads_mocked=$true; network_requests=0} | ConvertTo-Json -Compress
+  @{task_status='succeeded'; cases=8; downloads_mocked=$true; network_requests=0} | ConvertTo-Json -Compress
 } finally {
   $env:TEMP = $originalTemp
   Remove-Item -LiteralPath $root -Recurse -Force

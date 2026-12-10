@@ -83,6 +83,12 @@ if (Test-Path build/azookey-server_azookey-server.resources) { Remove-Item -Recu
 cp -Recurse -Force $englishResources build
 
 cp -Recurse -Force llama_cpu build
+if (Test-Path build/llama_cpu_avx2) { Remove-Item -Recurse -Force build/llama_cpu_avx2 }
+mkdir build/llama_cpu_avx2 -Force
+cp llama_cpu_avx2/*.dll build/llama_cpu_avx2
+foreach ($dll in @("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-rpc.dll", "llava_shared.dll")) {
+  if (!(Test-Path "build/llama_cpu_avx2/$dll" -PathType Leaf)) { throw "AVX2 CPU runtime DLL is missing: build/llama_cpu_avx2/$dll" }
+}
 cp -Recurse -Force llama_cuda build
 cp -Recurse -Force llama_vulkan build
 

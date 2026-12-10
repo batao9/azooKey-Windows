@@ -91,6 +91,13 @@ function Assert-InstallPayload {
         "azookey-server_azookey-server.resources\english-vocabulary.bin",
         "EmojiDictionary",
         "llama_cpu",
+        "llama_cpu_avx2",
+        "llama_cpu_avx2\llama.dll",
+        "llama_cpu_avx2\ggml.dll",
+        "llama_cpu_avx2\ggml-base.dll",
+        "llama_cpu_avx2\ggml-cpu.dll",
+        "llama_cpu_avx2\ggml-rpc.dll",
+        "llama_cpu_avx2\llava_shared.dll",
         "llama_cuda",
         "llama_vulkan"
     )

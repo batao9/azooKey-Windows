@@ -185,17 +185,57 @@ struct HybridSupplementConversionTests {
                 let previewState = makeCandidatePreviewComposingText(from: composingText)
                 let hybrid = converter.requestCandidatesWithNormalNBestSupplement(
                     previewState.composingText,
-                    options: getOptions(context: "", zenzaiEnabled: true)
+                    options: getOptions(context: "", zenzaiEnabled: true, requestRichCandidates: true)
+                )
+                let liveHybrid = converter.requestCandidatesWithNormalNBestSupplement(
+                    previewState.composingText,
+                    options: getOptions(context: "", zenzaiEnabled: true, requestRichCandidates: false)
                 )
                 #expect(!hybrid.primary.mainResults.isEmpty)
+                #expect(!liveHybrid.primary.mainResults.isEmpty)
+                #expect(liveHybrid.primary.mainResults.first?.text == hybrid.primary.mainResults.first?.text)
                 let supplement = try #require(hybrid.normalNBestSupplement)
+                let liveSupplement = try #require(liveHybrid.normalNBestSupplement)
                 #expect(!supplement.mainResults.isEmpty)
+                #expect(!liveSupplement.mainResults.isEmpty)
+                #expect(liveSupplement.mainResults.map(\.text) == supplement.mainResults.map(\.text))
 
                 var composedLength: CInt = 0
                 let composedList = get_composed_text(lengthPtr: &composedLength)
                 defer { free_candidate_list(composedList, composedLength) }
                 let composedCandidates = try Self.extractCandidates(from: composedList, length: composedLength)
                 #expect(!composedCandidates.isEmpty)
+                #expect(composedCandidates.first?.text == hybrid.primary.mainResults.first?.text)
+
+                // Incremental live typing -> cursor-prefix clause entry -> edit continuity
+                // exercises shared `requestRichCandidates: false` without ZenzaiCache mode flips.
+                composingText = ComposingText()
+                var cursor: CInt = 0
+                for ch in "kyouhaiitenkidesu" {
+                    let appended = String(ch).withCString { append_text(input: $0, cursorPtr: &cursor) }
+                    free_c_string(appended)
+                    var stepLen: CInt = 0
+                    let stepList = get_composed_text(lengthPtr: &stepLen)
+                    free_candidate_list(stepList, stepLen)
+                    #expect(stepLen > 0)
+                }
+                var clauseLen: CInt = 0
+                let clauseList = get_composed_text_for_cursor_prefix(requiredInputCount: -1, lengthPtr: &clauseLen)
+                defer { free_candidate_list(clauseList, clauseLen) }
+                let clauseCandidates = try Self.extractCandidates(from: clauseList, length: clauseLen)
+                #expect(!clauseCandidates.isEmpty)
+                let removed = remove_text(cursorPtr: &cursor)
+                free_c_string(removed)
+                for ch in "su" {
+                    let reappended = String(ch).withCString { append_text(input: $0, cursorPtr: &cursor) }
+                    free_c_string(reappended)
+                }
+                var afterEditLen: CInt = 0
+                let afterEditList = get_composed_text(lengthPtr: &afterEditLen)
+                defer { free_candidate_list(afterEditList, afterEditLen) }
+                let afterEditCandidates = try Self.extractCandidates(from: afterEditList, length: afterEditLen)
+                #expect(!afterEditCandidates.isEmpty)
+                #expect(afterEditCandidates.first?.text == hybrid.primary.mainResults.first?.text)
 
                 // Exact-clause skip & short-clause non-Zenzai routing with real model loaded.
                 cursorPrefixExactClauseSupplementCandidateThreshold = 100
@@ -220,6 +260,113 @@ struct HybridSupplementConversionTests {
                 defer { free_candidate_list(shortList, shortLength) }
                 #expect(shortLength > 0)
                 #expect(nonZenzaiExactClauseFallbackCount == 1)
+            }
+        }
+    }
+
+    @Test
+    func liveTypingOptionsDisableRichCandidatesWhileDefaultKeepsRichCandidates() async throws {
+        try await MainActor.run {
+            try Self.withIsolatedServerState { _, tempDir in
+                let expectedWeight = tempDir.appendingPathComponent("zenz.gguf")
+                let defaultOptions = getOptions(context: "川の", zenzaiEnabled: true)
+                let liveOptions = getOptions(
+                    context: "川の",
+                    zenzaiEnabled: true,
+                    requestRichCandidates: false
+                )
+                let disabledOptions = getOptions(
+                    context: "川の",
+                    zenzaiEnabled: false,
+                    requestRichCandidates: false
+                )
+
+                #expect(defaultOptions.zenzaiMode == .on(
+                    weight: expectedWeight,
+                    inferenceLimit: 1,
+                    requestRichCandidates: true,
+                    personalizationMode: nil,
+                    versionDependentMode: .v3(.init(profile: "", leftSideContext: "川の"))
+                ))
+                #expect(liveOptions.zenzaiMode == .on(
+                    weight: expectedWeight,
+                    inferenceLimit: 1,
+                    requestRichCandidates: false,
+                    personalizationMode: nil,
+                    versionDependentMode: .v3(.init(profile: "", leftSideContext: "川の"))
+                ))
+                #expect(disabledOptions.zenzaiMode == .off)
+            }
+        }
+    }
+
+    @Test
+    func constructCandidateStringAndHybridMergeWithDisplayTextPreserveExactOutput() async throws {
+        try await MainActor.run {
+            try Self.withIsolatedServerState { _, _ in
+                let fullCandidate = Candidate(
+                    text: "今日は",
+                    value: -1,
+                    composingCount: .inputCount(6),
+                    lastMid: MIDData.一般.mid,
+                    data: [
+                        DicdataElement(word: "今日", ruby: "キョウ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -1),
+                        DicdataElement(word: "は", ruby: "ハ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -1)
+                    ]
+                )
+                let overflowingCandidate = Candidate(
+                    text: "今日晴れ",
+                    value: -2,
+                    composingCount: .inputCount(6),
+                    lastMid: MIDData.一般.mid,
+                    data: [
+                        DicdataElement(word: "今日", ruby: "キョウ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -1),
+                        DicdataElement(word: "晴れ", ruby: "ハレ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -1)
+                    ]
+                )
+                let duplicateNormalCandidate = Candidate(
+                    text: "今日は",
+                    value: -3,
+                    composingCount: .inputCount(6),
+                    lastMid: MIDData.一般.mid,
+                    data: fullCandidate.data
+                )
+                let alternativeNormalCandidate = Candidate(
+                    text: "きょうは",
+                    value: -4,
+                    composingCount: .inputCount(6),
+                    lastMid: MIDData.一般.mid,
+                    data: [
+                        DicdataElement(word: "きょうは", ruby: "キョウハ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -4)
+                    ]
+                )
+
+                let hiragana = "きょうは"
+                #expect(constructCandidateString(candidate: fullCandidate, hiragana: hiragana) == "今日は")
+                #expect(constructCandidateString(candidate: fullCandidate, hiragana: hiragana, hiraganaCount: hiragana.count) == "今日は")
+                #expect(constructCandidateString(candidate: overflowingCandidate, hiragana: hiragana) == "今日は")
+                #expect(constructCandidateString(candidate: overflowingCandidate, hiragana: hiragana, hiraganaCount: hiragana.count) == "今日は")
+                let overflowingHiragana = "きょうあ"
+                #expect(constructCandidateString(candidate: overflowingCandidate, hiragana: overflowingHiragana) == "今日あ")
+                #expect(constructCandidateString(candidate: overflowingCandidate, hiragana: overflowingHiragana, hiraganaCount: overflowingHiragana.count) == "今日あ")
+
+                let mergedWithText = mergeZenzaiMainResultsWithNormalNBestWithDisplayText(
+                    zenzaiResults: [fullCandidate],
+                    normalNBestResults: [duplicateNormalCandidate, overflowingCandidate, alternativeNormalCandidate],
+                    hiragana: hiragana,
+                    hiraganaCount: hiragana.count
+                )
+                let mergedCandidates = mergeZenzaiMainResultsWithNormalNBest(
+                    zenzaiResults: [fullCandidate],
+                    normalNBestResults: [duplicateNormalCandidate, overflowingCandidate, alternativeNormalCandidate],
+                    hiragana: hiragana
+                )
+                #expect(mergedWithText.map(\.displayText) == ["今日は", "きょうは"])
+                #expect(mergedWithText.map(\.candidate.text) == mergedCandidates.map(\.text))
+                #expect(
+                    mergedWithText.map(\.displayText)
+                        == mergedCandidates.map { constructCandidateString(candidate: $0, hiragana: hiragana) }
+                )
             }
         }
     }
