@@ -12,29 +12,18 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
+function readNormalized(relativePath) {
+    return fs.readFileSync(path.join(REPO_ROOT, relativePath), "utf8").replace(/\r\n/g, "\n");
+}
+
 function loadRepoSources() {
     return {
-        rustSource: fs.readFileSync(
-            path.join(REPO_ROOT, "crates/shared/src/config/schema.rs"),
-            "utf8",
-        ),
-        frontendSource: fs.readFileSync(
-            path.join(REPO_ROOT, "frontend/src/lib/config-schema.ts"),
-            "utf8",
-        ),
+        rustSource: readNormalized("crates/shared/src/config/schema.rs"),
+        frontendSource: readNormalized("frontend/src/lib/config-schema.ts"),
         swiftSources: [
-            fs.readFileSync(
-                path.join(REPO_ROOT, "server-swift/Sources/azookey-server/ServerConfigAndRuntime.swift"),
-                "utf8",
-            ),
-            fs.readFileSync(
-                path.join(REPO_ROOT, "server-swift/Sources/azookey-server/LearningState.swift"),
-                "utf8",
-            ),
-            fs.readFileSync(
-                path.join(REPO_ROOT, "server-swift/Sources/azookey-server/romaji_table_compiler.swift"),
-                "utf8",
-            ),
+            readNormalized("server-swift/Sources/azookey-server/ServerConfigAndRuntime.swift"),
+            readNormalized("server-swift/Sources/azookey-server/LearningState.swift"),
+            readNormalized("server-swift/Sources/azookey-server/romaji_table_compiler.swift"),
         ],
     };
 }
@@ -88,4 +77,15 @@ test("detects unknown Swift Decodable field absent from Rust schema", () => {
     const result = validateConfigSchemas(sources);
     assert.equal(result.ok, false);
     assert.match(result.errors.join("\n"), /GeneralSettings.*stale_ghost_flag/);
+});
+
+test("handles CRLF line endings identically to LF", () => {
+    const sources = loadRepoSources();
+    const crlfSources = {
+        rustSource: sources.rustSource.replace(/\n/g, "\r\n"),
+        frontendSource: sources.frontendSource.replace(/\n/g, "\r\n"),
+        swiftSources: sources.swiftSources.map((src) => src.replace(/\n/g, "\r\n")),
+    };
+    const result = validateConfigSchemas(crlfSources);
+    assert.equal(result.ok, true, result.errors.join("\n"));
 });

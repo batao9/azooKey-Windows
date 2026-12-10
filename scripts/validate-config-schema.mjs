@@ -26,7 +26,7 @@ const SWIFT_TO_RUST_STRUCT_MAP = new Map([
 ]);
 
 function stripLineComments(source) {
-    return source.replace(/\/\/[^\n]*/g, "");
+    return source.replace(/\r\n/g, "\n").replace(/\/\/[^\n]*/g, "");
 }
 
 function pascalToSnake(name) {
