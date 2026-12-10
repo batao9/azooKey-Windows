@@ -1326,10 +1326,18 @@ let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
     return prioritized
 }
 
+/// All runtime Zenzai conversion paths share the same `requestRichCandidates` setting so
+/// KKC's `zenzaiCacheMode == options.zenzaiMode` check never discards `ZenzaiCache` when
+/// transitioning between live typing (`get_composed_text_impl`) and clause navigation
+/// (`getComposedTextForCursorPrefix`). Candidate diversity is supplied by `normalNBestSupplement`
+/// (plus `exactClause` in cursor-prefix mode).
+private let serverRuntimeRequestRichCandidates = false
+
 private func makeConvertRequestOptions(
     context: String,
     rightContext: String = "",
     zenzaiEnabled: Bool,
+    requestRichCandidates: Bool = true,
     runtimeDirectoryURL: URL,
     textReplacer: TextReplacer,
     zenzaiWeightURL: URL,
@@ -1350,7 +1358,7 @@ private func makeConvertRequestOptions(
         zenzaiMode: zenzaiEnabled ? .on(
             weight: zenzaiWeightURL,
             inferenceLimit: 1,
-            requestRichCandidates: true,
+            requestRichCandidates: requestRichCandidates,
             personalizationMode: nil,
             versionDependentMode: .v3(
                 .init(
@@ -1935,11 +1943,16 @@ private func preferCursorPrefixBoundary(
     previewHiragana: String,
     resolutionCache: inout [String: CandidateDisplayResolution]
 ) -> [CursorPrefixCandidateResult] {
+    let previewHiraganaCount = previewHiragana.count
     guard let firstClauseCorrespondingCount else {
         return mainResults.map {
             CursorPrefixCandidateResult(
                 candidate: $0,
-                displayText: constructCandidateString(candidate: $0, hiragana: previewHiragana)
+                displayText: constructCandidateString(
+                    candidate: $0,
+                    hiragana: previewHiragana,
+                    hiraganaCount: previewHiraganaCount
+                )
             )
         }
     }
@@ -1948,7 +1961,11 @@ private func preferCursorPrefixBoundary(
     var results: [CursorPrefixCandidateResult] = []
 
     func appendIfNeeded(_ candidate: Candidate) {
-        let text = constructCandidateString(candidate: candidate, hiragana: previewHiragana)
+        let text = constructCandidateString(
+            candidate: candidate,
+            hiragana: previewHiragana,
+            hiraganaCount: previewHiraganaCount
+        )
         guard seenTexts.insert(text).inserted else {
             return
         }
@@ -2087,7 +2104,8 @@ private func preferCursorPrefixBoundary(
 @MainActor func getOptions(
     context: String = "",
     rightContext: String? = nil,
-    zenzaiEnabled: Bool
+    zenzaiEnabled: Bool,
+    requestRichCandidates: Bool = true
 ) -> ConvertRequestOptions {
     configureEngineRuntime()
     var options = makeConvertRequestOptions(
@@ -2095,6 +2113,7 @@ private func preferCursorPrefixBoundary(
         rightContext: (config["rightContextSupported"] as? Bool) == true
             ? (rightContext ?? (config["rightContext"] as? String) ?? "") : "",
         zenzaiEnabled: zenzaiEnabled,
+        requestRichCandidates: requestRichCandidates,
         runtimeDirectoryURL: converterRuntimeDirectoryURL(),
         textReplacer: currentEmojiTextReplacer(),
         zenzaiWeightURL: currentZenzaiModelURL(),
@@ -2288,6 +2307,7 @@ private final class BackgroundWarmupRunner: @unchecked Sendable {
         let options = makeConvertRequestOptions(
             context: snapshot.context,
             zenzaiEnabled: snapshot.useZenzai,
+            requestRichCandidates: serverRuntimeRequestRichCandidates,
             runtimeDirectoryURL: snapshot.runtimeDirectoryURL,
             textReplacer: snapshot.textReplacer,
             zenzaiWeightURL: snapshot.zenzaiWeightURL,
@@ -2437,20 +2457,25 @@ struct SComposingText {
     var cursor: Int
 }
 
-func constructCandidateString(candidate: Candidate, hiragana: String) -> String {
+func constructCandidateString(
+    candidate: Candidate,
+    hiragana: String,
+    hiraganaCount: Int? = nil
+) -> String {
+    var remainingCount = hiraganaCount ?? hiragana.count
+    var consumedCount = 0
     var result = ""
-    result.reserveCapacity(hiragana.count)
+    result.reserveCapacity(remainingCount)
 
-    var remainingStart = hiragana.startIndex
-    var remainingCount = hiragana.count
     for data in candidate.data {
         let rubyCount = data.ruby.count
         if remainingCount < rubyCount {
+            let remainingStart = hiragana.index(hiragana.startIndex, offsetBy: consumedCount)
             result += hiragana[remainingStart...]
             break
         }
 
-        remainingStart = hiragana.index(remainingStart, offsetBy: rubyCount)
+        consumedCount += rubyCount
         remainingCount -= rubyCount
         result += data.word
     }
@@ -2635,15 +2660,37 @@ func mergeZenzaiMainResultsWithNormalNBest(
     hiragana: String,
     filterZenzaiAlternatives: Bool = true
 ) -> [Candidate] {
+    mergeZenzaiMainResultsWithNormalNBestWithDisplayText(
+        zenzaiResults: zenzaiResults,
+        normalNBestResults: normalNBestResults,
+        hiragana: hiragana,
+        filterZenzaiAlternatives: filterZenzaiAlternatives
+    ).map(\.candidate)
+}
+
+func mergeZenzaiMainResultsWithNormalNBestWithDisplayText(
+    zenzaiResults: [Candidate],
+    normalNBestResults: [Candidate],
+    hiragana: String,
+    hiraganaCount: Int? = nil,
+    filterZenzaiAlternatives: Bool = true
+) -> [(candidate: Candidate, displayText: String)] {
+    let resolvedHiraganaCount = hiraganaCount ?? hiragana.count
     var seenTexts = Set<String>()
-    var results: [Candidate] = []
+    seenTexts.reserveCapacity(zenzaiResults.count + normalNBestResults.count)
+    var results: [(candidate: Candidate, displayText: String)] = []
+    results.reserveCapacity(zenzaiResults.count + normalNBestResults.count)
 
     func appendIfNeeded(_ candidate: Candidate) {
-        let text = constructCandidateString(candidate: candidate, hiragana: hiragana)
+        let text = constructCandidateString(
+            candidate: candidate,
+            hiragana: hiragana,
+            hiraganaCount: resolvedHiraganaCount
+        )
         guard seenTexts.insert(text).inserted else {
             return
         }
-        results.append(candidate)
+        results.append((candidate, text))
     }
 
     if let correction = confidentKeyboardTypoCorrectionForZenzaiMerge(
@@ -3107,7 +3154,7 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
                     katakana: config["katakanaEnglishDictionary"] as? Bool ?? true),
         force: backendChanged, userEntries: dynamicUserDictionary, conversionEntries: conversionDictionary,
         warmupOptions: bundledDictionaryConfigurationInitialized && currentEffectiveZenzaiEnabled && previousModelReady && !backendChanged
-            ? getOptions(zenzaiEnabled: true) : nil,
+            ? getOptions(zenzaiEnabled: true, requestRichCandidates: serverRuntimeRequestRichCandidates) : nil,
         prepareAsynchronously: bundledDictionaryConfigurationInitialized && !backendChanged)
     converter.importDynamicUserDictionary(conversionDictionary)
     reconversionDictionary.replaceUserEntries(dynamicUserDictionary)
@@ -3169,7 +3216,10 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
         hiraganaLength: composingText.convertTarget.count,
         useZenzai: useZenzaiForWarmup
     )
-    let options = getOptions(zenzaiEnabled: useZenzaiForWarmup)
+    let options = getOptions(
+        zenzaiEnabled: useZenzaiForWarmup,
+        requestRichCandidates: serverRuntimeRequestRichCandidates
+    )
     crashTrace(operation: "Initialize", stage: "requestCandidates", state: "begin", details: diagnosticDetails)
     serverLog("DEBUG", "Initialize: requestCandidates begin \(diagnosticDetails)", flush: true)
     let converted = converter.requestCandidates(
@@ -3858,7 +3908,11 @@ public func free_candidate_list(
         return listPointer
     }
 
-    let options = getOptions(context: contextString, zenzaiEnabled: useZenzai)
+    let options = getOptions(
+        context: contextString,
+        zenzaiEnabled: useZenzai,
+        requestRichCandidates: serverRuntimeRequestRichCandidates
+    )
     candidateCrashTrace(
         useZenzai: useZenzai,
         operation: "GetComposedText",
@@ -3893,22 +3947,41 @@ public func free_candidate_list(
         )
     }
     serverLog("DEBUG", "GetComposedText: requestCandidates returned candidateCount=\(converted.mainResults.count) \(diagnosticDetails())")
-    let mergedMainResults = normalNBestConverted.map {
-        mergeZenzaiMainResultsWithNormalNBest(
-            zenzaiResults: converted.mainResults,
-            normalNBestResults: $0.mainResults,
-            hiragana: previewHiragana
-        )
-    } ?? converted.mainResults
-    let mainResults = prioritizeAutomaticKeyboardTypoCandidates(
-        prioritizeLearningSelectionOverrides(mergedMainResults, ruby: previewHiragana) { $0 },
-        hiragana: previewHiragana
-    ) { $0 }
+    let previewHiraganaCount = previewHiragana.count
+    let mainCandidates: [Candidate]
+    let precomputedDisplayTexts: [String]?
     if let normalNBestConverted {
+        let mergeStart = performanceEnabled ? performanceNow() : 0
+        let merged = mergeZenzaiMainResultsWithNormalNBestWithDisplayText(
+            zenzaiResults: converted.mainResults,
+            normalNBestResults: normalNBestConverted.mainResults,
+            hiragana: previewHiragana,
+            hiraganaCount: previewHiraganaCount
+        )
+        let prioritized = prioritizeAutomaticKeyboardTypoCandidates(
+            prioritizeLearningSelectionOverrides(merged, ruby: previewHiragana) { $0.candidate },
+            hiragana: previewHiragana
+        ) { $0.candidate }
+        mainCandidates = prioritized.map(\.candidate)
+        precomputedDisplayTexts = prioritized.map(\.displayText)
+        if performanceEnabled {
+            performanceLog(
+                operation: "get_composed_text",
+                stage: "merge_candidates",
+                elapsedMs: elapsedPerformanceMilliseconds(since: mergeStart),
+                details: "candidate_count=\(mainCandidates.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted.mainResults.count);\(diagnosticDetails())"
+            )
+        }
         serverLog(
             "DEBUG",
-            "GetComposedText: merged Zenzai candidates candidateCount=\(mainResults.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted.mainResults.count) \(diagnosticDetails())"
+            "GetComposedText: merged Zenzai candidates candidateCount=\(mainCandidates.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted.mainResults.count) \(diagnosticDetails())"
         )
+    } else {
+        mainCandidates = prioritizeAutomaticKeyboardTypoCandidates(
+            prioritizeLearningSelectionOverrides(converted.mainResults, ruby: previewHiragana) { $0 },
+            hiragana: previewHiragana
+        ) { $0 }
+        precomputedDisplayTexts = nil
     }
     let buildStart = performanceEnabled ? performanceNow() : 0
     var constructCandidateStringMs = 0
@@ -3916,8 +3989,8 @@ public func free_candidate_list(
     var strdupCandidatesMs = 0
     var resolutionCache: [String: CandidateDisplayResolution] = [:]
     var result: [FFICandidate] = []
-    result.reserveCapacity(mainResults.count)
-    let learningCandidateBatchFirstId = cacheLearningCandidates(mainResults)
+    result.reserveCapacity(mainCandidates.count)
+    let learningCandidateBatchFirstId = cacheLearningCandidates(mainCandidates)
 
     let shouldStorePrefixCache = canStorePendingConsonantPrefixCache(
         composingText: composingText,
@@ -3927,16 +4000,25 @@ public func free_candidate_list(
     )
     var cachedPrefixCandidates: [CachedPrefixCandidate] = []
     if shouldStorePrefixCache {
-        cachedPrefixCandidates.reserveCapacity(mainResults.count)
+        cachedPrefixCandidates.reserveCapacity(mainCandidates.count)
     }
 
-    for i in 0..<mainResults.count {
-        let candidate = mainResults[i]
+    for i in 0..<mainCandidates.count {
+        let candidate = mainCandidates[i]
 
-        let constructStart = performanceEnabled ? performanceNow() : 0
-        let candidateText = constructCandidateString(candidate: candidate, hiragana: previewHiragana)
-        if performanceEnabled {
-            constructCandidateStringMs += elapsedPerformanceMilliseconds(since: constructStart)
+        let candidateText: String
+        if let precomputedDisplayTexts {
+            candidateText = precomputedDisplayTexts[i]
+        } else {
+            let constructStart = performanceEnabled ? performanceNow() : 0
+            candidateText = constructCandidateString(
+                candidate: candidate,
+                hiragana: previewHiragana,
+                hiraganaCount: previewHiraganaCount
+            )
+            if performanceEnabled {
+                constructCandidateStringMs += elapsedPerformanceMilliseconds(since: constructStart)
+            }
         }
 
         let resolveStart = performanceEnabled ? performanceNow() : 0
@@ -4002,7 +4084,7 @@ public func free_candidate_list(
             operation: "get_composed_text",
             stage: "construct_candidate_string",
             elapsedMs: constructCandidateStringMs,
-            details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails())"
+            details: "candidate_count=\(result.count);main_candidate_count=\(mainCandidates.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails())"
         )
         performanceLog(
             operation: "get_composed_text",
@@ -4020,7 +4102,7 @@ public func free_candidate_list(
             operation: "get_composed_text",
             stage: "build_ffi_candidates_total",
             elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
-            details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);cache_entries=\(resolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
+            details: "candidate_count=\(result.count);main_candidate_count=\(mainCandidates.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);cache_entries=\(resolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
         )
     }
     candidateCrashTrace(
@@ -4028,9 +4110,9 @@ public func free_candidate_list(
         operation: "GetComposedText",
         stage: "requestCandidates",
         state: "completed",
-        details: "candidate_count=\(result.count);main_candidate_count=\(mainResults.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails())"
+        details: "candidate_count=\(result.count);main_candidate_count=\(mainCandidates.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);\(diagnosticDetails())"
     )
-    serverLog("DEBUG", "GetComposedText: postprocessCandidates completed candidateCount=\(result.count) mainCandidateCount=\(mainResults.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted?.mainResults.count ?? 0) \(diagnosticDetails())")
+    serverLog("DEBUG", "GetComposedText: postprocessCandidates completed candidateCount=\(result.count) mainCandidateCount=\(mainCandidates.count) zenzaiCandidateCount=\(converted.mainResults.count) normalNBestCandidateCount=\(normalNBestConverted?.mainResults.count ?? 0) \(diagnosticDetails())")
     serverLog("DEBUG", "GetComposedText: completed candidateCount=\(result.count) \(diagnosticDetails())")
 
     return listPointer
@@ -4114,7 +4196,11 @@ public func free_candidate_list(
         "DEBUG",
         "GetComposedTextForCursorPrefix: start suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
     )
-    let options = getOptions(context: contextString, zenzaiEnabled: useZenzai)
+    let options = getOptions(
+        context: contextString,
+        zenzaiEnabled: useZenzai,
+        requestRichCandidates: serverRuntimeRequestRichCandidates
+    )
     candidateCrashTrace(
         useZenzai: useZenzai,
         operation: "GetComposedTextForCursorPrefix",
@@ -4217,7 +4303,11 @@ public func free_candidate_list(
             }
             let exactClauseOptions = useZenzaiForExactClause == useZenzai
                 ? options
-                : getOptions(context: contextString, zenzaiEnabled: useZenzaiForExactClause)
+                : getOptions(
+                    context: contextString,
+                    zenzaiEnabled: useZenzaiForExactClause,
+                    requestRichCandidates: serverRuntimeRequestRichCandidates
+                )
             var cachedExactClauseDiagnosticDetails: String?
             func exactClauseDiagnosticDetails() -> String {
                 if let cachedExactClauseDiagnosticDetails {
