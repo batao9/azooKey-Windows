@@ -232,6 +232,29 @@ class VmLegacyScriptTests(unittest.TestCase):
             self.assertIn("破壊的な fixture", proc.stdout + proc.stderr)
             self.assertFalse(vbox_marker.exists())
 
+    def test_legacy_vm_scripts_share_vm_common_helpers(self):
+        common = (SCRIPTS / "vm_common.sh").read_text()
+        for helper in (
+            "vm_resolve_vbox_manage()",
+            "vm_init_ssh_hosts()",
+            "vm_init_ssh_opts()",
+            "is_vm_running()",
+            "wait_for_ssh()",
+            "wait_for_vm_poweroff()",
+        ):
+            self.assertIn(helper, common)
+
+        for name in (
+            "vm_build.sh",
+            "vm_test_client_composition.sh",
+            "vm_stage_for_manual_test.sh",
+            "vm_test_updater.sh",
+        ):
+            text = (SCRIPTS / name).read_text()
+            self.assertIn('source "$REPO_ROOT/scripts/vm_common.sh"', text, name)
+            for duplicated in ("is_vm_running()", "wait_for_ssh()", "wait_for_vm_poweroff()", "vbox()"):
+                self.assertNotIn(duplicated, text, f"{name} should use {duplicated} from vm_common.sh")
+
 
 if __name__ == "__main__":
     unittest.main()

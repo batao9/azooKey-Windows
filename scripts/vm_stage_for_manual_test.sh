@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Windows 上の VirtualBox VM 内でインストーラーのインストールを行うためのスクリプトです。
-# 出力が長くなりがちなので、サブエージェントから呼び出すことを推奨します。
+# Legacy staging / installer failure-fixture script for Windows VirtualBox VM.
+# Standard staging should use `python3 scripts/vm.py --profile manual stage <installer>`.
+# This script remains for specialized destructive/upgrade fixture checks and shares
+# VirtualBox/SSH helpers via `scripts/vm_common.sh`.
 
 set -euo pipefail
 
@@ -30,23 +32,13 @@ VERIFY_SAFE_REINSTALL="${VERIFY_SAFE_REINSTALL:-0}"
 VERIFY_TASK_CREATION_FAILURE="${VERIFY_TASK_CREATION_FAILURE:-0}"
 VERIFY_TASK_RUN_FAILURE="${VERIFY_TASK_RUN_FAILURE:-0}"
 
-if [[ -z "$VBOX_MANAGE" ]]; then
-  if command -v VBoxManage >/dev/null 2>&1; then
-    VBOX_MANAGE="$(command -v VBoxManage)"
-  fi
-fi
-
-DEFAULT_GATEWAY_IP="$(ip route | awk '/default/ {print $3; exit}' || true)"
-HOST_IP="${SSH_HOST:-${DEFAULT_GATEWAY_IP:-127.0.0.1}}"
-FALLBACK_HOST=""
-if [[ "$HOST_IP" == "127.0.0.1" && -n "$DEFAULT_GATEWAY_IP" ]]; then
-  FALLBACK_HOST="$DEFAULT_GATEWAY_IP"
-elif [[ "$HOST_IP" != "127.0.0.1" ]]; then
-  FALLBACK_HOST="127.0.0.1"
-fi
-ACTIVE_HOST="$HOST_IP"
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/vm_common.sh
+source "$REPO_ROOT/scripts/vm_common.sh"
+
+vm_resolve_vbox_manage
+vm_init_ssh_hosts
+
 ARTIFACT_DIR="$REPO_ROOT/.local/artifacts"
 LOG_DIR="$REPO_ROOT/.local/logs"
 mkdir -p "$ARTIFACT_DIR" "$LOG_DIR"
@@ -67,62 +59,10 @@ REMOTE_PREVIOUS_INSTALLER_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-pr
 SESSION_KNOWN_HOSTS="$(mktemp /tmp/vm-stage-known-hosts.XXXXXX)"
 TMP_REMOTE_PS=""
 
-SSH_OPTS=(
-  -i "$SSH_KEY"
-  -p "$SSH_PORT"
-  -o "UserKnownHostsFile=$SESSION_KNOWN_HOSTS"
-  -o StrictHostKeyChecking=accept-new
-  -o BatchMode=yes
-  -o ConnectTimeout=5
-  -o ServerAliveInterval=5
-  -o ServerAliveCountMax=2
-)
-SCP_OPTS=(
-  -i "$SSH_KEY"
-  -P "$SSH_PORT"
-  -o "UserKnownHostsFile=$SESSION_KNOWN_HOSTS"
-  -o StrictHostKeyChecking=accept-new
-  -o BatchMode=yes
-  -o ConnectTimeout=5
-  -o ServerAliveInterval=5
-  -o ServerAliveCountMax=2
-)
+vm_init_ssh_opts "$SESSION_KNOWN_HOSTS"
 
 log() {
   printf '[vm-stage] %s\n' "$*"
-}
-
-require_env() {
-  local name="$1"
-  if [[ -z "${!name:-}" ]]; then
-    log "環境変数 $name を設定してください"
-    exit 1
-  fi
-}
-
-vbox() {
-  "$VBOX_MANAGE" "$@"
-}
-
-matches_fixed() {
-  if command -v rg >/dev/null 2>&1; then
-    rg -F "$1" -q
-  else
-    grep -F "$1" -q
-  fi
-}
-
-is_vm_running() {
-  local running_vms
-  running_vms="$(vbox list runningvms)"
-  if printf '%s\n' "$running_vms" | matches_fixed "\"$VM_NAME\""; then
-    return 0
-  fi
-  printf '%s\n' "$running_vms" | matches_fixed "{$VM_NAME}"
-}
-
-snapshot_exists() {
-  vbox snapshot "$VM_NAME" list --machinereadable | matches_fixed "=\"$SNAPSHOT_NAME\""
 }
 
 ssh_run() {
@@ -135,38 +75,6 @@ scp_to_vm() {
 
 scp_from_vm() {
   scp "${SCP_OPTS[@]}" "$SSH_USER@$ACTIVE_HOST:$1" "$2"
-}
-
-wait_for_vm_poweroff() {
-  local tries=60
-  for ((i=1; i<=tries; i++)); do
-    if ! is_vm_running; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
-
-wait_for_ssh() {
-  local tries=120
-  local hosts=("$HOST_IP")
-  if [[ -n "$FALLBACK_HOST" && "$FALLBACK_HOST" != "$HOST_IP" ]]; then
-    hosts+=("$FALLBACK_HOST")
-  fi
-
-  for ((i=1; i<=tries; i++)); do
-    local host
-    for host in "${hosts[@]}"; do
-      if timeout --foreground 10s ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "echo ready" >/dev/null 2>&1; then
-        ACTIVE_HOST="$host"
-        log "SSH 接続確認: OK (host=$ACTIVE_HOST, try $i/$tries)"
-        return 0
-      fi
-    done
-    sleep 2
-  done
-  return 1
 }
 
 shutdown_vm_after_install() {
