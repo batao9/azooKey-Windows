@@ -97,9 +97,7 @@ struct PendingConsonantPrefixCacheTests {
         let oldMixedCache = mixedInputConversionCache
         let oldPendingCache = pendingConsonantPrefixCache
         let oldPendingGen = pendingConsonantPrefixCacheGeneration
-        let oldPendingHits = pendingConsonantPrefixCacheHitCount
-        let oldPendingStores = pendingConsonantPrefixCacheStoreCount
-        let oldAllowNonZenzai = pendingConsonantPrefixCacheAllowNonZenzaiForTesting
+        let oldDiagnostics = hotPathDiagnostics
         defer {
             converter = oldConverter
             composingText = oldComposingText
@@ -117,9 +115,7 @@ struct PendingConsonantPrefixCacheTests {
             mixedInputConversionCache = oldMixedCache
             pendingConsonantPrefixCache = oldPendingCache
             pendingConsonantPrefixCacheGeneration = oldPendingGen
-            pendingConsonantPrefixCacheHitCount = oldPendingHits
-            pendingConsonantPrefixCacheStoreCount = oldPendingStores
-            pendingConsonantPrefixCacheAllowNonZenzaiForTesting = oldAllowNonZenzai
+            hotPathDiagnostics = oldDiagnostics
             configureEngineRuntime()
         }
 
@@ -137,9 +133,8 @@ struct PendingConsonantPrefixCacheTests {
         mixedInputConversionCache = nil
         pendingConsonantPrefixCache = nil
         pendingConsonantPrefixCacheGeneration = 0
-        pendingConsonantPrefixCacheHitCount = 0
-        pendingConsonantPrefixCacheStoreCount = 0
-        pendingConsonantPrefixCacheAllowNonZenzaiForTesting = allowNonZenzaiCache
+        hotPathDiagnostics.resetCounters()
+        hotPathDiagnostics.allowNonZenzaiPendingConsonantPrefixCache = allowNonZenzaiCache
         execURL = tempDir
         config = [
             "enable": false,
@@ -168,14 +163,14 @@ struct PendingConsonantPrefixCacheTests {
                 let baseFirst = try #require(baseCandidates.first)
                 #expect(baseFirst.subtext.isEmpty)
                 #expect(baseFirst.correspondingCount == 8)
-                #expect(pendingConsonantPrefixCacheStoreCount == 1)
-                #expect(pendingConsonantPrefixCacheHitCount == 0)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheStoreCount == 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == 0)
 
                 // 2. Single pending consonant "t" -> HIT.
                 Self.appendOne("t")
                 let afterT = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == 1)
-                #expect(pendingConsonantPrefixCacheStoreCount == 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheStoreCount == 1)
                 let tFirst = try #require(afterT.first)
                 #expect(tFirst.text == baseFirst.text + "t")
                 #expect(tFirst.subtext.isEmpty)
@@ -197,9 +192,9 @@ struct PendingConsonantPrefixCacheTests {
 
                 // 3. Sokuon "tt" -> "きょうはいいっt" changes kana prefix -> MISS (no false hit).
                 Self.appendOne("t")
-                let hitsBeforeSokuon = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeSokuon = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeSokuon)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeSokuon)
                 #expect(composingText.convertTarget == "きょうはいいっt")
 
                 // 4. Multi-consonant "s" -> "h" -> "i" after fresh kana base.
@@ -208,24 +203,24 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                let hitsBeforeSH = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeSH = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("s")
                 let afterS = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeSH + 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeSH + 1)
                 #expect(afterS.first?.text.hasSuffix("s") == true)
                 #expect(afterS.first?.subtext.isEmpty == true)
 
                 Self.appendOne("h")
                 let afterSH = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeSH + 2)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeSH + 2)
                 #expect(afterSH.first?.text.hasSuffix("sh") == true)
                 #expect(afterSH.first?.subtext.isEmpty == true)
                 #expect(afterSH.first?.correspondingCount == CInt(composingText.input.count))
 
                 Self.appendOne("i")
-                let hitsBeforeVowel = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeVowel = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeVowel)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeVowel)
 
                 // 5. Delayed single "n" -> "んk" ("kyouhaiiten" -> "k") hits with exact count=12.
                 clear_text()
@@ -237,10 +232,10 @@ struct PendingConsonantPrefixCacheTests {
                 #expect(baseTenFirst.correspondingCount == 11)
                 #expect(baseTenFirst.hiragana == "きょうはいいてん")
 
-                let hitsBeforeTenK = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeTenK = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("k")
                 let afterTenK = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeTenK + 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeTenK + 1)
                 let tenKFirst = try #require(afterTenK.first)
                 #expect(tenKFirst.text == baseTenFirst.text + "k")
                 #expect(tenKFirst.subtext.isEmpty)
@@ -253,10 +248,10 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                let hitsBeforeNY = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeNY = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("y")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeNY)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeNY)
 
                 // 7. Prolonged sound mark "ー" ("れぽー" -> "t") hits cleanly under a table mapping "-" -> "ー".
                 clear_text()
@@ -272,10 +267,10 @@ struct PendingConsonantPrefixCacheTests {
                 #expect(composingText.convertTarget == "れぽー")
                 let baseRepo = try Self.fetchCandidates()
                 let baseRepoFirst = try #require(baseRepo.first)
-                let hitsBeforeRepoT = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeRepoT = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("t")
                 let afterRepoT = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeRepoT + 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeRepoT + 1)
                 #expect(afterRepoT.first?.text == baseRepoFirst.text + "t")
                 #expect(afterRepoT.first?.subtext.isEmpty == true)
                 #expect(afterRepoT.first?.correspondingCount == 6)
@@ -294,22 +289,22 @@ struct PendingConsonantPrefixCacheTests {
                 _ = try Self.fetchCandidates()
                 Self.appendOne("g")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == 1)
 
                 Self.appendOne("i")
                 _ = try Self.fetchCandidates()
-                let hitsBeforeGitT = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeGitT = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("t")
                 let afterGit = try Self.fetchCandidates()
                 #expect(composingText.convertTarget == "きょうはgit")
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeGitT)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeGitT)
                 #expect(afterGit.first?.text.contains("git") == true)
 
                 // Typing 'h' immediately after recognized mixed-input literal "git" MUST MISS.
-                let hitsBeforeGitH = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeGitH = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("h")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeGitH)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeGitH)
 
                 // 2. Pure English word "google": intermediate "ごおg" is indistinguishable from Japanese
                 // romaji, but "gl" (non-romaji) and final "e" (normalized to literal "google") MUST MISS.
@@ -318,24 +313,24 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                     _ = try Self.fetchCandidates()
                 }
-                let hitsBeforeGoogleL = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeGoogleL = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("l")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeGoogleL)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeGoogleL)
                 Self.appendOne("e")
                 let afterGoogle = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeGoogleL)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeGoogleL)
                 #expect(composingText.convertTarget == "google")
                 #expect(afterGoogle.first?.text == "google")
 
                 // Consonant-only pure ASCII start ("gpt", "ssh", "xml") has no kana prefix -> 0 hits.
                 clear_text()
-                let hitsBeforeConsonantOnly = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeConsonantOnly = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 for ch in "ssh" {
                     Self.appendOne(String(ch))
                     _ = try Self.fetchCandidates()
                 }
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeConsonantOnly)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeConsonantOnly)
 
                 // 3. Direct input (Shift temporary latin) invalidates cache and never hits.
                 clear_text()
@@ -343,10 +338,10 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                let hitsBeforeDirect = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeDirect = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendDirectOne("t")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeDirect)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeDirect)
 
                 // 4. Uppercase letter after kana never hits.
                 clear_text()
@@ -354,10 +349,10 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                let hitsBeforeUpper = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeUpper = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("R")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeUpper)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeUpper)
 
                 // 5. experimentalTypoCorrection = true disables cache completely.
                 clear_text()
@@ -366,10 +361,10 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                let hitsBeforeTypo = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeTypo = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("t")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeTypo)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeTypo)
 
                 // 6. Non-romaji English consonant abbreviations (pc, pdf, sql, tv, cd) MUST MISS
                 // so user dictionary / abbreviation conversion is never shadowed.
@@ -387,11 +382,11 @@ struct PendingConsonantPrefixCacheTests {
                         Self.appendOne(String(ch))
                         _ = try Self.fetchCandidates()
                     }
-                    let hitsBeforeFinal = pendingConsonantPrefixCacheHitCount
+                    let hitsBeforeFinal = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                     Self.appendOne(String(abbr.last!))
                     _ = try Self.fetchCandidates()
                     #expect(
-                        pendingConsonantPrefixCacheHitCount == hitsBeforeFinal,
+                        hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeFinal,
                         "Expected MISS for non-romaji abbreviation '\(abbr)'"
                     )
                 }
@@ -411,10 +406,10 @@ struct PendingConsonantPrefixCacheTests {
                 #expect(composingText.convertTarget == "はこと")
                 let baseCustom = try Self.fetchCandidates()
                 let baseCustomFirst = try #require(baseCustom.first)
-                let hitsBeforeCustomS = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeCustomS = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("s")
                 let afterCustomS = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeCustomS + 1)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeCustomS + 1)
                 #expect(afterCustomS.first?.text == baseCustomFirst.text + "s")
                 // Non-prefix consonant 'p' (absent from this custom table) must MISS.
                 clear_text()
@@ -422,10 +417,10 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                let hitsBeforeCustomP = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeCustomP = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 Self.appendOne("p")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeCustomP)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeCustomP)
             }
         }
     }
@@ -459,9 +454,9 @@ struct PendingConsonantPrefixCacheTests {
                 try Self.populateKyouha()
                 Self.appendOne("t")
                 _ = composingText.moveCursorFromCursorPosition(count: -1)
-                let hitsBeforeNonEnd = pendingConsonantPrefixCacheHitCount
+                let hitsBeforeNonEnd = hotPathDiagnostics.pendingConsonantPrefixCacheHitCount
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == hitsBeforeNonEnd)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == hitsBeforeNonEnd)
                 #expect(pendingConsonantPrefixCache == nil)
             }
         }
@@ -524,10 +519,10 @@ struct PendingConsonantPrefixCacheTests {
                     Self.appendOne(String(ch))
                 }
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheStoreCount == 0)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheStoreCount == 0)
                 Self.appendOne("t")
                 _ = try Self.fetchCandidates()
-                #expect(pendingConsonantPrefixCacheHitCount == 0)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount == 0)
             }
         }
     }
@@ -562,8 +557,8 @@ struct PendingConsonantPrefixCacheTests {
                     _ = try Self.fetchCandidates()
                 }
                 // After inputCount >= 4 ("kyou"), pending consonants h, t, k, d, s should hit the cache.
-                #expect(pendingConsonantPrefixCacheHitCount >= 5)
-                #expect(pendingConsonantPrefixCacheStoreCount >= 5)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheHitCount >= 5)
+                #expect(hotPathDiagnostics.pendingConsonantPrefixCacheStoreCount >= 5)
                 let finalCandidates = try Self.fetchCandidates()
                 let first = try #require(finalCandidates.first)
                 #expect(!first.text.isEmpty)

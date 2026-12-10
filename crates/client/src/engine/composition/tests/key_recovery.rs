@@ -397,7 +397,6 @@ fn native_window_preflight_failure_keeps_queued_preview_letter_until_retry() {
     {
         let mut service = factory.borrow_mut().unwrap();
         service.context = Some(test_context::new(false));
-        service.native_replay_creation_failure_for_test = true;
         *service.borrow_mut_composition().unwrap() = Composition {
             state: CompositionState::Previewing,
             preview: "api".into(),
@@ -422,15 +421,14 @@ fn native_window_preflight_failure_keeps_queued_preview_letter_until_retry() {
     let before = snapshot(factory);
     assert_eq!(before.deferred_inputs.len(), 1);
     assert!(factory
-        .replay_deferred_user_actions(|_, _, _| panic!("executor must not run before preflight"))
+        .replay_deferred_user_actions_with(
+            || Err(anyhow::Error::new(EditSessionFailure::CallbackNotCompleted)),
+            |_, _, _| panic!("executor must not run before preflight"),
+        )
         .is_err());
     assert_unchanged(factory, &before);
     assert_eq!(snapshot(factory).preview, "api");
 
-    factory
-        .borrow_mut()
-        .unwrap()
-        .native_replay_creation_failure_for_test = false;
     let mut commits = Vec::new();
     factory
         .replay_deferred_user_actions(|actions, _, _| {

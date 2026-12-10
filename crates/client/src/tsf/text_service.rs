@@ -211,8 +211,6 @@ pub struct TextService {
     pub(crate) native_dispatch: std::rc::Rc<super::native_replay::NativeDispatch>,
     pub(crate) native_replay: Option<super::native_replay::NativeReplay>,
     pub(crate) native_preview_commit_generation: u64,
-    #[cfg(test)]
-    pub(crate) native_replay_creation_failure_for_test: bool,
 }
 
 impl TextService {

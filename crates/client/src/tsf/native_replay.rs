@@ -56,23 +56,40 @@ impl Drop for NativeDispatchGuard {
     }
 }
 
+enum MessagePoster {
+    Win32,
+    #[cfg(test)]
+    Toggleable(Cell<bool>),
+}
+
+impl MessagePoster {
+    fn post(&self, hwnd: HWND, message: u32, token: usize) -> bool {
+        match self {
+            Self::Win32 => unsafe { PostMessageW(hwnd, message, WPARAM(token), LPARAM(0)) }.is_ok(),
+            #[cfg(test)]
+            Self::Toggleable(fail) => {
+                if fail.get() {
+                    false
+                } else {
+                    unsafe { PostMessageW(hwnd, message, WPARAM(token), LPARAM(0)) }.is_ok()
+                }
+            }
+        }
+    }
+}
+
 struct State {
     hwnd: Cell<HWND>,
     dispatch: Rc<NativeDispatch>,
     callback: RefCell<Option<Box<dyn FnOnce()>>>,
     token: Cell<usize>,
     armed: Cell<bool>,
-    #[cfg(test)]
-    fail_post: Cell<bool>,
+    poster: MessagePoster,
 }
 
 impl State {
     fn send(&self, message: u32, token: usize) -> bool {
-        #[cfg(test)]
-        if self.fail_post.get() {
-            return false;
-        }
-        unsafe { PostMessageW(self.hwnd.get(), message, WPARAM(token), LPARAM(0)) }.is_ok()
+        self.poster.post(self.hwnd.get(), message, token)
     }
 
     fn arm(&self) {
@@ -136,6 +153,13 @@ impl fmt::Debug for NativeReplay {
 
 impl NativeReplay {
     pub(crate) fn new(dispatch: Rc<NativeDispatch>) -> anyhow::Result<Self> {
+        Self::new_with_poster(dispatch, MessagePoster::Win32)
+    }
+
+    fn new_with_poster(
+        dispatch: Rc<NativeDispatch>,
+        poster: MessagePoster,
+    ) -> anyhow::Result<Self> {
         #[cfg(not(test))]
         let instance = HINSTANCE(crate::globals::DllModule::module_handle()?.0);
         #[cfg(test)]
@@ -189,8 +213,7 @@ impl NativeReplay {
             callback: RefCell::new(None),
             token: Cell::new(0),
             armed: Cell::new(false),
-            #[cfg(test)]
-            fail_post: Cell::new(false),
+            poster,
         });
         unsafe {
             SetWindowLongPtrW(
@@ -370,15 +393,20 @@ mod tests {
     #[test]
     fn failed_post_keeps_ticket_and_rearms_after_a_later_outer_callback() {
         let dispatch = Rc::new(NativeDispatch::default());
-        let replay = NativeReplay::new(dispatch.clone()).unwrap();
+        let replay = NativeReplay::new_with_poster(
+            dispatch.clone(),
+            MessagePoster::Toggleable(Cell::new(true)),
+        )
+        .unwrap();
         let count = Rc::new(Cell::new(0));
         let observed = count.clone();
-        replay.state.fail_post.set(true);
         replay.post(move || observed.set(observed.get() + 1));
         pump();
         assert_eq!(count.get(), 0);
         assert!(replay.is_pending());
-        replay.state.fail_post.set(false);
+        if let MessagePoster::Toggleable(fail) = &replay.state.poster {
+            fail.set(false);
+        }
         drop(dispatch.enter());
         pump();
         assert_eq!(count.get(), 1);

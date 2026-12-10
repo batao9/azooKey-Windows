@@ -46,8 +46,6 @@ let zenzaiWarmupRomanInput = "nihongo"
 let warmupRequestCandidatesWarningMs = 5_000
 // Request exact-clause supplements only when boundary-matched candidates are sparse.
 @MainActor var cursorPrefixExactClauseSupplementCandidateThreshold = 5
-@MainActor var skippedRedundantExactClauseCount = 0
-@MainActor var nonZenzaiExactClauseFallbackCount = 0
 // Bound bulk candidate generations while retaining the current clause plus at
 // most 16 prepared future clauses with more than 2x slot headroom at the
 // observed high-water mark of 201 candidates per generation. Past clauses can
@@ -680,7 +678,6 @@ private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> 
 // Last configuration dispatched to the SDK, not a detected offload result.
 @MainActor var engineRuntimeGpuLayerCount: Int32 = 0
 @MainActor private var hasConfiguredEngineRuntimeGpuLayerCount = false
-@MainActor var engineRuntimeConfigureCallCount = 0
 
 @MainActor func configureEngineRuntime() {
     let shouldOffloadToGpu = shouldOffloadZenzaiToGpu(
@@ -694,7 +691,7 @@ private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> 
     KanaKanjiConverterEngineRuntime.configure(gpuLayerCount: layers)
     engineRuntimeGpuLayerCount = layers
     hasConfiguredEngineRuntimeGpuLayerCount = true
-    engineRuntimeConfigureCallCount += 1
+    hotPathDiagnostics.engineRuntimeConfigureCallCount += 1
 }
 
 @MainActor private func learningMemoryDirectoryURL(settingsPath: URL?) -> URL {
@@ -2194,8 +2191,6 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     return String(text.prefix(maxLength))
 }
 
-@MainActor var zenzaiDiagnosticDetailsBuildCount = 0
-
 @MainActor private func zenzaiDiagnosticDetails(
     snapshot: ZenzaiDiagnosticSnapshot,
     contextLength: Int,
@@ -2205,7 +2200,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     useZenzai: Bool,
     syntheticEndOfText: Bool? = nil
 ) -> String {
-    zenzaiDiagnosticDetailsBuildCount += 1
+    hotPathDiagnostics.zenzaiDiagnosticDetailsBuildCount += 1
     var fields = [
         "configured_zenzai=\(snapshot.configuredEnabled)",
         "runtime_zenzai=\(snapshot.runtimeEnabled)",
@@ -2800,9 +2795,6 @@ struct PendingConsonantPrefixCacheEntry {
 
 @MainActor var pendingConsonantPrefixCache: PendingConsonantPrefixCacheEntry?
 @MainActor var pendingConsonantPrefixCacheGeneration: UInt64 = 0
-@MainActor var pendingConsonantPrefixCacheHitCount = 0
-@MainActor var pendingConsonantPrefixCacheStoreCount = 0
-@MainActor var pendingConsonantPrefixCacheAllowNonZenzaiForTesting = false
 
 @MainActor func invalidatePendingConsonantPrefixCache(bumpGeneration: Bool = false) {
     pendingConsonantPrefixCache = nil
@@ -2864,7 +2856,7 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
     useZenzai: Bool
 ) -> (entry: PendingConsonantPrefixCacheEntry, pendingSuffix: String)? {
     guard allowZenzai,
-          useZenzai || pendingConsonantPrefixCacheAllowNonZenzaiForTesting,
+          useZenzai || hotPathDiagnostics.allowNonZenzaiPendingConsonantPrefixCache,
           ((config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
           !previewState.syntheticEndOfText,
           let cached = pendingConsonantPrefixCache,
@@ -2961,7 +2953,7 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
     useZenzai: Bool
 ) -> Bool {
     guard allowZenzai,
-          useZenzai || pendingConsonantPrefixCacheAllowNonZenzaiForTesting,
+          useZenzai || hotPathDiagnostics.allowNonZenzaiPendingConsonantPrefixCache,
           ((config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
           composingText.convertTargetCursorPosition == composingText.convertTarget.count,
           !previewHiragana.isEmpty,
@@ -3839,7 +3831,7 @@ public func free_candidate_list(
         allowZenzai: allowZenzai,
         useZenzai: useZenzai
     ) {
-        pendingConsonantPrefixCacheHitCount += 1
+        hotPathDiagnostics.pendingConsonantPrefixCacheHitCount += 1
         if performanceEnabled {
             performanceLog(
                 operation: "get_composed_text",
@@ -4071,7 +4063,7 @@ public func free_candidate_list(
             ),
             candidates: cachedPrefixCandidates
         )
-        pendingConsonantPrefixCacheStoreCount += 1
+        hotPathDiagnostics.pendingConsonantPrefixCacheStoreCount += 1
     } else {
         pendingConsonantPrefixCache = nil
     }
@@ -4296,10 +4288,10 @@ public func free_candidate_list(
         if useZenzaiForExactClause == useZenzai
             && exactClausePreviewState.composingText == previewPrefixComposingText
         {
-            skippedRedundantExactClauseCount += 1
+            hotPathDiagnostics.skippedRedundantExactClauseCount += 1
         } else {
             if useZenzai && !useZenzaiForExactClause {
-                nonZenzaiExactClauseFallbackCount += 1
+                hotPathDiagnostics.nonZenzaiExactClauseFallbackCount += 1
             }
             let exactClauseOptions = useZenzaiForExactClause == useZenzai
                 ? options

@@ -40,8 +40,7 @@ struct HybridSupplementConversionTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let oldConverter = converter
-        let oldSkippedExactCount = skippedRedundantExactClauseCount
-        let oldNonZenzaiExactCount = nonZenzaiExactClauseFallbackCount
+        let oldDiagnostics = hotPathDiagnostics
         let oldExactClauseThreshold = cursorPrefixExactClauseSupplementCandidateThreshold
         let oldComposingText = composingText
         let oldSnapshots = composingTextSnapshots
@@ -54,8 +53,7 @@ struct HybridSupplementConversionTests {
         let oldSelectionOverrides = learningSelectionOverrides
         defer {
             converter = oldConverter
-            skippedRedundantExactClauseCount = oldSkippedExactCount
-            nonZenzaiExactClauseFallbackCount = oldNonZenzaiExactCount
+            hotPathDiagnostics = oldDiagnostics
             cursorPrefixExactClauseSupplementCandidateThreshold = oldExactClauseThreshold
             composingText = oldComposingText
             composingTextSnapshots = oldSnapshots
@@ -71,8 +69,7 @@ struct HybridSupplementConversionTests {
 
         let dictionaryURL = bundledDictionaryURL()
         converter = KanaKanjiConverter(dictionaryURL: dictionaryURL, preloadDictionary: true)
-        skippedRedundantExactClauseCount = 0
-        nonZenzaiExactClauseFallbackCount = 0
+        hotPathDiagnostics.resetCounters()
         composingText = ComposingText()
         composingTextSnapshots.removeAll()
         currentInputStyle = .roman2kana
@@ -138,8 +135,8 @@ struct HybridSupplementConversionTests {
 
                 #expect(!fullCandidates.isEmpty)
                 #expect(fullCandidates.count < cursorPrefixExactClauseSupplementCandidateThreshold)
-                #expect(skippedRedundantExactClauseCount == 1)
-                #expect(nonZenzaiExactClauseFallbackCount == 0)
+                #expect(hotPathDiagnostics.skippedRedundantExactClauseCount == 1)
+                #expect(hotPathDiagnostics.nonZenzaiExactClauseFallbackCount == 0)
 
                 // Short first clause ("を", 2 inputs / 1 hiragana) runs exactClause without Zenzai.
                 composingText = ComposingText()
@@ -155,8 +152,8 @@ struct HybridSupplementConversionTests {
                 #expect(!shortCandidates.isEmpty)
                 let firstClauseCount = try #require(shortCandidates.first?.correspondingCount)
                 #expect(Int(firstClauseCount) < minInputCountForZenzaiCandidates)
-                #expect(skippedRedundantExactClauseCount == 1)
-                #expect(nonZenzaiExactClauseFallbackCount == 1)
+                #expect(hotPathDiagnostics.skippedRedundantExactClauseCount == 1)
+                #expect(hotPathDiagnostics.nonZenzaiExactClauseFallbackCount == 1)
             }
         }
     }
@@ -248,7 +245,7 @@ struct HybridSupplementConversionTests {
                 )
                 defer { free_candidate_list(fullList, fullLength) }
                 #expect(fullLength > 0)
-                #expect(skippedRedundantExactClauseCount == 1)
+                #expect(hotPathDiagnostics.skippedRedundantExactClauseCount == 1)
 
                 composingText = ComposingText()
                 composingText.insertAtCursorPosition("woaruteidonagaibunsyou", inputStyle: .roman2kana)
@@ -259,7 +256,7 @@ struct HybridSupplementConversionTests {
                 )
                 defer { free_candidate_list(shortList, shortLength) }
                 #expect(shortLength > 0)
-                #expect(nonZenzaiExactClauseFallbackCount == 1)
+                #expect(hotPathDiagnostics.nonZenzaiExactClauseFallbackCount == 1)
             }
         }
     }

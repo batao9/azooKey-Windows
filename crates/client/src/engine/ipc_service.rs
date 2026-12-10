@@ -63,12 +63,94 @@ pub struct IPCService {
     server_reset_recovered: bool,
     recovery: Arc<ServerRecoveryState>,
     transport: Arc<TransportLifecycle>,
+    connector: TransportConnector,
+}
+
+#[derive(Debug, Clone)]
+enum TransportConnector {
+    NamedPipe,
     #[cfg(test)]
-    recovery_error_for_test: bool,
-    #[cfg(test)]
-    reconnect_channel_for_test: Option<Channel>,
-    #[cfg(test)]
-    window_reconnect_channel_for_test: Option<Channel>,
+    Injected {
+        server_channel: Option<Channel>,
+        window_channel: Option<Channel>,
+    },
+}
+
+impl TransportConnector {
+    fn can_reconnect_server(&self) -> bool {
+        match self {
+            Self::NamedPipe => true,
+            #[cfg(test)]
+            Self::Injected { server_channel, .. } => server_channel.is_some(),
+        }
+    }
+
+    fn reconnect_server(&self, service: &mut IPCService) -> anyhow::Result<()> {
+        match self {
+            Self::NamedPipe => {
+                let refreshed = IPCService::new().map_err(|error| {
+                    service.defer_failed_reconnect("reconnect_transport", error)
+                })?;
+                service.connection_id = refreshed.connection_id;
+                service.azookey_client = refreshed.azookey_client;
+                service.window_client = refreshed.window_client;
+                service.window_sync_supported = refreshed.window_sync_supported;
+                service.runtime = refreshed.runtime;
+                service.performance_log_tx = refreshed.performance_log_tx;
+                service.transport = refreshed.transport;
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Injected {
+                server_channel: Some(channel),
+                ..
+            } => {
+                service.azookey_client = AzookeyServiceClient::new(channel.clone());
+                service.connection_id = IPC_CONNECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                service.transport = Arc::new(TransportLifecycle::default());
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Injected {
+                server_channel: None,
+                ..
+            } => Err(service.recovery_pending_error()),
+        }
+    }
+
+    fn connect_window(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        operation: &str,
+    ) -> Option<Channel> {
+        match self {
+            Self::NamedPipe => match IPCService::connect_named_pipe_channel(
+                runtime,
+                "http://[::]:50052",
+                shared::ui_pipe_path().ok()?,
+                UI_PIPE_BUSY_TIMEOUT,
+                None,
+            ) {
+                Ok(ui_channel) => {
+                    tracing::info!(
+                        operation,
+                        "Candidate window IPC connected after deferred retry"
+                    );
+                    Some(ui_channel)
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        ?error,
+                        operation,
+                        "Candidate window IPC remains unavailable"
+                    );
+                    None
+                }
+            },
+            #[cfg(test)]
+            Self::Injected { window_channel, .. } => window_channel.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -566,53 +648,6 @@ impl IPCService {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn recovery_for_test(pending: bool) -> Self {
-        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
-        let channel = {
-            let _entered = runtime.enter();
-            Endpoint::from_static("http://127.0.0.1:1").connect_lazy()
-        };
-        let (performance_log_tx, _) = tokio::sync::mpsc::channel(1);
-        Self {
-            connection_id: 0,
-            azookey_client: AzookeyServiceClient::new(channel),
-            window_client: None,
-            window_sync_supported: None,
-            runtime,
-            performance_log_tx,
-            server_session_id: None,
-            server_reset_recovered: false,
-            recovery: Arc::new(ServerRecoveryState {
-                pending: AtomicBool::new(pending),
-                generation: AtomicU64::new(u64::from(pending)),
-                // Model a stalled worker without starting a launcher or server.
-                restart_request_in_flight: AtomicBool::new(true),
-                ..ServerRecoveryState::default()
-            }),
-            recovery_error_for_test: true,
-            reconnect_channel_for_test: None,
-            window_reconnect_channel_for_test: None,
-            transport: Arc::new(TransportLifecycle::default()),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unavailable_for_test() -> (
-        Self,
-        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    ) {
-        tests::unavailable_rpc_service()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn complete_restart_for_test(&self) {
-        self.recovery.restart_completed_generation.store(
-            self.recovery.generation.load(Ordering::Acquire),
-            Ordering::Release,
-        );
-    }
-
     pub fn new() -> Result<Self> {
         let runtime = Arc::new(tokio::runtime::Runtime::new()?);
         let connection_id = IPC_CONNECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -678,12 +713,7 @@ impl IPCService {
             server_reset_recovered: false,
             recovery: Arc::new(ServerRecoveryState::default()),
             transport,
-            #[cfg(test)]
-            recovery_error_for_test: false,
-            #[cfg(test)]
-            reconnect_channel_for_test: None,
-            #[cfg(test)]
-            window_reconnect_channel_for_test: None,
+            connector: TransportConnector::NamedPipe,
         })
     }
 
@@ -806,27 +836,7 @@ impl IPCService {
 
     fn reconnect_transport(&mut self) -> anyhow::Result<()> {
         self.transport.retire();
-        #[cfg(test)]
-        if let Some(channel) = self.reconnect_channel_for_test.as_ref() {
-            self.azookey_client = AzookeyServiceClient::new(channel.clone());
-            self.connection_id = IPC_CONNECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            self.transport = Arc::new(TransportLifecycle::default());
-            return Ok(());
-        }
-        #[cfg(test)]
-        if self.recovery_error_for_test {
-            return Err(self.recovery_pending_error());
-        }
-        let refreshed = Self::new()
-            .map_err(|error| self.defer_failed_reconnect("reconnect_transport", error))?;
-        self.connection_id = refreshed.connection_id;
-        self.azookey_client = refreshed.azookey_client;
-        self.window_client = refreshed.window_client;
-        self.window_sync_supported = refreshed.window_sync_supported;
-        self.runtime = refreshed.runtime;
-        self.performance_log_tx = refreshed.performance_log_tx;
-        self.transport = refreshed.transport;
-        Ok(())
+        self.connector.clone().reconnect_server(self)
     }
 
     fn defer_failed_reconnect(
@@ -1691,8 +1701,7 @@ impl IPCService {
             return Err(self.recovery_pending_error());
         }
 
-        #[cfg(test)]
-        if self.recovery_error_for_test && self.reconnect_channel_for_test.is_none() {
+        if !self.connector.can_reconnect_server() {
             return Err(self.recovery_pending_error());
         }
 
@@ -2525,36 +2534,11 @@ impl IPCService {
         operation: &str,
     ) -> Option<&mut WindowServiceClient<Channel>> {
         if self.window_client.is_none() {
-            #[cfg(test)]
-            if let Some(channel) = self.window_reconnect_channel_for_test.as_ref() {
-                self.window_client = Some(WindowServiceClient::new(channel.clone()));
-                self.window_sync_supported = None;
-                return self.window_client.as_mut();
-            }
-            match Self::connect_named_pipe_channel(
-                self.runtime.as_ref(),
-                "http://[::]:50052",
-                shared::ui_pipe_path().ok()?,
-                UI_PIPE_BUSY_TIMEOUT,
-                None,
-            ) {
-                Ok(ui_channel) => {
-                    tracing::info!(
-                        operation,
-                        "Candidate window IPC connected after deferred retry"
-                    );
-                    self.window_client = Some(WindowServiceClient::new(ui_channel));
-                    self.window_sync_supported = None;
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        ?error,
-                        operation,
-                        "Candidate window IPC remains unavailable"
-                    );
-                    return None;
-                }
-            }
+            let ui_channel = self
+                .connector
+                .connect_window(self.runtime.as_ref(), operation)?;
+            self.window_client = Some(WindowServiceClient::new(ui_channel));
+            self.window_sync_supported = None;
         }
 
         self.window_client.as_mut()
@@ -3116,6 +3100,9 @@ impl IPCService {
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod window_tests;
 
 #[cfg(test)]
@@ -3527,16 +3514,6 @@ mod tests {
             })
         }
     }
-    struct Incoming(tokio::net::TcpListener);
-    impl tonic::codegen::tokio_stream::Stream for Incoming {
-        type Item = std::io::Result<tokio::net::TcpStream>;
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.0
-                .poll_accept(cx)
-                .map(|result| Some(result.map(|(stream, _)| stream)))
-        }
-    }
-
     fn recovery_rpc_service() -> (
         IPCService,
         Probe,
@@ -3552,27 +3529,9 @@ mod tests {
             stall_appends: Arc::default(),
             fail_replacements: Arc::default(),
         };
-        let listener = service
-            .runtime
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = service.runtime.spawn(
-            tonic::transport::Server::builder()
-                .add_service(probe.clone())
-                .serve_with_incoming(Incoming(listener)),
-        );
-        let channel = service
-            .runtime
-            .block_on(
-                tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-                    .unwrap()
-                    .connect(),
-            )
-            .unwrap();
-        service.reconnect_channel_for_test = Some(channel.clone());
-        service.azookey_client =
-            shared::proto::azookey_service_client::AzookeyServiceClient::new(channel);
+        let (channel, server) =
+            super::test_support::spawn_local_grpc_server(service.runtime.as_ref(), probe.clone());
+        service.attach_test_server_channel(channel);
         (service, probe, server)
     }
 
@@ -4558,27 +4517,9 @@ mod tests {
             report_text_cleared: Arc::new(AtomicBool::new(true)),
             failure_mode: Arc::new(std::sync::Mutex::new(CommitProbeFailure::None)),
         };
-        let listener = service
-            .runtime
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = service.runtime.spawn(
-            tonic::transport::Server::builder()
-                .add_service(probe.clone())
-                .serve_with_incoming(Incoming(listener)),
-        );
-        let channel = service
-            .runtime
-            .block_on(
-                tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-                    .unwrap()
-                    .connect(),
-            )
-            .unwrap();
-        service.reconnect_channel_for_test = Some(channel.clone());
-        service.azookey_client =
-            shared::proto::azookey_service_client::AzookeyServiceClient::new(channel);
+        let (channel, server) =
+            super::test_support::spawn_local_grpc_server(service.runtime.as_ref(), probe.clone());
+        service.attach_test_server_channel(channel);
 
         // 1. Combined RPC succeeds with text_cleared=true: skips separate ClearText,
         // bumps context_epoch, and clears input_ledger.

@@ -506,10 +506,6 @@ impl TextServiceFactory {
         if self.borrow()?.native_replay.is_some() {
             return Ok(());
         }
-        #[cfg(test)]
-        if self.borrow()?.native_replay_creation_failure_for_test {
-            return Err(anyhow::Error::new(EditSessionFailure::CallbackNotCompleted));
-        }
         let dispatch = self.borrow()?.native_dispatch.clone();
         let replay = crate::tsf::native_replay::NativeReplay::new(dispatch).map_err(|error| {
             tracing::warn!(?error, "Could not prepare native recovery continuation");
@@ -6474,12 +6470,24 @@ impl TextServiceFactory {
 
     fn replay_deferred_user_actions(
         &self,
-        mut execute: impl FnMut(&[ClientAction], CompositionState, AppConfigSnapshot) -> Result<()>,
+        execute: impl FnMut(&[ClientAction], CompositionState, AppConfigSnapshot) -> Result<()>,
     ) -> Result<()> {
+        self.replay_deferred_user_actions_with(|| self.ensure_native_replay(), execute)
+    }
+
+    fn replay_deferred_user_actions_with<F>(
+        &self,
+        mut ensure_replay: F,
+        mut execute: impl FnMut(&[ClientAction], CompositionState, AppConfigSnapshot) -> Result<()>,
+    ) -> Result<()>
+    where
+        F: FnMut() -> Result<()>,
+    {
         if self.native_replay_pending()? {
             return Ok(());
         }
-        let mut execute_chunk = |actions: &[ClientAction],
+        let mut execute_chunk = |ensure_replay: &mut F,
+                                 actions: &[ClientAction],
                                  transition: CompositionState,
                                  config: AppConfigSnapshot|
          -> Result<bool> {
@@ -6495,7 +6503,7 @@ impl TextServiceFactory {
                         matches!(entry.action, ClientAction::CommitPreviewAndAppend { .. })
                     });
             if has_preview_commit {
-                self.ensure_native_replay()?;
+                ensure_replay()?;
             }
             let before = self.borrow()?.native_preview_commit_generation;
             let result = execute(actions, transition, config);
@@ -6512,6 +6520,7 @@ impl TextServiceFactory {
             let composition = self.borrow()?.borrow_composition()?.clone();
             if !composition.deferred_actions.is_empty() {
                 if execute_chunk(
+                    &mut ensure_replay,
                     &[],
                     composition.state.clone(),
                     IMEState::app_config_snapshot()?,
@@ -6554,14 +6563,15 @@ impl TextServiceFactory {
                             matches!(action, ClientAction::CommitPreviewAndAppend { .. })
                         })
                     }) {
-                        self.ensure_native_replay()?;
+                        ensure_replay()?;
                     }
                     self.borrow()?
                         .borrow_mut_composition()?
                         .deferred_inputs
                         .pop_front();
                     if let Some((transition, actions)) = planned {
-                        if execute_chunk(&actions, transition, config_snapshot)? {
+                        if execute_chunk(&mut ensure_replay, &actions, transition, config_snapshot)?
+                        {
                             return Ok(());
                         }
                     } else {
