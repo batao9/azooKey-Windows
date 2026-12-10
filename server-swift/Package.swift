@@ -23,7 +23,7 @@ let package = Package(
         // .package(url: /* package url */, from: "1.0.0"),
         .package(
             url: "https://github.com/batao9/AzooKeyKanaKanjiConverter",
-            revision: "70a328ae02bb1fb5050cc5b00cb6cdfc2220d450",
+            revision: "06dea1a967c0ccde3177fcadbf0ff104f26ff0d4",
             traits: ["Zenzai"]
         )
     ],

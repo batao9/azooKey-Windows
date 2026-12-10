@@ -71,7 +71,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$REPO_ROOT/.local/logs"
 SWIFT_VENDOR_CACHE_DIR="${SWIFT_VENDOR_CACHE_DIR:-$REPO_ROOT/.local/cache/AzooKeyKanaKanjiConverter}"
 SWIFT_VENDOR_REPO_URL="${SWIFT_VENDOR_REPO_URL:-https://github.com/batao9/AzooKeyKanaKanjiConverter}"
-SWIFT_VENDOR_REVISION="${SWIFT_VENDOR_REVISION:-70a328ae02bb1fb5050cc5b00cb6cdfc2220d450}"
+SWIFT_VENDOR_REVISION="${SWIFT_VENDOR_REVISION:-06dea1a967c0ccde3177fcadbf0ff104f26ff0d4}"
 mkdir -p "$LOG_DIR"
 
 DEFAULT_GATEWAY_IP="$(ip route | awk '/default/ {print $3; exit}' || true)"
