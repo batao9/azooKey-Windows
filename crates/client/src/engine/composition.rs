@@ -434,7 +434,9 @@ impl TextServiceFactory {
     const MOVE_CLAUSE_TO_LAST: i32 = i32::MAX;
 }
 
+mod action_clauses;
 mod action_executor;
+mod action_text;
 mod candidate_ui;
 mod clause_debug;
 mod clause_sync;
