@@ -236,19 +236,7 @@ fn idle_mode_switch_request_is_current(
     requested_generation == current_generation && context_matches && composition_is_empty
 }
 
-fn has_same_com_identity<I: windows::core::Interface>(left: &I, right: &I) -> bool {
-    match (left.cast::<IUnknown>(), right.cast::<IUnknown>()) {
-        (Ok(left), Ok(right)) => left.as_raw() == right.as_raw(),
-        (Err(left_error), Err(right_error)) => {
-            tracing::warn!(?left_error, ?right_error, "Failed to query COM identities");
-            false
-        }
-        (Err(error), _) | (_, Err(error)) => {
-            tracing::warn!(?error, "Failed to query COM identity");
-            false
-        }
-    }
-}
+use crate::tsf::has_same_com_identity;
 
 mod clause_state;
 pub(super) use clause_state::{
