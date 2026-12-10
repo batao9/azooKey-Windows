@@ -1,4 +1,5 @@
 import Foundation
+import KanaKanjiConverterModule
 
 struct ReconversionDictionaryEntry: Equatable {
     let reading: String

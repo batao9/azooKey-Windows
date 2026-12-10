@@ -7,6 +7,7 @@ use crate::logging::{
 };
 use shared::proto::Suggestion;
 use std::{
+    collections::HashSet,
     ffi::{c_char, c_int, c_void, CStr, CString},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,

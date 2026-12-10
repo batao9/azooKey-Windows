@@ -4,6 +4,7 @@ use crate::engine::input_mode::InputMode;
 use crate::engine::ipc_service::is_ipc_permission_denied;
 use crate::engine::ipc_service::requires_ipc_recovery;
 use crate::engine::ipc_service::Candidates;
+#[cfg(test)]
 use crate::engine::romaji_lookup::RomajiLookup;
 use crate::engine::state::AppConfigSnapshot;
 use crate::engine::user_action::Navigation;
@@ -13,6 +14,7 @@ use crate::tsf::factory::TextServiceFactory;
 use crate::tsf::factory::TextServiceFactory_Impl;
 use anyhow::Context;
 use anyhow::Result;
+#[cfg(test)]
 use shared::AppConfig;
 use shared::ReconversionKey;
 use std::collections::VecDeque;

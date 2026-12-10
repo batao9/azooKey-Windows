@@ -40,7 +40,7 @@ impl<'a> ActionExecState<'a> {
         // display, rather than a recovery-generated candidate.
         IMEState::set_ipc_service(self.ipc_service.clone())?;
         self.service.update_context_for_preview_continuation(
-            &format!("{}{}", self.service.preview, self.service.suffix),
+            &format!("{}{}", self.preview, self.suffix),
             committed,
         )?;
         self.ipc_service = IMEState::ipc_service()?.context("ipc_service is None")?;

@@ -22,8 +22,8 @@ use tonic::transport::channel::Channel;
 use transport::{TransportConnector, TransportLifecycle};
 
 pub(crate) use recovery::{
-    is_ipc_deadline, is_ipc_permission_denied, is_non_destructive_ipc_error, requires_ipc_recovery,
-    InputLedgerSnapshot, IpcDeadlineExceeded, RecoveredComposition,
+    is_ipc_permission_denied, is_non_destructive_ipc_error, requires_ipc_recovery,
+    InputLedgerSnapshot, IpcDeadlineExceeded,
 };
 pub(crate) use window::WindowRpcDelivery;
 

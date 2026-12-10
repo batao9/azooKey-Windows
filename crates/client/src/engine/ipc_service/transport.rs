@@ -1,6 +1,8 @@
+#[cfg(test)]
+use super::IPC_CONNECTION_SEQUENCE;
 use super::{
-    IPCService, IpcDeadlineExceeded, IPC_CONNECTION_SEQUENCE, IPC_CONNECT_DEADLINE,
-    PIPE_BUSY_RETRY_INTERVAL, UI_PIPE_BUSY_TIMEOUT,
+    IPCService, IpcDeadlineExceeded, IPC_CONNECT_DEADLINE, PIPE_BUSY_RETRY_INTERVAL,
+    UI_PIPE_BUSY_TIMEOUT,
 };
 use anyhow::Result;
 use hyper_util::rt::TokioIo;

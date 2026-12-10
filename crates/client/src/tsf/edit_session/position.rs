@@ -9,12 +9,15 @@ use crate::{
 };
 use anyhow::Result;
 use shared::proto::WindowPosition;
-use std::{rc::Rc, time::Instant};
-use windows::Win32::{
-    Foundation::RECT,
-    UI::TextServices::{
-        ITfComposition, ITfContext, ITfRange, ITfTextInputProcessor, TF_ANCHOR_END,
-        TF_DEFAULT_SELECTION, TF_SELECTION,
+use std::{cell::Cell, rc::Rc, time::Instant};
+use windows::{
+    core::AsImpl as _,
+    Win32::{
+        Foundation::RECT,
+        UI::TextServices::{
+            ITfComposition, ITfContext, ITfRange, ITfTextInputProcessor, TF_ANCHOR_END,
+            TF_SELECTION,
+        },
     },
 };
 

@@ -98,8 +98,6 @@ pub(crate) fn is_edit_session_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<EditSessionFailure>().is_some()
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-
 fn complete_sync_edit_session<T>(
     request_result: std::result::Result<HRESULT, HRESULT>,
     callback_started: bool,

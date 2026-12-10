@@ -1,5 +1,4 @@
-use crate::extension::utf16_code_unit_len;
-use anyhow::Result;
+use crate::extension::{utf16_code_unit_len, StringExt as _};
 use windows::Win32::UI::TextServices::{
     ITfContext, ITfRange, TF_DEFAULT_SELECTION, TF_SELECTION, TF_TF_MOVESTART,
 };
@@ -34,7 +33,7 @@ pub(super) fn collect_range_text(
     }
 }
 
-fn read_all_range_text(cookie: u32, range: &ITfRange) -> anyhow::Result<Vec<u16>> {
+pub(super) fn read_all_range_text(cookie: u32, range: &ITfRange) -> anyhow::Result<Vec<u16>> {
     collect_range_text(|chunk| unsafe {
         let mut length = 0;
         range.GetText(cookie, TF_TF_MOVESTART, chunk, &mut length)?;
@@ -66,7 +65,7 @@ pub(super) fn collect_range_text_prefix(
     Ok(text)
 }
 
-fn read_range_text_prefix(
+pub(super) fn read_range_text_prefix(
     cookie: u32,
     range: &ITfRange,
     max_code_units: usize,

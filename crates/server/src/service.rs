@@ -24,6 +24,7 @@ use shared::proto::{
 };
 use std::{
     collections::HashSet,
+    ffi::CString,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,

@@ -512,6 +512,7 @@ impl<'a> ActionExecState<'a> {
 
     fn exec_set_ime_mode(&mut self, requested_mode: &InputMode) -> Result<ActionStep> {
         let composition_active = self
+            .service
             .borrow()?
             .borrow_composition()?
             .tip_composition

@@ -1,7 +1,7 @@
 use super::{
-    ClauseActionBackend, ClauseActionStateMut, ClauseAdvance, ClauseBoundarySync, ClauseCommand,
-    ClauseSnapshot, ClauseState, ConsumedPrefixRestore, FutureClauseSnapshot,
-    PreparedClauseBackend,
+    clause_state, ClauseActionBackend, ClauseActionStateMut, ClauseAdvance, ClauseBoundarySync,
+    ClauseCommand, ClauseSnapshot, ClauseState, ClauseTransitionInput, ConsumedPrefixRestore,
+    FutureClauseSnapshot, PreparedClauseBackend,
 };
 use crate::engine::client_action::ClientAction;
 use crate::engine::ipc_service::Candidates;

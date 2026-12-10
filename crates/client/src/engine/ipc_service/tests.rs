@@ -459,7 +459,7 @@ fn load_failure_tonic_timeout_preserves_input_without_immediate_replay() {
         error.downcast_ref::<tonic::Status>().unwrap().code(),
         tonic::Code::Cancelled
     );
-    assert!(super::is_ipc_deadline(&error));
+    assert!(super::recovery::is_ipc_deadline(&error));
     assert!(is_non_destructive_ipc_error(&error));
     assert!(!IPCService::should_reconnect_rpc_error(&error));
     assert!(service.recovery_pending());

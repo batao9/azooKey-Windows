@@ -1,8 +1,10 @@
 use super::{
     read_edit_session, request_async_write_edit_session,
     selection::{
-        has_nonempty_selection_for_cookie, prepare_set_text, reconversion_text_for_cookie,
-        selected_text_for_cookie, should_apply_display_attribute, should_clear_display_attribute,
+        has_nonempty_selection_for_cookie, prepare_set_text, read_all_range_text,
+        read_range_text_prefix, reconversion_text_for_cookie, selected_text_for_cookie,
+        should_apply_display_attribute, should_clear_display_attribute,
+        MAX_RECONVERSION_UTF16_CODE_UNITS,
     },
     write_edit_session, EditSessionFailure, SelectedText,
 };
@@ -23,6 +25,7 @@ use windows::{
     },
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CloseCompositionProgress {
     #[default]
     NotStarted,
