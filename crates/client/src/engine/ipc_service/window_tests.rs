@@ -1,8 +1,19 @@
 use super::*;
+use crate::engine::window_state::{
+    CandidateWindowRevision, CandidateWindowUpdate, CandidateWindowUpdateKind,
+};
 use shared::proto::{
     SyncCandidateWindowRequest, SyncCandidateWindowResponse, UpdateCandidateWindowRequest,
 };
-use std::{cell::Cell, convert::Infallible, sync::atomic::AtomicUsize};
+use std::{
+    cell::Cell,
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    task::{Context, Poll},
+};
 use tonic::codegen::{http, BoxFuture, Service};
 
 struct State {
