@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/client",
+  "crates/ipc-transport",
   "crates/server",
   "crates/shared",
   "crates/ui",
@@ -14,6 +15,7 @@ members = [
 anyhow = "1.0"
 chrono = { version = "0.4.39", default-features = false, features = ["clock"] }
 hyper-util = { version = "0.1.10", features = ["tokio"] }
+ipc-transport = { path = "crates/ipc-transport" }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

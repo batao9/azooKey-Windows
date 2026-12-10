@@ -2,7 +2,7 @@
 
 use std::{fs, sync::Arc};
 
-use azookey_server::TonicNamedPipeServer;
+use ipc_transport::TonicNamedPipeServer;
 use shared::{
     proto::window_service_server::WindowServiceServer, ui_pipe_path,
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_DEFAULT,

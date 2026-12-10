@@ -14,7 +14,6 @@ use std::{
     fmt,
     future::Future,
     io,
-    os::windows::io::IntoRawHandle,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,12 +24,10 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::windows::named_pipe::NamedPipeClient,
     time,
 };
 use tonic::transport::{channel::Channel, Endpoint};
 use tower::service_fn;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY};
 
 const INPUT_STYLE_ROMAN2KANA: i32 = 0;
 const INPUT_STYLE_DIRECT: i32 = 1;
@@ -49,11 +46,6 @@ static IPC_CONNECTION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static CLIENT_INPUT_TRACE_REQUEST_ID: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-fn open_named_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
-    let handle = shared::open_named_pipe_client_handle(pipe_name)?;
-    unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }
 }
 
 // connect to kkc server
@@ -717,16 +709,10 @@ impl IPCService {
                 }
                 let busy_started_at = Instant::now();
                 let client = loop {
-                    match open_named_pipe_client(pipe_name) {
+                    match ipc_transport::open_named_pipe_client(pipe_name) {
                         Ok(client) => break client,
                         Err(e)
-                            if matches!(
-                                e.raw_os_error(),
-                                Some(code)
-                                    if code == ERROR_PIPE_BUSY.0 as i32
-                                        || code == ERROR_FILE_NOT_FOUND.0 as i32
-                                        || code == ERROR_PATH_NOT_FOUND.0 as i32
-                            ) =>
+                            if ipc_transport::is_transient_pipe_connect_error(e.raw_os_error()) =>
                         {
                             if busy_started_at.elapsed() >= busy_timeout {
                                 return Err(std::io::Error::new(

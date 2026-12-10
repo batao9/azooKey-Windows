@@ -4,15 +4,13 @@
 
 use hyper_util::rt::TokioIo;
 use shared::proto::{azookey_service_client::AzookeyServiceClient, *};
-use std::{os::windows::io::IntoRawHandle, time::Duration};
-use tokio::net::windows::named_pipe::NamedPipeClient;
+use std::time::Duration;
 use tonic::{transport::Channel, Code};
 
 async fn client() -> AzookeyServiceClient<Channel> {
     let channel = tonic::transport::Endpoint::from_static("http://[::]:50051")
         .connect_with_connector(tower::service_fn(|_| async {
-            let handle = shared::open_named_pipe_client_handle(shared::server_pipe_path()?)?;
-            let pipe = unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }?;
+            let pipe = ipc_transport::open_named_pipe_client(shared::server_pipe_path()?)?;
             Ok::<_, std::io::Error>(TokioIo::new(pipe))
         }))
         .await

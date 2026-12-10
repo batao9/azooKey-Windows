@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 anyhow = { workspace = true }
 chrono = { workspace = true, default-features = true }
 windows-core = { workspace = true }
+ipc-transport = { workspace = true }
 shared = { workspace = true }
 macros = { path = "../macros" }
 tonic = { workspace = true }

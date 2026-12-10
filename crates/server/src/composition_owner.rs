@@ -1,56 +1,9 @@
 // RPC authorization propagates Tonic's prescribed error type without boxing.
 #![allow(clippy::result_large_err)]
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use ipc_transport::PipeClient;
+use std::sync::Arc;
 use tonic::{Request, Status};
-
-/// Assigned by the pipe transport, never supplied by RPC metadata.
-#[derive(Debug)]
-pub struct PipeClient {
-    connected: AtomicBool,
-    management_allowed: bool,
-}
-
-impl PipeClient {
-    pub(crate) fn new(management_allowed: bool) -> Arc<Self> {
-        Arc::new(Self {
-            connected: AtomicBool::new(true),
-            management_allowed,
-        })
-    }
-
-    pub(crate) fn disconnect(&self) {
-        self.connected.store(false, Ordering::Release);
-    }
-
-    fn from_request<T>(request: &Request<T>) -> Result<&Arc<Self>, Status> {
-        let client = request
-            .extensions()
-            .get::<Arc<Self>>()
-            .ok_or_else(|| Status::unauthenticated("missing pipe connection identity"))?;
-        if !client.connected.load(Ordering::Acquire) {
-            return Err(Status::unavailable("pipe connection closed"));
-        }
-        Ok(client)
-    }
-
-    pub fn authorize_management<T>(request: &Request<T>) -> Result<(), Status> {
-        if Self::from_request(request)?.management_allowed {
-            Ok(())
-        } else {
-            Err(Status::permission_denied(
-                "management RPC requires a desktop logon client",
-            ))
-        }
-    }
-
-    pub fn authorize_connection<T>(request: &Request<T>) -> Result<(), Status> {
-        Self::from_request(request).map(|_| ())
-    }
-}
 
 /// Accessed only while holding the converter's mutation mutex. Empty text can
 /// still have snapshots/pinned learning candidates, so only ClearText releases.
@@ -68,7 +21,7 @@ impl CompositionOwner {
     ) -> Result<(), Status> {
         let client = PipeClient::from_request(request)?;
         if let Some(owner) = &self.owner {
-            if !owner.connected.load(Ordering::Acquire) {
+            if !owner.is_connected() {
                 // Remaining request/ConnectInfo clones must not keep an abandoned
                 // composition alive. Erase it before the next client can read it.
                 reset();

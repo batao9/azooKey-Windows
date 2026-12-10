@@ -1,0 +1,31 @@
+[package]
+name = "ipc-transport"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+server = ["dep:async-stream", "dep:futures-core", "tokio/macros"]
+test-util = []
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
+tonic = { workspace = true }
+async-stream = { version = "0.3.6", optional = true }
+futures-core = { version = "0.3.31", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+shared = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -10,7 +10,7 @@ wry = "0.47.2"
 tokio = { workspace = true, features = ["full"] }
 tonic = { workspace = true }
 shared = { workspace = true }
-azookey-server = { path = "../server" }
+ipc-transport = { workspace = true, features = ["server"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
