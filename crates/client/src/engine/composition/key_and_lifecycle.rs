@@ -52,7 +52,7 @@ impl TextServiceFactory {
             .is_some_and(|replay| replay.is_pending()))
     }
 
-    fn ensure_native_replay(&self) -> Result<()> {
+    pub(super) fn ensure_native_replay(&self) -> Result<()> {
         if self.borrow()?.native_replay.is_some() {
             return Ok(());
         }
@@ -80,7 +80,7 @@ impl TextServiceFactory {
         refresh()
     }
 
-    fn cancel_native_replay(&self) {
+    pub(super) fn cancel_native_replay(&self) {
         if let Ok(service) = self.borrow() {
             if let Some(replay) = &service.native_replay {
                 replay.cancel();
@@ -844,7 +844,7 @@ impl TextServiceFactory {
             }))
     }
 
-    fn flush_deferred_user_actions(&self) -> Result<()> {
+    pub(super) fn flush_deferred_user_actions(&self) -> Result<()> {
         let _dispatch = self.native_dispatch_guard()?;
         self.cleanup_observed_disabled_context()?;
         if self.native_replay_pending()? {
@@ -866,14 +866,14 @@ impl TextServiceFactory {
         })
     }
 
-    fn replay_deferred_user_actions(
+    pub(super) fn replay_deferred_user_actions(
         &self,
         execute: impl FnMut(&[ClientAction], CompositionState, AppConfigSnapshot) -> Result<()>,
     ) -> Result<()> {
         self.replay_deferred_user_actions_with(|| self.ensure_native_replay(), execute)
     }
 
-    fn replay_deferred_user_actions_with<F>(
+    pub(super) fn replay_deferred_user_actions_with<F>(
         &self,
         mut ensure_replay: F,
         mut execute: impl FnMut(&[ClientAction], CompositionState, AppConfigSnapshot) -> Result<()>,

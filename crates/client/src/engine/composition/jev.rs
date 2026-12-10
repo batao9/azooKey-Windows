@@ -464,6 +464,8 @@ impl TextServiceFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{input_mode::InputMode, user_action::UserAction};
+    use shared::AppConfig;
     use windows::{
         core::{implement, BSTR, GUID, VARIANT},
         Win32::{

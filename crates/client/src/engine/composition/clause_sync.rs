@@ -554,7 +554,7 @@ impl TextServiceFactory {
 
     #[inline]
     #[cfg(test)]
-    fn maybe_push_split_future_clause_snapshot(
+    pub(super) fn maybe_push_split_future_clause_snapshot(
         future_clause_snapshots: &mut Vec<FutureClauseSnapshot>,
         raw_input: &str,
         raw_hiragana: &str,
@@ -658,7 +658,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn reset_boundary_restored_snapshot_selection(snapshot: &mut FutureClauseSnapshot) {
+    pub(super) fn reset_boundary_restored_snapshot_selection(snapshot: &mut FutureClauseSnapshot) {
         let saved_selection_is_candidate_backed = (0..snapshot.candidates.texts.len())
             .filter_map(|index| Self::select_candidate(&snapshot.candidates, index as i32))
             .any(|candidate| {
@@ -784,7 +784,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn rebase_restored_future_snapshot(
+    pub(super) fn rebase_restored_future_snapshot(
         snapshot: &mut FutureClauseSnapshot,
         downstream: Option<&FutureClauseSnapshot>,
     ) {
@@ -1710,7 +1710,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn resolve_selection_index(
+    pub(super) fn resolve_selection_index(
         candidates: &Candidates,
         selected_text: &str,
         selected_sub_text: &str,

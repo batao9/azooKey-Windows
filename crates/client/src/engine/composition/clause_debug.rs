@@ -2,6 +2,7 @@ use super::{CandidateSelection, ClauseSnapshot, ConsumedPrefixRestore, FutureCla
 #[cfg(test)]
 use super::{
     ClauseActionBackend, ClauseActionEffect, ClauseActionStateMut, ClauseCommand, ClauseState,
+    ClauseTransitionInput,
 };
 use crate::engine::client_action::ClientAction;
 #[cfg(test)]
@@ -320,7 +321,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn clause_raw_preview(
+    pub(super) fn clause_raw_preview(
         raw_hiragana: &str,
         next_raw_hiragana: Option<&str>,
         corresponding_count: i32,
@@ -401,7 +402,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn clause_raw_texts_for_log(
+    pub(super) fn clause_raw_texts_for_log(
         raw_hiragana: &str,
         corresponding_count: i32,
         clause_snapshots: &[ClauseSnapshot],
@@ -447,7 +448,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn clause_input_lengths_for_log(
+    pub(super) fn clause_input_lengths_for_log(
         corresponding_count: i32,
         clause_snapshots: &[ClauseSnapshot],
         future_clause_snapshots: &[FutureClauseSnapshot],
@@ -477,7 +478,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn debug_candidates(candidates: &Candidates, selection_index: i32) -> String {
+    pub(super) fn debug_candidates(candidates: &Candidates, selection_index: i32) -> String {
         candidates
             .texts
             .iter()
@@ -503,7 +504,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn debug_clause_snapshots(clause_snapshots: &[ClauseSnapshot]) -> String {
+    pub(super) fn debug_clause_snapshots(clause_snapshots: &[ClauseSnapshot]) -> String {
         clause_snapshots
             .iter()
             .map(|snapshot| {
@@ -550,7 +551,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn debug_consumed_prefix_restore(restore: Option<&ConsumedPrefixRestore>) -> String {
+    pub(super) fn debug_consumed_prefix_restore(restore: Option<&ConsumedPrefixRestore>) -> String {
         let mut restore = restore;
         let mut chain = Vec::new();
         while let Some(edge) = restore {
@@ -580,7 +581,9 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn debug_right_boundary_origin(origin: Option<&Arc<FutureClauseSnapshot>>) -> String {
+    pub(super) fn debug_right_boundary_origin(
+        origin: Option<&Arc<FutureClauseSnapshot>>,
+    ) -> String {
         origin
             .map(|snapshot| {
                 format!(
@@ -595,7 +598,9 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    fn debug_future_clause_snapshots(future_clause_snapshots: &[FutureClauseSnapshot]) -> String {
+    pub(super) fn debug_future_clause_snapshots(
+        future_clause_snapshots: &[FutureClauseSnapshot],
+    ) -> String {
         future_clause_snapshots
             .iter()
             .map(|snapshot| {

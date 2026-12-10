@@ -452,7 +452,7 @@ impl TextServiceFactory {
 
     #[inline]
     #[cfg(test)]
-    fn should_apply_symbol_fallback(
+    pub(super) fn should_apply_symbol_fallback(
         raw_input_before: &str,
         input: &str,
         romaji_rows: &[RomajiRule],
@@ -501,7 +501,10 @@ impl TextServiceFactory {
 
     #[inline]
     #[cfg(test)]
-    fn single_symbol_romaji_output(input: &str, romaji_rows: &[RomajiRule]) -> Option<String> {
+    pub(super) fn single_symbol_romaji_output(
+        input: &str,
+        romaji_rows: &[RomajiRule],
+    ) -> Option<String> {
         let romaji_lookup = RomajiLookup::from_rows(romaji_rows);
         Self::single_symbol_romaji_output_with_lookup(input, &romaji_lookup)
     }
@@ -517,7 +520,7 @@ impl TextServiceFactory {
 
     #[inline]
     #[cfg(test)]
-    fn resolve_symbol_input_text(
+    pub(super) fn resolve_symbol_input_text(
         raw_input_before: &str,
         input: &str,
         app_config: &AppConfig,
