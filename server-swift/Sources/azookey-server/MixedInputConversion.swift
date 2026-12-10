@@ -327,38 +327,37 @@ meeting weekend ticket shopping email music lunch news
     }
 }
 
-@MainActor var mixedInputConversionCache: MixedInputConversion?
 
 @MainActor func prepareMixedInputConversion(reset: Bool = false) {
-    if reset { mixedInputConversionCache = nil }
-    guard config["experimentalMixedInput"] as? Bool == true else { return }
-    if mixedInputConversionCache?.inputStyle != currentInputStyle {
-        mixedInputConversionCache = MixedInputConversion(inputStyle: currentInputStyle, table: currentRomajiInputTable,
-            englishDictionaryEnabled: activeBundledDictionaryMode.english)
+    if reset { serverState.mixedInputConversionCache = nil }
+    guard serverState.config["experimentalMixedInput"] as? Bool == true else { return }
+    if serverState.mixedInputConversionCache?.inputStyle != serverState.currentInputStyle {
+        serverState.mixedInputConversionCache = MixedInputConversion(inputStyle: serverState.currentInputStyle, table: serverState.currentRomajiInputTable,
+            englishDictionaryEnabled: serverState.activeBundledDictionaryMode.english)
     }
 }
 
 @MainActor func normalizeMixedInputAfterEdit() {
-    guard config["experimentalMixedInput"] as? Bool == true else { return }
+    guard serverState.config["experimentalMixedInput"] as? Bool == true else { return }
     prepareMixedInputConversion()
-    composingText = mixedInputConversionCache!.normalize(composingText)
+    serverState.composingText = serverState.mixedInputConversionCache!.normalize(serverState.composingText)
 }
 
 /// Preserve the converter's edit isolation without a zero-width input element
 /// that cannot be represented by the existing raw-input identity protocol.
 /// Alternating aliases use the actual user's table and keep all original keys.
 @MainActor func removeMixedInputEditingSeparators() {
-    guard config["experimentalMixedInput"] as? Bool == true,
-          composingText.input.contains(where: { $0.piece == .compositionSeparator }) else { return }
+    guard serverState.config["experimentalMixedInput"] as? Bool == true,
+          serverState.composingText.input.contains(where: { $0.piece == .compositionSeparator }) else { return }
     prepareMixedInputConversion()
-    var elements = composingText.input
+    var elements = serverState.composingText.input
     for index in elements.indices.reversed() where elements[index].piece == .compositionSeparator {
         guard elements[index].inputStyle == .mapped(id: .empty) else { continue }
         if index > 0, index + 1 < elements.count,
            elements[index - 1].inputStyle == elements[index + 1].inputStyle {
             let oldStyle = elements[index + 1].inputStyle
             let newStyle: InputStyle
-            if oldStyle == currentInputStyle || oldStyle == mixedInputBarrierB { newStyle = mixedInputBarrierA }
+            if oldStyle == serverState.currentInputStyle || oldStyle == mixedInputBarrierB { newStyle = mixedInputBarrierA }
             else if oldStyle == mixedInputBarrierA { newStyle = mixedInputBarrierB }
             else if oldStyle == .direct || oldStyle == .mapped(id: .empty) { newStyle = mixedInputProtectedStyle }
             else { continue }
@@ -374,21 +373,21 @@ meeting weekend ticket shopping email music lunch news
     rebuilt.insertAtCursorPosition(elements)
     // A separator can also finalize a pending Japanese n. Preserve its actual
     // output without adding a raw element when the following style changed.
-    if rebuilt.convertTarget != composingText.convertTarget {
+    if rebuilt.convertTarget != serverState.composingText.convertTarget {
         for index in elements.indices where elements[index].piece == .character("n") {
             if index + 1 == elements.count || elements[index].inputStyle == elements[index + 1].inputStyle { continue }
-            guard elements[index].inputStyle == currentInputStyle || elements[index].inputStyle == mixedInputBarrierA
+            guard elements[index].inputStyle == serverState.currentInputStyle || elements[index].inputStyle == mixedInputBarrierA
                     || elements[index].inputStyle == mixedInputBarrierB else { continue }
             var trial = elements
             trial[index].inputStyle = mixedInputFinalNStyle
             var candidate = ComposingText()
             candidate.insertAtCursorPosition(trial)
-            if candidate.convertTarget == composingText.convertTarget { elements = trial; rebuilt = candidate; break }
+            if candidate.convertTarget == serverState.composingText.convertTarget { elements = trial; rebuilt = candidate; break }
         }
     }
-    guard rebuilt.convertTarget == composingText.convertTarget else { return }
-    _ = rebuilt.moveCursorFromCursorPosition(count: composingText.convertTargetCursorPosition - rebuilt.convertTargetCursorPosition)
-    composingText = rebuilt
+    guard rebuilt.convertTarget == serverState.composingText.convertTarget else { return }
+    _ = rebuilt.moveCursorFromCursorPosition(count: serverState.composingText.convertTargetCursorPosition - rebuilt.convertTargetCursorPosition)
+    serverState.composingText = rebuilt
 }
 
 private func mixedInputCursorIndex(_ source: ComposingText) -> Int? {
@@ -409,11 +408,11 @@ private func replacingMixedInputElements(
 /// Edits inside literal text must act on the displayed characters first, not
 /// on a romanized shadow (google's final le must not become one small kana).
 @MainActor func insertInsideMixedInputLiteral(_ text: String) -> Bool {
-    guard config["experimentalMixedInput"] as? Bool == true,
-          let cursor = mixedInputCursorIndex(composingText), cursor > 0, cursor < composingText.input.count,
-          isMixedInputLiteralStyle(composingText.input[cursor - 1].inputStyle),
-          isMixedInputLiteralStyle(composingText.input[cursor].inputStyle) else { return false }
-    var elements = composingText.input
+    guard serverState.config["experimentalMixedInput"] as? Bool == true,
+          let cursor = mixedInputCursorIndex(serverState.composingText), cursor > 0, cursor < serverState.composingText.input.count,
+          isMixedInputLiteralStyle(serverState.composingText.input[cursor - 1].inputStyle),
+          isMixedInputLiteralStyle(serverState.composingText.input[cursor].inputStyle) else { return false }
+    var elements = serverState.composingText.input
     var start = cursor - 1
     var end = cursor
     while start > 0, isMixedInputLiteralStyle(elements[start - 1].inputStyle) { start -= 1 }
@@ -422,24 +421,24 @@ private func replacingMixedInputElements(
     for index in start..<end { elements[index].inputStyle = mixedInputProtectedStyle }
     let inserted = text.map { ComposingText.InputElement(character: $0, inputStyle: mixedInputProtectedStyle) }
     elements.insert(contentsOf: inserted, at: cursor)
-    guard let result = replacingMixedInputElements(composingText, with: elements, cursor: cursor + inserted.count) else { return false }
-    composingText = result
+    guard let result = replacingMixedInputElements(serverState.composingText, with: elements, cursor: cursor + inserted.count) else { return false }
+    serverState.composingText = result
     return true
 }
 
 @MainActor func removeMixedInputLiteralBeforeCursor() -> Bool {
-    guard config["experimentalMixedInput"] as? Bool == true,
-          let cursor = mixedInputCursorIndex(composingText), cursor > 0,
-          isMixedInputLiteralStyle(composingText.input[cursor - 1].inputStyle) else { return false }
-    var elements = composingText.input
+    guard serverState.config["experimentalMixedInput"] as? Bool == true,
+          let cursor = mixedInputCursorIndex(serverState.composingText), cursor > 0,
+          isMixedInputLiteralStyle(serverState.composingText.input[cursor - 1].inputStyle) else { return false }
+    var elements = serverState.composingText.input
     var start = cursor - 1
     var end = cursor
     while start > 0, isMixedInputLiteralStyle(elements[start - 1].inputStyle) { start -= 1 }
     while end < elements.count, isMixedInputLiteralStyle(elements[end].inputStyle) { end += 1 }
     elements.remove(at: cursor - 1)
     for index in start..<(end - 1) { elements[index].inputStyle = mixedInputProtectedStyle }
-    guard let result = replacingMixedInputElements(composingText, with: elements, cursor: cursor - 1) else { return false }
-    composingText = result
+    guard let result = replacingMixedInputElements(serverState.composingText, with: elements, cursor: cursor - 1) else { return false }
+    serverState.composingText = result
     return true
 }
 

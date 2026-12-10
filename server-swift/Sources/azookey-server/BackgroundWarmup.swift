@@ -14,7 +14,7 @@ import KanaKanjiConverterModule
     zenzaiRuntimeEnabled: Bool? = nil,
     inputStyle: InputStyle? = nil
 ) -> ComposingText {
-    let selectedInputStyle = inputStyle ?? currentInputStyle
+    let selectedInputStyle = inputStyle ?? serverState.currentInputStyle
     let useZenzaiWarmup = zenzaiRuntimeEnabled ?? currentRuntimeZenzaiEnabled()
     guard useZenzaiWarmup else {
         return makeWarmupComposingText(input: "a", inputStyle: selectedInputStyle)
@@ -178,7 +178,7 @@ let backgroundWarmupRunner = BackgroundWarmupRunner()
 }
 
 @MainActor func makeBackgroundWarmupSnapshot() -> WarmupExecutionSnapshot {
-    let contextString = (config["context"] as? String) ?? ""
+    let contextString = (serverState.config["context"] as? String) ?? ""
     let diagnosticSnapshot = zenzaiDiagnosticSnapshot()
     let warmupComposingText = makeBackgroundWarmupComposingText(
         zenzaiRuntimeEnabled: diagnosticSnapshot.runtimeEnabled
@@ -199,19 +199,19 @@ let backgroundWarmupRunner = BackgroundWarmupRunner()
     ) + ";warmup_input_style=direct;background=true"
 
     return WarmupExecutionSnapshot(
-        requestId: currentRequestId,
-        dictionaryURL: converterDictionaryURL,
+        requestId: serverState.currentRequestId,
+        dictionaryURL: serverState.converterDictionaryURL,
         preloadDictionary: backgroundWarmupPreloadsDictionary,
         runtimeDirectoryURL: converterRuntimeDirectoryURL(),
         textReplacer: currentEmojiTextReplacer(),
         zenzaiWeightURL: currentZenzaiModelURL(),
-        profile: (config["profile"] as? String) ?? "",
+        profile: (serverState.config["profile"] as? String) ?? "",
         context: contextString,
         input: input,
         useZenzai: useZenzai,
-        learningCacheBatchCount: learningCandidateCache.batchCount,
-        learningCacheSlotCount: learningCandidateCache.slotCount,
-        learningCacheProtectedSlotCount: learningCandidateCache.protectedSlotCount,
+        learningCacheBatchCount: serverState.learningCandidateCache.batchCount,
+        learningCacheSlotCount: serverState.learningCandidateCache.slotCount,
+        learningCacheProtectedSlotCount: serverState.learningCandidateCache.protectedSlotCount,
         diagnosticDetails: diagnosticDetails
     )
 }

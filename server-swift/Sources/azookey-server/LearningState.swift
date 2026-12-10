@@ -31,43 +31,43 @@ func learningType(for mode: String?) -> LearningType {
 }
 
 @MainActor func ensureLearningMemoryDirectoryIfNeeded() {
-    guard currentLearningType != .nothing,
-          let currentLearningMemoryDirectoryURL else {
+    guard serverState.currentLearningType != .nothing,
+          let learningDirectoryURL = serverState.currentLearningMemoryDirectoryURL else {
         return
     }
 
     do {
         try FileManager.default.createDirectory(
-            at: currentLearningMemoryDirectoryURL,
+            at: learningDirectoryURL,
             withIntermediateDirectories: true
         )
     } catch {
         serverLog(
             "WARN",
-            "Failed to create learning memory directory \(currentLearningMemoryDirectoryURL.path): \(error)"
+            "Failed to create learning memory directory \(learningDirectoryURL.path): \(error)"
         )
     }
 }
 
 @MainActor func resetLearningMemoryDirectory() -> Bool {
-    guard let currentLearningMemoryDirectoryURL else {
+    guard let learningDirectoryURL = serverState.currentLearningMemoryDirectoryURL else {
         serverLog("WARN", "ResetLearningMemory: learning memory directory is not configured")
         return false
     }
 
     do {
-        if FileManager.default.fileExists(atPath: currentLearningMemoryDirectoryURL.path) {
-            try FileManager.default.removeItem(at: currentLearningMemoryDirectoryURL)
+        if FileManager.default.fileExists(atPath: learningDirectoryURL.path) {
+            try FileManager.default.removeItem(at: learningDirectoryURL)
         }
         try FileManager.default.createDirectory(
-            at: currentLearningMemoryDirectoryURL,
+            at: learningDirectoryURL,
             withIntermediateDirectories: true
         )
         return true
     } catch {
         serverLog(
             "WARN",
-            "ResetLearningMemory: failed to reset directory \(currentLearningMemoryDirectoryURL.path): \(error)"
+            "ResetLearningMemory: failed to reset directory \(learningDirectoryURL.path): \(error)"
         )
         return false
     }
@@ -278,19 +278,19 @@ struct LearningCandidateCache {
 }
 
 @MainActor func clearLearningCandidateCache() {
-    learningCandidateCache.removeAll()
+    serverState.learningCandidateCache.removeAll()
 }
 
 @MainActor func cacheLearningCandidates(_ candidates: [Candidate]) -> UInt64? {
-    guard currentLearningType == .inputAndOutput else {
+    guard serverState.currentLearningType == .inputAndOutput else {
         return nil
     }
 
-    return learningCandidateCache.appendBatch(
+    return serverState.learningCandidateCache.appendBatch(
         disableLearningForKeyboardTypoCorrectionCandidates(
             candidates,
             experimentalTypoCorrectionEnabled:
-                (config["experimentalTypoCorrection"] as? Bool) ?? false
+                (serverState.config["experimentalTypoCorrection"] as? Bool) ?? false
         )
     )
 }
@@ -300,27 +300,27 @@ struct LearningCandidateCache {
         return 0
     }
 
-    return learningCandidateCache.candidateId(at: index, batchFirstId: batchFirstId)
+    return serverState.learningCandidateCache.candidateId(at: index, batchFirstId: batchFirstId)
 }
 
 @MainActor func consumeLearningCandidate(_ candidateId: UInt64) -> Candidate? {
-    learningCandidateCache.consume(candidateId)
+    serverState.learningCandidateCache.consume(candidateId)
 }
 
 @_silgen_name("PinLearningCandidate")
 @MainActor public func pin_learning_candidate(candidateId: UInt64) -> Bool {
-    learningCandidateCache.pin(candidateId)
+    serverState.learningCandidateCache.pin(candidateId)
 }
 
 // Client-side future snapshots do not have matching server composition
 // snapshots. The first subsequent composition edit invalidates those futures,
 // so release their selected candidates without adding another IPC round trip.
 @MainActor func discardPinnedLearningCandidatesBeforeCompositionEdit() {
-    guard composingTextSnapshots.isEmpty,
-          learningCandidateCache.protectedSlotCount > 0 else {
+    guard serverState.composingTextSnapshots.isEmpty,
+          serverState.learningCandidateCache.protectedSlotCount > 0 else {
         return
     }
-    learningCandidateCache.removeAllPins()
+    serverState.learningCandidateCache.removeAllPins()
 }
 
 private func normalizedLearningRuby(_ ruby: String) -> String {
@@ -511,10 +511,9 @@ final class LearningSelectionOverridesWriter: @unchecked Sendable {
 }
 
 let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
-@MainActor var learningSelectionOverridesSaveDebounceSeconds: TimeInterval = 0.5
 
 @MainActor private func learningSelectionOverridesURL() -> URL? {
-    currentLearningMemoryDirectoryURL?.appendingPathComponent(
+    serverState.currentLearningMemoryDirectoryURL?.appendingPathComponent(
         learningSelectionOverridesFilename,
         isDirectory: false
     )
@@ -522,27 +521,27 @@ let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
 
 @MainActor func loadLearningSelectionOverrides() {
     learningSelectionOverridesWriter.flush()
-    guard currentLearningType != .nothing,
+    guard serverState.currentLearningType != .nothing,
           let overridesURL = learningSelectionOverridesURL() else {
-        learningSelectionOverrides.removeAll(keepingCapacity: false)
+        serverState.learningSelectionOverrides.removeAll(keepingCapacity: false)
         return
     }
 
     guard FileManager.default.fileExists(atPath: overridesURL.path) else {
-        learningSelectionOverrides.removeAll(keepingCapacity: false)
+        serverState.learningSelectionOverrides.removeAll(keepingCapacity: false)
         return
     }
 
     do {
         let data = try Data(contentsOf: overridesURL)
         let decoded = try JSONDecoder().decode([String: String].self, from: data)
-        learningSelectionOverrides = Dictionary(
+        serverState.learningSelectionOverrides = Dictionary(
             uniqueKeysWithValues: decoded.prefix(maxLearningSelectionOverrideCount).map {
                 ($0.key, $0.value)
             }
         )
     } catch {
-        learningSelectionOverrides.removeAll(keepingCapacity: false)
+        serverState.learningSelectionOverrides.removeAll(keepingCapacity: false)
         serverLog(
             "WARN",
             "Failed to load learning selection overrides at \(overridesURL.path): \(error)"
@@ -556,10 +555,10 @@ let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
     }
 
     learningSelectionOverridesWriter.schedule(
-        snapshot: learningSelectionOverrides,
+        snapshot: serverState.learningSelectionOverrides,
         to: overridesURL,
-        requestId: currentRequestId,
-        delay: learningSelectionOverridesSaveDebounceSeconds
+        requestId: serverState.currentRequestId,
+        delay: serverState.learningSelectionOverridesSaveDebounceSeconds
     )
 }
 
@@ -574,16 +573,16 @@ let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
         return false
     }
 
-    if learningSelectionOverrides[ruby] == output {
+    if serverState.learningSelectionOverrides[ruby] == output {
         return learningSelectionOverridesWriter.needsRetryAfterWriteFailure
     }
 
-    if learningSelectionOverrides[ruby] == nil,
-       learningSelectionOverrides.count >= maxLearningSelectionOverrideCount,
-       let evictedRuby = learningSelectionOverrides.keys.first {
-        learningSelectionOverrides.removeValue(forKey: evictedRuby)
+    if serverState.learningSelectionOverrides[ruby] == nil,
+       serverState.learningSelectionOverrides.count >= maxLearningSelectionOverrideCount,
+       let evictedRuby = serverState.learningSelectionOverrides.keys.first {
+        serverState.learningSelectionOverrides.removeValue(forKey: evictedRuby)
     }
-    learningSelectionOverrides[ruby] = output
+    serverState.learningSelectionOverrides[ruby] = output
     return true
 }
 
@@ -600,8 +599,8 @@ let learningSelectionOverridesWriter = LearningSelectionOverridesWriter()
     candidate: (Element) -> Candidate
 ) -> [Element] {
     let normalizedRuby = normalizedLearningRuby(ruby)
-    guard currentLearningType != .nothing,
-          let preferredOutput = learningSelectionOverrides[normalizedRuby],
+    guard serverState.currentLearningType != .nothing,
+          let preferredOutput = serverState.learningSelectionOverrides[normalizedRuby],
           elements.count > 1 else {
         return elements
     }

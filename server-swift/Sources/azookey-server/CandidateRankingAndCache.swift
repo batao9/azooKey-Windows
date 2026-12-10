@@ -844,10 +844,10 @@ func cursorPrefixBoundaryFirstClauseResults(
     useZenzai: Bool
 ) -> HybridConversionResult {
     if useZenzai {
-        return converter.requestCandidatesWithNormalNBestSupplement(inputData, options: options)
+        return serverState.converter.requestCandidatesWithNormalNBestSupplement(inputData, options: options)
     }
     return HybridConversionResult(
-        primary: converter.requestCandidates(inputData, options: options),
+        primary: serverState.converter.requestCandidates(inputData, options: options),
         normalNBestSupplement: nil
     )
 }
@@ -886,7 +886,6 @@ func buildPendingRomajiConsonantPrefixes(from rows: [RomajiTableRow]) -> Set<Str
     return prefixes
 }
 
-@MainActor var currentPendingRomajiConsonantPrefixes: Set<String> = defaultPendingRomajiConsonantPrefixes
 
 struct PendingConsonantPrefixCacheKey: Equatable {
     let prefixConvertTarget: String
@@ -913,13 +912,11 @@ struct PendingConsonantPrefixCacheEntry {
     let candidates: [CachedPrefixCandidate]
 }
 
-@MainActor var pendingConsonantPrefixCache: PendingConsonantPrefixCacheEntry?
-@MainActor var pendingConsonantPrefixCacheGeneration: UInt64 = 0
 
 @MainActor func invalidatePendingConsonantPrefixCache(bumpGeneration: Bool = false) {
-    pendingConsonantPrefixCache = nil
+    serverState.pendingConsonantPrefixCache = nil
     if bumpGeneration {
-        pendingConsonantPrefixCacheGeneration &+= 1
+        serverState.pendingConsonantPrefixCacheGeneration &+= 1
     }
 }
 
@@ -951,20 +948,20 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
     prefixInputCount: Int,
     contextString: String
 ) -> PendingConsonantPrefixCacheKey {
-    let rightContext = (config["rightContextSupported"] as? Bool) == true
-        ? ((config["rightContext"] as? String) ?? "")
+    let rightContext = (serverState.config["rightContextSupported"] as? Bool) == true
+        ? ((serverState.config["rightContext"] as? String) ?? "")
         : ""
     return PendingConsonantPrefixCacheKey(
         prefixConvertTarget: prefixConvertTarget,
         prefixInputCount: prefixInputCount,
         context: contextString,
         rightContext: rightContext,
-        profile: (config["profile"] as? String) ?? "",
-        learningType: currentLearningType,
-        bundledDictionaryMode: activeBundledDictionaryMode,
-        experimentalMixedInput: (config["experimentalMixedInput"] as? Bool) ?? false,
-        inputStyleDescription: String(describing: currentInputStyle),
-        generation: pendingConsonantPrefixCacheGeneration
+        profile: (serverState.config["profile"] as? String) ?? "",
+        learningType: serverState.currentLearningType,
+        bundledDictionaryMode: serverState.activeBundledDictionaryMode,
+        experimentalMixedInput: (serverState.config["experimentalMixedInput"] as? Bool) ?? false,
+        inputStyleDescription: String(describing: serverState.currentInputStyle),
+        generation: serverState.pendingConsonantPrefixCacheGeneration
     )
 }
 
@@ -977,9 +974,9 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
 ) -> (entry: PendingConsonantPrefixCacheEntry, pendingSuffix: String)? {
     guard allowZenzai,
           useZenzai || hotPathDiagnostics.allowNonZenzaiPendingConsonantPrefixCache,
-          ((config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
+          ((serverState.config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
           !previewState.syntheticEndOfText,
-          let cached = pendingConsonantPrefixCache,
+          let cached = serverState.pendingConsonantPrefixCache,
           !cached.candidates.isEmpty else {
         return nil
     }
@@ -1018,7 +1015,7 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
     }
 
     let pendingSuffix = String(targetTrailingChars.reversed())
-    guard currentPendingRomajiConsonantPrefixes.contains(pendingSuffix) else {
+    guard serverState.currentPendingRomajiConsonantPrefixes.contains(pendingSuffix) else {
         return nil
     }
 
@@ -1032,7 +1029,7 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
     for offset in 0..<trailingCount {
         let element = composingText.input[prefixInputCount + offset]
         let expectedChar = targetTrailingChars[trailingCount - 1 - offset]
-        guard element.inputStyle == currentInputStyle,
+        guard element.inputStyle == serverState.currentInputStyle,
               element.inputStyle != .direct,
               !isMixedInputLiteralStyle(element.inputStyle),
               case .character(let ch) = element.piece,
@@ -1074,7 +1071,7 @@ private func isJapaneseKanaOrProlongedMark(_ character: Character) -> Bool {
 ) -> Bool {
     guard allowZenzai,
           useZenzai || hotPathDiagnostics.allowNonZenzaiPendingConsonantPrefixCache,
-          ((config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
+          ((serverState.config["experimentalTypoCorrection"] as? Bool) ?? false) == false,
           composingText.convertTargetCursorPosition == composingText.convertTarget.count,
           !previewHiragana.isEmpty,
           let lastChar = previewHiragana.last,

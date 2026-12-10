@@ -198,7 +198,7 @@ func serverLog(
     _ message: @autoclosure () -> String,
     flush: Bool = false
 ) {
-    serverLog(requestId: currentRequestId, level, message(), flush: flush)
+    serverLog(requestId: serverState.currentRequestId, level, message(), flush: flush)
 }
 
 func crashTrace(
@@ -227,7 +227,7 @@ func crashTrace(
     details: @autoclosure () -> String = ""
 ) {
     crashTrace(
-        requestId: currentRequestId,
+        requestId: serverState.currentRequestId,
         operation: operation,
         stage: stage,
         state: state,
@@ -276,7 +276,7 @@ func performanceLog(
     details: @autoclosure () -> String = ""
 ) {
     performanceLog(
-        requestId: currentRequestId,
+        requestId: serverState.currentRequestId,
         operation: operation,
         stage: stage,
         elapsedMs: elapsedMs,

@@ -78,15 +78,12 @@ private final class DictionaryResources: @unchecked Sendable {
     private func prepareNormalizer() {
         // Registry access is confined to the input owner. File I/O and resource
         // validation have already finished; this is bounded seed-table work.
-        normalizer = config["experimentalMixedInput"] as? Bool == true
-            ? MixedInputConversion(inputStyle: currentInputStyle, table: currentRomajiInputTable,
+        normalizer = serverState.config["experimentalMixedInput"] as? Bool == true
+            ? MixedInputConversion(inputStyle: serverState.currentInputStyle, table: serverState.currentRomajiInputTable,
                                    englishDictionaryEnabled: mode.english) : nil
     }
 }
 
-@MainActor var activeBundledDictionaryMode = BundledDictionaryMode.both
-@MainActor var bundledDictionaryConfigurationInitialized = false
-@MainActor var pendingBundledDictionaryConfiguration: PreparedBundledDictionaries?
 @MainActor private var preparation: InFlightDictionaryPreparation?
 @MainActor private var preparationGeneration: UInt64 = 0
 @MainActor var dictionaryModelPreparationInFlight: Bool { preparation != nil }
@@ -170,13 +167,13 @@ public func run_dictionary_model_preparation(job: UnsafeMutableRawPointer) -> In
     guard let current = preparation, current.generation == generation else { return 0 }
     preparation = nil
     guard succeeded, let resources = current.job.resources else {
-        lastConfigApplySucceeded = false
+        serverState.lastConfigApplySucceeded = false
         serverLog("ERROR", "LoadConfig: bundled preparation failed: \(current.job.failure ?? "worker failed")")
         return 0
     }
-    lastConfigApplySucceeded = true
-    pendingBundledDictionaryConfiguration = PreparedBundledDictionaries(resources: resources)
-    if composingText.input.isEmpty && composingTextSnapshots.isEmpty { applyPendingBundledDictionaries() }
+    serverState.lastConfigApplySucceeded = true
+    serverState.pendingBundledDictionaryConfiguration = PreparedBundledDictionaries(resources: resources)
+    if serverState.composingText.input.isEmpty && serverState.composingTextSnapshots.isEmpty { applyPendingBundledDictionaries() }
     return 1
 }
 
@@ -188,21 +185,21 @@ public func run_dictionary_model_preparation(job: UnsafeMutableRawPointer) -> In
     warmupOptions: ConvertRequestOptions? = nil, prepareAsynchronously: Bool = false
 ) -> Bool {
     preparation = nil
-    let directory = mode.directory(in: converterBaseDictionaryURL)
-    if bundledDictionaryConfigurationInitialized && mode == activeBundledDictionaryMode
-        && directory == converterDictionaryURL && !force {
-        pendingBundledDictionaryConfiguration = nil
+    let directory = mode.directory(in: serverState.converterBaseDictionaryURL)
+    if serverState.bundledDictionaryConfigurationInitialized && mode == serverState.activeBundledDictionaryMode
+        && directory == serverState.converterDictionaryURL && !force {
+        serverState.pendingBundledDictionaryConfiguration = nil
         return true
     }
-    if let pending = pendingBundledDictionaryConfiguration,
+    if let pending = serverState.pendingBundledDictionaryConfiguration,
        pending.mode == mode, pending.directory == directory, !force {
         pending.configureOverlays(userEntries: userEntries, conversionEntries: conversionEntries)
-        if composingText.input.isEmpty && composingTextSnapshots.isEmpty { applyPendingBundledDictionaries() }
+        if serverState.composingText.input.isEmpty && serverState.composingTextSnapshots.isEmpty { applyPendingBundledDictionaries() }
         return true
     }
-    pendingBundledDictionaryConfiguration = nil
-    let job = DictionaryPreparationJob(mode: mode, base: converterBaseDictionaryURL,
-        preload: converterPreloadDictionary, userEntries: userEntries, conversionEntries: conversionEntries,
+    serverState.pendingBundledDictionaryConfiguration = nil
+    let job = DictionaryPreparationJob(mode: mode, base: serverState.converterBaseDictionaryURL,
+        preload: serverState.converterPreloadDictionary, userEntries: userEntries, conversionEntries: conversionEntries,
         options: warmupOptions, expectedModelStatus: "load \(currentZenzaiModelURL().absoluteString)")
     let current = InFlightDictionaryPreparation(job: job)
     preparation = current
@@ -214,12 +211,12 @@ public func run_dictionary_model_preparation(job: UnsafeMutableRawPointer) -> In
 }
 
 @MainActor func applyPendingBundledDictionaries() {
-    guard let prepared = pendingBundledDictionaryConfiguration else { return }
-    converter = prepared.main
-    reconversionDictionary = prepared.reverse
-    mixedInputConversionCache = prepared.normalizer
-    converterDictionaryURL = prepared.directory
-    activeBundledDictionaryMode = prepared.mode
-    bundledDictionaryConfigurationInitialized = true
-    pendingBundledDictionaryConfiguration = nil
+    guard let prepared = serverState.pendingBundledDictionaryConfiguration else { return }
+    serverState.converter = prepared.main
+    serverState.reconversionDictionary = prepared.reverse
+    serverState.mixedInputConversionCache = prepared.normalizer
+    serverState.converterDictionaryURL = prepared.directory
+    serverState.activeBundledDictionaryMode = prepared.mode
+    serverState.bundledDictionaryConfigurationInitialized = true
+    serverState.pendingBundledDictionaryConfiguration = nil
 }

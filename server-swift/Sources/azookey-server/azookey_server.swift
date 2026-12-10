@@ -2,50 +2,11 @@ import KanaKanjiConverterModule
 import Foundation
 import ffi
 
-private func executableDirectoryURL() -> URL? {
-    guard let executablePath = CommandLine.arguments.first, !executablePath.isEmpty else {
-        return nil
-    }
-    return URL(filePath: executablePath).deletingLastPathComponent()
-}
-
-private let fallbackDictionaryURL =
-    executableDirectoryURL()?.appendingPathComponent("Dictionary", isDirectory: true)
-    ?? URL(filePath: FileManager.default.currentDirectoryPath)
-
-@MainActor var converterDictionaryURL = fallbackDictionaryURL
-@MainActor var converterBaseDictionaryURL = fallbackDictionaryURL
-@MainActor var converterPreloadDictionary = false
-@MainActor var converter = KanaKanjiConverter(
-    dictionaryURL: fallbackDictionaryURL,
-    preloadDictionary: false
-)
-@MainActor var composingText = ComposingText()
-@MainActor var composingTextSnapshots: [ComposingText] = []
-@MainActor var currentInputStyle: InputStyle = .roman2kana
-@MainActor var currentRomajiInputTable: InputTable = .defaultRomanToKana
-@MainActor var customRomajiTableEnabled = false
-@MainActor var currentLearningType: LearningType = .inputAndOutput
-@MainActor var currentLearningMemoryDirectoryURL: URL?
-@MainActor var learningCandidateCache = LearningCandidateCache()
-@MainActor var learningSelectionOverrides: [String: String] = [:]
-@MainActor var reconversionDictionary = ReconversionDictionary()
-@MainActor var emojiTextReplacerCache = EmojiTextReplacerCache()
-
-@MainActor var execURL = URL(filePath: "")
-@MainActor var config: [String : Any] = [
-    "enable": false,
-    "profile": "",
-    "backend": "cpu",
-    "experimentalTypoCorrection": false,
-]
 let maxUserDictionaryEntryCount = 50
 let minInputCountForZenzaiCandidates = 4
 let minHiraganaCountForZenzaiCandidates = 2
 let zenzaiWarmupRomanInput = "nihongo"
 let warmupRequestCandidatesWarningMs = 5_000
-// Request exact-clause supplements only when boundary-matched candidates are sparse.
-@MainActor var cursorPrefixExactClauseSupplementCandidateThreshold = 5
 // Bound bulk candidate generations while retaining the current clause plus at
 // most 16 prepared future clauses with more than 2x slot headroom at the
 // observed high-water mark of 201 candidates per generation. Past clauses can
@@ -60,12 +21,10 @@ let maxReconversionSurfaceCount = 128
 let maxReconversionDictionarySpan = 40
 let maxReconversionReadingCount = 4
 
-@MainActor var currentRequestId: UInt64 = 0
-
 
 @_silgen_name("SetRequestId")
 @MainActor public func set_request_id(_ requestID: UInt64) {
-    currentRequestId = requestID
+    serverState.currentRequestId = requestID
 }
 
 @_silgen_name("Warmup")
@@ -85,7 +44,7 @@ let maxReconversionReadingCount = 4
 
 @_silgen_name("HasActiveComposition")
 @MainActor public func has_active_composition() -> Bool {
-    !composingText.input.isEmpty
+    !serverState.composingText.input.isEmpty
 }
 
 @_silgen_name("InferReconversionReadings")
@@ -95,7 +54,7 @@ let maxReconversionReadingCount = 4
     let surfaceString = String(cString: surface)
     // This read-only inference prepares a *new* reconversion composition.
     // Unsupported selections leave the old composition and pending mode alone.
-    let dictionary = pendingBundledDictionaryConfiguration?.reverse ?? reconversionDictionary
+    let dictionary = serverState.pendingBundledDictionaryConfiguration?.reverse ?? serverState.reconversionDictionary
     let readings = dictionary.inferReadings(for: surfaceString)
     guard !readings.isEmpty else {
         serverLog("DEBUG", "InferReconversionReading: unsupported surfaceLength=\(surfaceString.count)")
@@ -121,19 +80,19 @@ let maxReconversionReadingCount = 4
 ) -> UnsafeMutablePointer<CChar> {
     discardPinnedLearningCandidatesBeforeCompositionEdit()
     let inputString = String(cString: input)
-    serverLog("DEBUG", "AppendText: start inputLength=\(inputString.count) inputStyle=\(String(describing: currentInputStyle))")
+    serverLog("DEBUG", "AppendText: start inputLength=\(inputString.count) inputStyle=\(String(describing: serverState.currentInputStyle))")
     if !insertInsideMixedInputLiteral(inputString) {
-        composingText.insertAtCursorPosition(inputString, inputStyle: currentInputStyle)
+        serverState.composingText.insertAtCursorPosition(inputString, inputStyle: serverState.currentInputStyle)
     }
     removeMixedInputEditingSeparators()
     normalizeMixedInputAfterEdit()
 
-    cursorPtr.pointee = CInt(composingText.convertTargetCursorPosition)
+    cursorPtr.pointee = CInt(serverState.composingText.convertTargetCursorPosition)
     serverLog(
         "DEBUG",
-        "AppendText: completed cursor=\(cursorPtr.pointee) hiraganaLength=\(composingText.convertTarget.count) inputCount=\(composingText.input.count)"
+        "AppendText: completed cursor=\(cursorPtr.pointee) hiraganaLength=\(serverState.composingText.convertTarget.count) inputCount=\(serverState.composingText.input.count)"
     )
-    return _strdup(composingText.convertTarget)!
+    return _strdup(serverState.composingText.convertTarget)!
 }
 
 @_silgen_name("AppendTextDirect")
@@ -145,15 +104,15 @@ let maxReconversionReadingCount = 4
     invalidatePendingConsonantPrefixCache()
     let inputString = String(cString: input)
     serverLog("DEBUG", "AppendTextDirect: start inputLength=\(inputString.count)")
-    composingText.insertAtCursorPosition(inputString, inputStyle: .direct)
+    serverState.composingText.insertAtCursorPosition(inputString, inputStyle: .direct)
     removeMixedInputEditingSeparators()
 
-    cursorPtr.pointee = CInt(composingText.convertTargetCursorPosition)
+    cursorPtr.pointee = CInt(serverState.composingText.convertTargetCursorPosition)
     serverLog(
         "DEBUG",
-        "AppendTextDirect: completed cursor=\(cursorPtr.pointee) hiraganaLength=\(composingText.convertTarget.count)"
+        "AppendTextDirect: completed cursor=\(cursorPtr.pointee) hiraganaLength=\(serverState.composingText.convertTarget.count)"
     )
-    return _strdup(composingText.convertTarget)!
+    return _strdup(serverState.composingText.convertTarget)!
 }
 
 @_silgen_name("RemoveText")
@@ -164,17 +123,17 @@ let maxReconversionReadingCount = 4
     invalidatePendingConsonantPrefixCache()
     serverLog("DEBUG", "RemoveText: start")
     if !removeMixedInputLiteralBeforeCursor() {
-        composingText.deleteBackwardFromCursorPosition(count: 1)
+        serverState.composingText.deleteBackwardFromCursorPosition(count: 1)
     }
     removeMixedInputEditingSeparators()
     normalizeMixedInputAfterEdit()
 
-    cursorPtr.pointee = CInt(composingText.convertTargetCursorPosition)
+    cursorPtr.pointee = CInt(serverState.composingText.convertTargetCursorPosition)
     serverLog(
         "DEBUG",
-        "RemoveText: completed cursor=\(cursorPtr.pointee) hiraganaLength=\(composingText.convertTarget.count) inputCount=\(composingText.input.count)"
+        "RemoveText: completed cursor=\(cursorPtr.pointee) hiraganaLength=\(serverState.composingText.convertTarget.count) inputCount=\(serverState.composingText.input.count)"
     )
-    return _strdup(composingText.convertTarget)!
+    return _strdup(serverState.composingText.convertTarget)!
 }
 
 @_silgen_name("MoveCursor")
@@ -184,26 +143,26 @@ let maxReconversionReadingCount = 4
 ) -> UnsafeMutablePointer<CChar> {
     invalidatePendingConsonantPrefixCache()
     serverLog("DEBUG", "MoveCursor: start offset=\(offset)")
-    let cursor = composingText.moveCursorFromCursorPosition(count: Int(offset))
+    let cursor = serverState.composingText.moveCursorFromCursorPosition(count: Int(offset))
     serverLog("DEBUG", "MoveCursor: offset=\(offset) cursor=\(cursor)")
 
     cursorPtr.pointee = CInt(cursor)
     serverLog("DEBUG", "MoveCursor: completed cursor=\(cursor)")
-    return _strdup(composingText.convertTarget)!
+    return _strdup(serverState.composingText.convertTarget)!
 }
 
 @_silgen_name("GetCursorPosition")
 @MainActor public func get_cursor_position() -> CInt {
-    CInt(clamping: composingText.convertTargetCursorPosition)
+    CInt(clamping: serverState.composingText.convertTargetCursorPosition)
 }
 
 @_silgen_name("GetRawInput")
 @MainActor public func get_raw_input() -> UnsafeMutablePointer<CChar>? {
-    let characters = composingText.input.compactMap(inputCharacter)
-    guard characters.count == composingText.input.count else {
+    let characters = serverState.composingText.input.compactMap(inputCharacter)
+    guard characters.count == serverState.composingText.input.count else {
         serverLog(
             "ERROR",
-            "GetRawInput: failed inputCount=\(composingText.input.count) characterCount=\(characters.count)"
+            "GetRawInput: failed inputCount=\(serverState.composingText.input.count) characterCount=\(characters.count)"
         )
         return nil
     }
@@ -278,23 +237,23 @@ let maxReconversionReadingCount = 4
             "DEBUG",
             "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=invalid_request"
         )
-        return _strdup(composingText.convertTarget)!
+        return _strdup(serverState.composingText.convertTarget)!
     }
 
     if let expectedRawInput {
         let expected = String(cString: expectedRawInput)
-        let actualCharacters = composingText.input.compactMap(inputCharacter)
+        let actualCharacters = serverState.composingText.input.compactMap(inputCharacter)
         let actual = String(actualCharacters)
-        guard actualCharacters.count == composingText.input.count, actual == expected else {
+        guard actualCharacters.count == serverState.composingText.input.count, actual == expected else {
             serverLog(
                 "ERROR",
-                "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=raw_input_mismatch expectedInputCount=\(expected.count) actualInputCount=\(composingText.input.count)"
+                "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=raw_input_mismatch expectedInputCount=\(expected.count) actualInputCount=\(serverState.composingText.input.count)"
             )
-            return _strdup(composingText.convertTarget)!
+            return _strdup(serverState.composingText.convertTarget)!
         }
     }
 
-    let surfaceIndexByInputIndex = clauseAdjustmentBoundaryMap(composingText: composingText)
+    let surfaceIndexByInputIndex = clauseAdjustmentBoundaryMap(composingText: serverState.composingText)
     let inputBoundaries = surfaceIndexByInputIndex.keys.sorted()
     guard let currentBoundaryIndex = inputBoundaries.firstIndex(of: Int(currentInputCount)),
           let currentSurfaceIndex = surfaceIndexByInputIndex[Int(currentInputCount)]
@@ -303,7 +262,7 @@ let maxReconversionReadingCount = 4
             "DEBUG",
             "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=missing_input_boundary"
         )
-        return _strdup(composingText.convertTarget)!
+        return _strdup(serverState.composingText.convertTarget)!
     }
 
     let targetBoundaryIndex = direction < 0
@@ -314,7 +273,7 @@ let maxReconversionReadingCount = 4
             "DEBUG",
             "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=edge"
         )
-        return _strdup(composingText.convertTarget)!
+        return _strdup(serverState.composingText.convertTarget)!
     }
 
     let adjustedInputCount = inputBoundaries[targetBoundaryIndex]
@@ -323,26 +282,26 @@ let maxReconversionReadingCount = 4
             "DEBUG",
             "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=empty_current_clause"
         )
-        return _strdup(composingText.convertTarget)!
+        return _strdup(serverState.composingText.convertTarget)!
     }
     guard let targetSurfaceIndex = surfaceIndexByInputIndex[adjustedInputCount] else {
         serverLog(
             "DEBUG",
             "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=missing_surface_boundary"
         )
-        return _strdup(composingText.convertTarget)!
+        return _strdup(serverState.composingText.convertTarget)!
     }
 
-    let requestedCursorOffset = targetSurfaceIndex - composingText.convertTargetCursorPosition
-    let cursorOffset = composingText.moveCursorFromCursorPosition(count: requestedCursorOffset)
-    guard composingText.convertTargetCursorPosition == targetSurfaceIndex else {
-        let rollbackOffset = currentSurfaceIndex - composingText.convertTargetCursorPosition
-        _ = composingText.moveCursorFromCursorPosition(count: rollbackOffset)
+    let requestedCursorOffset = targetSurfaceIndex - serverState.composingText.convertTargetCursorPosition
+    let cursorOffset = serverState.composingText.moveCursorFromCursorPosition(count: requestedCursorOffset)
+    guard serverState.composingText.convertTargetCursorPosition == targetSurfaceIndex else {
+        let rollbackOffset = currentSurfaceIndex - serverState.composingText.convertTargetCursorPosition
+        _ = serverState.composingText.moveCursorFromCursorPosition(count: rollbackOffset)
         serverLog(
             "ERROR",
             "AdjustClauseBoundary: skipped currentInputCount=\(currentInputCount) direction=\(direction) reason=cursor_clamped"
         )
-        return _strdup(composingText.convertTarget)!
+        return _strdup(serverState.composingText.convertTarget)!
     }
 
     appliedPtr.pointee = 1
@@ -352,13 +311,13 @@ let maxReconversionReadingCount = 4
         "DEBUG",
         "AdjustClauseBoundary: applied currentInputCount=\(currentInputCount) adjustedInputCount=\(adjustedInputCount) direction=\(direction) currentSurfaceIndex=\(currentSurfaceIndex) targetSurfaceIndex=\(targetSurfaceIndex) cursorOffset=\(cursorOffset)"
     )
-    return _strdup(composingText.convertTarget)!
+    return _strdup(serverState.composingText.convertTarget)!
 }
 
 @_silgen_name("ClearComposingTextSnapshots")
 @MainActor public func clear_composing_text_snapshots() {
-    composingTextSnapshots.removeAll()
-    learningCandidateCache.removeAllPins()
+    serverState.composingTextSnapshots.removeAll()
+    serverState.learningCandidateCache.removeAllPins()
     serverLog("DEBUG", "ClearComposingTextSnapshots: completed")
 }
 
@@ -370,10 +329,10 @@ let maxReconversionReadingCount = 4
             "PushComposingTextSnapshot: learning candidate unavailable id=\(selectedCandidateId)"
         )
     }
-    composingTextSnapshots.append(composingText)
+    serverState.composingTextSnapshots.append(serverState.composingText)
     serverLog(
         "DEBUG",
-        "PushComposingTextSnapshot: completed count=\(composingTextSnapshots.count) protectedLearningCandidateSlots=\(learningCandidateCache.protectedSlotCount)"
+        "PushComposingTextSnapshot: completed count=\(serverState.composingTextSnapshots.count) protectedLearningCandidateSlots=\(serverState.learningCandidateCache.protectedSlotCount)"
     )
 }
 
@@ -386,12 +345,12 @@ let maxReconversionReadingCount = 4
             "PopComposingTextSnapshot: learning candidate unavailable id=\(selectedCandidateId)"
         )
     }
-    if let restored = composingTextSnapshots.popLast() {
-        composingText = restored
+    if let restored = serverState.composingTextSnapshots.popLast() {
+        serverState.composingText = restored
     }
     serverLog(
         "DEBUG",
-        "PopComposingTextSnapshot: completed remaining=\(composingTextSnapshots.count)"
+        "PopComposingTextSnapshot: completed remaining=\(serverState.composingTextSnapshots.count)"
     )
 }
 
@@ -409,11 +368,11 @@ let maxReconversionReadingCount = 4
     let operation = applyDictionaryChange ? "ClearText" : "ResetTextForRecovery"
     serverLog("DEBUG", "\(operation): start")
     invalidatePendingConsonantPrefixCache()
-    converter.stopComposition()
-    composingText = ComposingText()
-    composingTextSnapshots.removeAll()
-    config["context"] = ""
-    config["rightContext"] = ""
+    serverState.converter.stopComposition()
+    serverState.composingText = ComposingText()
+    serverState.composingTextSnapshots.removeAll()
+    serverState.config["context"] = ""
+    serverState.config["rightContext"] = ""
     clearLearningCandidateCache()
     if applyDictionaryChange { applyPendingBundledDictionaries() }
     serverLog("DEBUG", "\(operation): completed")
@@ -424,10 +383,10 @@ let maxReconversionReadingCount = 4
     candidateId: UInt64,
     commitKind: Int32
 ) -> Bool {
-    guard currentLearningType == .inputAndOutput else {
+    guard serverState.currentLearningType == .inputAndOutput else {
         serverLog(
             "DEBUG",
-            "CommitLearningCandidate: skipped learningType=\(currentLearningType) candidateId=\(candidateId) commitKind=\(commitKind)"
+            "CommitLearningCandidate: skipped learningType=\(serverState.currentLearningType) candidateId=\(candidateId) commitKind=\(commitKind)"
         )
         return true
     }
@@ -441,9 +400,9 @@ let maxReconversionReadingCount = 4
     }
 
     ensureLearningMemoryDirectoryIfNeeded()
-    converter.setCompletedData(candidate)
-    converter.updateLearningData(candidate)
-    converter.commitUpdateLearningData()
+    serverState.converter.setCompletedData(candidate)
+    serverState.converter.updateLearningData(candidate)
+    serverState.converter.commitUpdateLearningData()
     recordLearningSelectionOverride(candidate)
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog(
@@ -466,10 +425,10 @@ let maxReconversionReadingCount = 4
     guard count > 0 else {
         return 0
     }
-    guard currentLearningType == .inputAndOutput else {
+    guard serverState.currentLearningType == .inputAndOutput else {
         serverLog(
             "DEBUG",
-            "CommitLearningCandidates: skipped learningType=\(currentLearningType) count=\(count)"
+            "CommitLearningCandidates: skipped learningType=\(serverState.currentLearningType) count=\(count)"
         )
         return count
     }
@@ -495,12 +454,12 @@ let maxReconversionReadingCount = 4
     ensureLearningMemoryDirectoryIfNeeded()
     var selectionOverrideChanged = false
     for entry in candidates {
-        converter.setCompletedData(entry.candidate)
-        converter.updateLearningData(entry.candidate)
+        serverState.converter.setCompletedData(entry.candidate)
+        serverState.converter.updateLearningData(entry.candidate)
         selectionOverrideChanged =
             updateLearningSelectionOverride(entry.candidate) || selectionOverrideChanged
     }
-    converter.commitUpdateLearningData()
+    serverState.converter.commitUpdateLearningData()
     if selectionOverrideChanged {
         saveLearningSelectionOverrides()
     }
@@ -522,9 +481,9 @@ let maxReconversionReadingCount = 4
     learningSelectionOverridesWriter.cancelAndDrain()
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     let resetDirectory = resetLearningMemoryDirectory()
-    converter.resetMemory()
+    serverState.converter.resetMemory()
     clearLearningCandidateCache()
-    learningSelectionOverrides.removeAll(keepingCapacity: false)
+    serverState.learningSelectionOverrides.removeAll(keepingCapacity: false)
     serverLog("INFO", "ResetLearningMemory: completed resetDirectory=\(resetDirectory)")
     return resetDirectory
 }
@@ -613,16 +572,16 @@ public func free_candidate_list(
     discardPinnedLearningCandidatesBeforeCompositionEdit()
     invalidatePendingConsonantPrefixCache()
     serverLog("DEBUG", "ShrinkText: start offset=\(offset)")
-    var afterComposingText = composingText
+    var afterComposingText = serverState.composingText
     let boundedOffset = min(max(Int(offset), 0), afterComposingText.input.count)
     let clipsLiteral = boundedOffset > 0 && boundedOffset < afterComposingText.input.count
         && isMixedInputLiteralStyle(afterComposingText.input[boundedOffset - 1].inputStyle)
         && isMixedInputLiteralStyle(afterComposingText.input[boundedOffset].inputStyle)
     afterComposingText.prefixComplete(composingCount: .inputCount(boundedOffset))
-    composingText = clipsLiteral ? protectMixedInputPrefixAfterShrink(afterComposingText) : afterComposingText
+    serverState.composingText = clipsLiteral ? protectMixedInputPrefixAfterShrink(afterComposingText) : afterComposingText
 
-    serverLog("DEBUG", "ShrinkText: completed hiraganaLength=\(composingText.convertTarget.count) inputCount=\(composingText.input.count)")
-    return _strdup(composingText.convertTarget)!
+    serverLog("DEBUG", "ShrinkText: completed hiraganaLength=\(serverState.composingText.convertTarget.count) inputCount=\(serverState.composingText.input.count)")
+    return _strdup(serverState.composingText.convertTarget)!
 }
 
 @_silgen_name("SetContext")
@@ -642,9 +601,9 @@ public func free_candidate_list(
     // suffixes. The converter invalidates neural prefix constraints on mode changes.
     let nextLeft = String(left.suffix(40))
     let nextRight = String(right.prefix(40))
-    if (config["context"] as? String) != nextLeft || (config["rightContext"] as? String) != nextRight {
+    if (serverState.config["context"] as? String) != nextLeft || (serverState.config["rightContext"] as? String) != nextRight {
         invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     }
-    config["context"] = nextLeft
-    config["rightContext"] = nextRight
+    serverState.config["context"] = nextLeft
+    serverState.config["rightContext"] = nextRight
 }

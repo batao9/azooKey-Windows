@@ -18,15 +18,15 @@ import ffi
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
     let performanceEnabled = serverLogCallbacks.isPerformanceLogEnabled()
     let functionStart = performanceEnabled ? performanceNow() : 0
-    let originalHiragana = composingText.convertTarget
-    let contextString = (config["context"] as? String) ?? ""
+    let originalHiragana = serverState.composingText.convertTarget
+    let contextString = (serverState.config["context"] as? String) ?? ""
     let runtimeZenzaiEnabled = allowZenzai && currentRuntimeZenzaiEnabled()
-    let previewState = makeCandidatePreviewComposingText(from: composingText)
+    let previewState = makeCandidatePreviewComposingText(from: serverState.composingText)
     let previewComposingText = previewState.composingText
     let previewHiragana = previewComposingText.convertTarget
     let useZenzai = effectiveZenzaiEnabledForCandidates(
         isConfigured: runtimeZenzaiEnabled,
-        inputCount: composingText.input.count,
+        inputCount: serverState.composingText.input.count,
         hiraganaCount: originalHiragana.count
     )
     var cachedDiagnosticDetails: String?
@@ -37,7 +37,7 @@ import ffi
         let built = zenzaiDiagnosticDetails(
             snapshot: zenzaiDiagnosticSnapshot(),
             contextLength: contextString.count,
-            inputCount: composingText.input.count,
+            inputCount: serverState.composingText.input.count,
             hiraganaLength: originalHiragana.count,
             previewHiraganaLength: previewHiragana.count,
             useZenzai: useZenzai,
@@ -51,7 +51,7 @@ import ffi
         "GetComposedText: start \(diagnosticDetails())"
     )
     if let cacheHit = matchPendingConsonantPrefixCache(
-        composingText: composingText,
+        composingText: serverState.composingText,
         previewState: previewState,
         contextString: contextString,
         allowZenzai: allowZenzai,
@@ -80,7 +80,7 @@ import ffi
         var partialIndex = 0
         var result: [FFICandidate] = []
         result.reserveCapacity(cacheHit.entry.candidates.count)
-        let fullInputCount = Int32(composingText.input.count)
+        let fullInputCount = Int32(serverState.composingText.input.count)
         let pendingSuffix = cacheHit.pendingSuffix
 
         for (index, cached) in cacheHit.entry.candidates.enumerated() {
@@ -116,7 +116,7 @@ import ffi
                 operation: "get_composed_text",
                 stage: "build_ffi_candidates_total",
                 elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
-                details: "candidate_count=\(result.count);cache_hit=pending_consonant;pending_suffix_len=\(pendingSuffix.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
+                details: "candidate_count=\(result.count);cache_hit=pending_consonant;pending_suffix_len=\(pendingSuffix.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(serverState.learningCandidateCache.batchCount);learning_cache_slots=\(serverState.learningCandidateCache.slotCount);learning_cache_protected_slots=\(serverState.learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
             )
         }
         serverLog(
@@ -211,7 +211,7 @@ import ffi
     let learningCandidateBatchFirstId = cacheLearningCandidates(mainCandidates)
 
     let shouldStorePrefixCache = canStorePendingConsonantPrefixCache(
-        composingText: composingText,
+        composingText: serverState.composingText,
         previewHiragana: previewHiragana,
         allowZenzai: allowZenzai,
         useZenzai: useZenzai
@@ -241,7 +241,7 @@ import ffi
 
         let resolveStart = performanceEnabled ? performanceNow() : 0
         let resolvedCandidate = resolveCandidateCompositionForDisplay(
-            originalComposingText: composingText,
+            originalComposingText: serverState.composingText,
             previewComposingText: previewComposingText,
             candidateComposingCount: candidate.composingCount,
             resolutionCache: &resolutionCache
@@ -281,17 +281,17 @@ import ffi
     }
 
     if shouldStorePrefixCache && !cachedPrefixCandidates.isEmpty {
-        pendingConsonantPrefixCache = PendingConsonantPrefixCacheEntry(
+        serverState.pendingConsonantPrefixCache = PendingConsonantPrefixCacheEntry(
             key: makePendingConsonantPrefixCacheKey(
                 prefixConvertTarget: previewHiragana,
-                prefixInputCount: composingText.input.count,
+                prefixInputCount: serverState.composingText.input.count,
                 contextString: contextString
             ),
             candidates: cachedPrefixCandidates
         )
         hotPathDiagnostics.pendingConsonantPrefixCacheStoreCount += 1
     } else {
-        pendingConsonantPrefixCache = nil
+        serverState.pendingConsonantPrefixCache = nil
     }
 
     lengthPtr.pointee = CInt(result.count)
@@ -320,7 +320,7 @@ import ffi
             operation: "get_composed_text",
             stage: "build_ffi_candidates_total",
             elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
-            details: "candidate_count=\(result.count);main_candidate_count=\(mainCandidates.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);cache_entries=\(resolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
+            details: "candidate_count=\(result.count);main_candidate_count=\(mainCandidates.count);zenzai_candidate_count=\(converted.mainResults.count);normal_nbest_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);cache_entries=\(resolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(serverState.learningCandidateCache.batchCount);learning_cache_slots=\(serverState.learningCandidateCache.slotCount);learning_cache_protected_slots=\(serverState.learningCandidateCache.protectedSlotCount);\(diagnosticDetails())"
         )
     }
     candidateCrashTrace(
@@ -349,14 +349,14 @@ import ffi
     requiredInputCount: Int32,
     lengthPtr: UnsafeMutablePointer<CInt>
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
-    guard requiredInputCount > 0, Int(requiredInputCount) <= composingText.input.count else {
+    guard requiredInputCount > 0, Int(requiredInputCount) <= serverState.composingText.input.count else {
         lengthPtr.pointee = 0
         return to_list_pointer([])
     }
-    let saved = composingText
-    defer { composingText = saved }
+    let saved = serverState.composingText
+    defer { serverState.composingText = saved }
     let prefix = makeCursorPrefixExactClauseComposingText(prefixComposingText: saved, correspondingCount: Int(requiredInputCount))
-    _ = composingText.moveCursorFromCursorPosition(count: prefix.convertTarget.count - composingText.convertTargetCursorPosition)
+    _ = serverState.composingText.moveCursorFromCursorPosition(count: prefix.convertTarget.count - serverState.composingText.convertTargetCursorPosition)
     return getComposedTextForCursorPrefix(requiredInputCount: requiredInputCount, lengthPtr: lengthPtr)
 }
 
@@ -367,9 +367,9 @@ import ffi
     invalidatePendingConsonantPrefixCache()
     let performanceEnabled = serverLogCallbacks.isPerformanceLogEnabled()
     let functionStart = performanceEnabled ? performanceNow() : 0
-    let hiragana = composingText.convertTarget
-    let suffixAfterCursor = String(hiragana.dropFirst(composingText.convertTargetCursorPosition))
-    let prefixComposingText = composingText.prefixToCursorPosition()
+    let hiragana = serverState.composingText.convertTarget
+    let suffixAfterCursor = String(hiragana.dropFirst(serverState.composingText.convertTargetCursorPosition))
+    let prefixComposingText = serverState.composingText.prefixToCursorPosition()
     let requiredBoundary = requiredInputCount >= 0 ? Int(requiredInputCount) : nil
     if let requiredBoundary, requiredBoundary != prefixComposingText.input.count {
         lengthPtr.pointee = 0
@@ -386,7 +386,7 @@ import ffi
     let previewPrefixComposingText = previewState.composingText
     let prefixHiragana = prefixComposingText.convertTarget
     let previewPrefixHiragana = previewPrefixComposingText.convertTarget
-    let contextString = (config["context"] as? String) ?? ""
+    let contextString = (serverState.config["context"] as? String) ?? ""
     let runtimeZenzaiEnabled = currentRuntimeZenzaiEnabled()
     let useZenzai = effectiveZenzaiEnabledForCandidates(
         isConfigured: runtimeZenzaiEnabled,
@@ -496,7 +496,7 @@ import ffi
         previewHiragana: previewPrefixHiragana,
         resolutionCache: &cursorPrefixResolutionCache
     )
-    let shouldRequestExactClauseResults = preliminaryCursorPrefixResults.count < cursorPrefixExactClauseSupplementCandidateThreshold
+    let shouldRequestExactClauseResults = preliminaryCursorPrefixResults.count < serverState.cursorPrefixExactClauseSupplementCandidateThreshold
     var exactClauseResults: [Candidate] = []
     if let firstClauseCorrespondingCount, shouldRequestExactClauseResults {
         let exactClauseComposingText = makeCursorPrefixExactClauseComposingText(
@@ -673,7 +673,7 @@ import ffi
             operation: "get_composed_text_for_cursor_prefix",
             stage: "build_ffi_candidates_total",
             elapsedMs: elapsedPerformanceMilliseconds(since: buildStart),
-            details: "candidate_count=\(result.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);cache_entries=\(cursorPrefixResolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(learningCandidateCache.batchCount);learning_cache_slots=\(learningCandidateCache.slotCount);learning_cache_protected_slots=\(learningCandidateCache.protectedSlotCount);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
+            details: "candidate_count=\(result.count);first_clause_candidate_count=\(cursorPrefixFirstClauseResults.count);main_candidate_count=\(cursorPrefixMainResults.count);zenzai_first_clause_candidate_count=\(converted.firstClauseResults.count);zenzai_main_candidate_count=\(converted.mainResults.count);normal_nbest_first_clause_candidate_count=\(normalNBestConverted?.firstClauseResults.count ?? 0);normal_nbest_main_candidate_count=\(normalNBestConverted?.mainResults.count ?? 0);exact_clause_candidate_count=\(exactClauseResults.count);cache_entries=\(cursorPrefixResolutionCache.count);string_allocations=\(stringAllocationCount);learning_cache_batches=\(serverState.learningCandidateCache.batchCount);learning_cache_slots=\(serverState.learningCandidateCache.slotCount);learning_cache_protected_slots=\(serverState.learningCandidateCache.protectedSlotCount);suffix_len=\(suffixAfterCursor.count);\(diagnosticDetails())"
         )
     }
     candidateCrashTrace(
