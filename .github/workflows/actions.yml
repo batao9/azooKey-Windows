@@ -44,9 +44,11 @@ jobs:
 
     - name: Check VM helper syntax
       run: |
+        bash -n scripts/vm_common.sh
         bash -n scripts/vm_build.sh
         bash -n scripts/vm_test_client_composition.sh
         bash -n scripts/vm_stage_for_manual_test.sh
+        bash -n scripts/vm_test_updater.sh
 
     - name: Run VM tooling regression tests without a guest
       env:
@@ -121,6 +123,11 @@ jobs:
 
     - name: Test English dictionary generator
       run: node --test scripts/generate-english-dictionary.test.mjs
+
+    - name: Validate config schema contract
+      run: |
+        node scripts/validate-config-schema.mjs
+        node --test scripts/validate-config-schema.test.mjs
 
   windows-tests:
     name: Windows Rust and Swift tests
