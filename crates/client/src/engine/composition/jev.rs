@@ -1,5 +1,30 @@
 //! Explicit cloud ranking. COM objects and completion callbacks stay on the TSF thread.
-use super::*;
+use super::{Composition, CompositionState};
+use crate::engine::client_action::ClientAction;
+use crate::engine::client_action::SetSelectionType;
+use crate::engine::ipc_service::current_input_trace_request_id;
+use crate::engine::ipc_service::Candidates;
+use crate::engine::state::keyboard_disabled_from_context;
+use crate::engine::state::IMEState;
+use crate::tsf::edit_session::read_edit_session;
+use crate::tsf::factory::TextServiceFactory;
+use crate::tsf::has_same_com_identity;
+use anyhow::Context;
+use anyhow::Result;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::Duration;
+use windows::core::AsImpl as _;
+use windows::core::IUnknown;
+use windows::core::Interface as _;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::TextServices::ITfComposition;
+use windows::Win32::UI::TextServices::ITfContext;
+use windows::Win32::UI::TextServices::ITfInputScope;
+use windows::Win32::UI::TextServices::ITfRange;
+use windows::Win32::UI::TextServices::ITfTextInputProcessor;
+use windows::Win32::UI::TextServices::GUID_PROP_INPUTSCOPE;
+
 use std::{cell::RefCell, mem::ManuallyDrop, sync::mpsc, time::Instant};
 use windows::Win32::{
     Foundation::HWND,
@@ -444,7 +469,11 @@ mod tests {
         Win32::{
             Foundation::{E_FAIL, E_NOTIMPL},
             System::Com::CoTaskMemAlloc,
-            UI::TextServices::{IEnumTfPropertyValue_Impl, ITfInputScope_Impl, IS_DEFAULT},
+            UI::TextServices::{
+                IEnumTfPropertyValue_Impl, ITfInputScope_Impl, InputScope, IS_ALPHANUMERIC_PIN,
+                IS_ALPHANUMERIC_PIN_SET, IS_DEFAULT, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN,
+                IS_PASSWORD, IS_PRIVATE,
+            },
         },
     };
 
