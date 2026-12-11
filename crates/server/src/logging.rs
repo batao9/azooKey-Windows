@@ -739,9 +739,8 @@ mod tests {
         );
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let log_path = temp_dir.path().join(SERVER_PERFORMANCE_LOG_FILE_NAME);
-        let mut sink =
-            RotatingLogSink::open(log_path.clone(), Some(SERVER_PERFORMANCE_LOG_HEADER))
-                .expect("open sink");
+        let mut sink = RotatingLogSink::open(log_path.clone(), Some(SERVER_PERFORMANCE_LOG_HEADER))
+            .expect("open sink");
         sink.write_line("1000\t1\trust\tappend_text\ttotal\t5\tstatus=success")
             .expect("write row");
         sink.flush();
