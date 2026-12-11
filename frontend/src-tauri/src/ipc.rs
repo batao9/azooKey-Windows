@@ -43,21 +43,6 @@ impl IPCService {
         Ok(connection.as_mut().unwrap())
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test() -> Self {
-        let runtime = tokio::runtime::Runtime::new().expect("test runtime should be created");
-        let server_channel = {
-            let _runtime_guard = runtime.enter();
-            Endpoint::from_static("http://[::]:50051").connect_lazy()
-        };
-        let azookey_client = AzookeyServiceClient::new(server_channel);
-
-        Self {
-            azookey_client,
-            runtime: Arc::new(runtime),
-        }
-    }
-
     pub fn new_with_timeout(timeout: Duration) -> Result<Self> {
         Self::new_inner(Some(timeout))
     }
@@ -167,23 +152,45 @@ impl IPCService {
 
 #[cfg(test)]
 mod tests {
-    use super::{connect_deadline, should_retry_pipe_connect_error, IPC_CONNECT_DEADLINE};
-    use std::time::{Duration, Instant};
+    use super::{
+        connect_deadline, should_retry_pipe_connect_error, AzookeyServiceClient, Endpoint,
+        IPCService, IPC_CONNECT_DEADLINE,
+    };
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY};
+
+    impl IPCService {
+        pub(crate) fn new_for_test() -> Self {
+            let runtime = tokio::runtime::Runtime::new().expect("test runtime should be created");
+            let server_channel = {
+                let _runtime_guard = runtime.enter();
+                Endpoint::from_static("http://[::]:50051").connect_lazy()
+            };
+            let azookey_client = AzookeyServiceClient::new(server_channel);
+
+            Self {
+                azookey_client,
+                runtime: Arc::new(runtime),
+            }
+        }
+    }
 
     #[test]
     fn reconnects_after_startup_failure_and_reuses_the_connection() {
         let mut connection = None;
-        assert!(super::IPCService::get_or_connect_with(&mut connection, || {
+        assert!(IPCService::get_or_connect_with(&mut connection, || {
             anyhow::bail!("server has not started")
         })
         .is_err());
         assert!(connection.is_none());
-        assert!(super::IPCService::get_or_connect_with(&mut connection, || {
-            Ok(super::IPCService::new_for_test())
+        assert!(IPCService::get_or_connect_with(&mut connection, || {
+            Ok(IPCService::new_for_test())
         })
         .is_ok());
-        assert!(super::IPCService::get_or_connect_with(&mut connection, || {
+        assert!(IPCService::get_or_connect_with(&mut connection, || {
             panic!("an existing connection must be reused")
         })
         .is_ok());

@@ -58,20 +58,20 @@ struct HotPathDiagnosticsTests {
             config["backend"] = "cuda"
             configureEngineRuntime()
             #expect(engineRuntimeGpuLayerCount == Int32.max)
-            let afterCuda = engineRuntimeConfigureCallCount
+            let afterCuda = hotPathDiagnostics.engineRuntimeConfigureCallCount
 
             for _ in 0..<5 {
                 configureEngineRuntime()
             }
-            #expect(engineRuntimeConfigureCallCount == afterCuda)
+            #expect(hotPathDiagnostics.engineRuntimeConfigureCallCount == afterCuda)
 
             config["backend"] = "cpu"
             configureEngineRuntime()
             #expect(engineRuntimeGpuLayerCount == 0)
-            #expect(engineRuntimeConfigureCallCount == afterCuda + 1)
+            #expect(hotPathDiagnostics.engineRuntimeConfigureCallCount == afterCuda + 1)
 
             configureEngineRuntime()
-            #expect(engineRuntimeConfigureCallCount == afterCuda + 1)
+            #expect(hotPathDiagnostics.engineRuntimeConfigureCallCount == afterCuda + 1)
         }
     }
 
@@ -119,7 +119,7 @@ struct HotPathDiagnosticsTests {
                 composingText = ComposingText()
                 composingText.insertAtCursorPosition("kyouhaiitenkidesu", inputStyle: .roman2kana)
 
-                let before = zenzaiDiagnosticDetailsBuildCount
+                let before = hotPathDiagnostics.zenzaiDiagnosticDetailsBuildCount
                 var length: CInt = 0
                 let list = get_composed_text(lengthPtr: &length)
                 free_candidate_list(list, length)
@@ -133,7 +133,7 @@ struct HotPathDiagnosticsTests {
                 free_candidate_list(prefixList, prefixLength)
                 try #require(prefixLength > 0)
 
-                #expect(zenzaiDiagnosticDetailsBuildCount == before)
+                #expect(hotPathDiagnostics.zenzaiDiagnosticDetailsBuildCount == before)
             }
         }
     }

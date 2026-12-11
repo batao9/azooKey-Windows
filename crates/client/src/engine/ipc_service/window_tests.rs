@@ -106,16 +106,6 @@ impl Service<http::Request<tonic::body::BoxBody>> for Probe {
     }
 }
 
-struct Incoming(tokio::net::TcpListener);
-impl tonic::codegen::tokio_stream::Stream for Incoming {
-    type Item = std::io::Result<tokio::net::TcpStream>;
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0
-            .poll_accept(cx)
-            .map(|result| Some(result.map(|(stream, _)| stream)))
-    }
-}
-
 fn fixture() -> (
     IPCService,
     Probe,
@@ -133,26 +123,9 @@ fn fixture() -> (
         legacy_only: Arc::default(),
         fail_next: Arc::default(),
     };
-    let listener = service
-        .runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = service.runtime.spawn(
-        tonic::transport::Server::builder()
-            .add_service(probe.clone())
-            .serve_with_incoming(Incoming(listener)),
-    );
-    let channel = service
-        .runtime
-        .block_on(
-            Endpoint::from_shared(format!("http://{address}"))
-                .unwrap()
-                .connect(),
-        )
-        .unwrap();
-    service.window_client = Some(WindowServiceClient::new(channel.clone()));
-    service.window_reconnect_channel_for_test = Some(channel);
+    let (channel, server) =
+        super::test_support::spawn_local_grpc_server(service.runtime.as_ref(), probe.clone());
+    service.attach_test_window_channel(channel);
     (service, probe, server)
 }
 
