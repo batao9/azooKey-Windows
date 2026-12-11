@@ -456,7 +456,8 @@ fn second_language_bar_click_preserves_absolute_target_during_deferred_replay() 
     );
 
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let deferred = DeferredUserAction {
         action: language_bar_deferred_action(&target, true),
         is_shift_pressed: false,
@@ -483,7 +484,8 @@ fn queued_language_bar_clicks_without_pending_request_preserve_toggle_parity() {
     );
 
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let deferred = DeferredUserAction {
         action: language_bar_deferred_action(&InputMode::Kana, false),
         is_shift_pressed: false,
@@ -538,7 +540,8 @@ fn idle_mode_switch_rejects_focus_new_composition_and_generation_changes() {
 #[test]
 fn deferred_backspace_is_replanned_against_recovered_input() {
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let composition = Composition {
         state: CompositionState::Composing,
         raw_input: "ka".to_string(),
@@ -567,7 +570,8 @@ fn deferred_backspace_is_replanned_against_recovered_input() {
 #[test]
 fn deferred_projection_decides_handledness_after_queued_mode_change() {
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let composition = Composition::default();
     let input = DeferredUserAction {
         action: UserAction::Input('a'),
@@ -652,7 +656,8 @@ fn deferred_projection_preserves_shift_transition_order() {
 #[test]
 fn deferred_projection_tracks_raw_input_before_navigation() {
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let mut projection = DeferredProjection {
         mode: InputMode::Kana,
         state: CompositionState::Composing,
@@ -741,7 +746,8 @@ fn deferred_projection_marks_backend_dependent_transitions_unreliable() {
     assert_eq!(projection.mode, InputMode::Latin);
 
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let reset_composition = Composition::default();
     for action in [
         UserAction::Navigation(Navigation::Left),
@@ -1434,7 +1440,7 @@ fn existing_temporary_latin_after_space_conversion_preserves_direct_composition(
 #[test]
 fn f10_api_continuation_projects_only_the_uncommitted_w_then_wo() {
     let config = AppConfig::default();
-    let lookup = super::RomajiLookup::from_rows(&config.romaji_table.rows);
+    let lookup = crate::engine::romaji_lookup::RomajiLookup::from_rows(&config.romaji_table.rows);
     let mut composition = Composition {
         state: CompositionState::Composing,
         preview: "あぴ".into(),
@@ -1769,7 +1775,8 @@ fn stale_tracked_shift_is_limited_to_eisu_shortcut_fallback() {
     assert!(!shift_alphabet_shortcut);
 
     let app_config = AppConfig::default();
-    let romaji_lookup = super::RomajiLookup::from_rows(&app_config.romaji_table.rows);
+    let romaji_lookup =
+        crate::engine::romaji_lookup::RomajiLookup::from_rows(&app_config.romaji_table.rows);
     let (_, actions) = TextServiceFactory::plan_deferred_user_action(
         &Composition::default(),
         &DeferredUserAction {

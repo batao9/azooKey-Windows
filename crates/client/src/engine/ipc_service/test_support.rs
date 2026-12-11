@@ -1,6 +1,7 @@
 use super::{
-    AzookeyServiceClient, Channel, Endpoint, IPCService, PerformanceLogRequest,
-    ServerRecoveryState, TransportConnector, TransportLifecycle, WindowServiceClient,
+    recovery::ServerRecoveryState,
+    transport::{TransportConnector, TransportLifecycle},
+    AzookeyServiceClient, Channel, IPCService, PerformanceLogRequest, WindowServiceClient,
 };
 use std::{
     convert::Infallible,
@@ -12,6 +13,7 @@ use std::{
     task::{Context, Poll},
 };
 use tonic::codegen::{http, Service};
+use tonic::transport::Endpoint;
 
 struct Incoming(tokio::net::TcpListener);
 
