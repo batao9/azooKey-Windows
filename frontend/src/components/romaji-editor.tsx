@@ -11,8 +11,9 @@ import {
 } from "@/components/ui/alert-dialog";
 import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
 import { saveConfigWithToast } from "@/lib/config";
+import type { RomajiRule } from "@/lib/config-schema";
 
-export type RomajiRow = { input: string; output: string; next_input: string };
+export type RomajiRow = RomajiRule;
 const emptyRow = (): RomajiRow => ({ input: "", output: "", next_input: "" });
 export const normalizeRomajiRows = (rows: unknown): RomajiRow[] => {
     if (rows === undefined) return [];
@@ -95,7 +96,7 @@ export function RomajiEditor({ rows, onSaved }: { rows: RomajiRow[]; onSaved: (r
         try {
             const normalized = draft.map(trimmedRow).filter(hasContent);
             const data = await saveConfigWithToast((config) => {
-                config.romaji_table = config.romaji_table ?? {};
+                config.romaji_table = config.romaji_table ?? { rows: [] };
                 config.romaji_table.rows = normalized;
             });
             if (data) {

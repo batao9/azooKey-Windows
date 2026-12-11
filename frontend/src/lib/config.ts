@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { createSerialTaskQueue } from "@/lib/config-save-controller.js";
+import type { AppConfig } from "@/lib/config-schema";
 
 type ConfigStartupNotice = {
     kind: string;
@@ -12,7 +13,7 @@ type UpdateConfigResponse = {
     saved: boolean;
     server_applied: boolean;
     changed: boolean;
-    config: any;
+    config: AppConfig;
     message?: string | null;
 };
 
@@ -30,8 +31,8 @@ const SERVER_APPLY_WARNING =
     "設定を保存しましたが、IME への反映に失敗しました。再起動後に反映されます。";
 const enqueueConfigUpdate = createSerialTaskQueue();
 
-export const getConfigAfterPendingUpdates = async () =>
-    enqueueConfigUpdate(() => invoke<any>("get_config"));
+export const getConfigAfterPendingUpdates = async (): Promise<AppConfig> =>
+    enqueueConfigUpdate(() => invoke<AppConfig>("get_config"));
 
 export const showConfigStartupNoticeOnce = async () => {
     try {
@@ -78,12 +79,12 @@ export const showUpdateInstallResultOnce = async () => {
 };
 
 export const saveConfigWithToast = async (
-    updater: (config: any) => void,
+    updater: (config: AppConfig) => void,
     failureMessage = "設定の更新に失敗しました",
-) =>
+): Promise<AppConfig | null> =>
     enqueueConfigUpdate(async () => {
         try {
-            const baseConfig = await invoke<any>("get_config");
+            const baseConfig = await invoke<AppConfig>("get_config");
             const data = structuredClone(baseConfig);
             updater(data);
             const result = await invoke<UpdateConfigResponse>("update_config", {

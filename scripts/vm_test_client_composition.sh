@@ -19,11 +19,11 @@ SCP_COMMAND_TIMEOUT_SEC="${SCP_COMMAND_TIMEOUT_SEC:-300}"
 VBOX_MANAGE="${VBOX_MANAGE:-}"
 STAGING_VM_NAME="${STAGING_VM_NAME:-}"
 
-if [[ -z "$VBOX_MANAGE" ]]; then
-  if command -v VBoxManage >/dev/null 2>&1; then
-    VBOX_MANAGE="$(command -v VBoxManage)"
-  fi
-fi
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/vm_common.sh
+source "$REPO_ROOT/scripts/vm_common.sh"
+
+vm_resolve_vbox_manage
 
 if [[ $# -lt 1 || -z "${1:-}" ]]; then
   echo "Usage: VM_NAME=... SNAPSHOT_NAME=... SSH_USER=... SSH_PORT=... SSH_KEY=... $0 <branch> [cargo-test-filter|skip] [swift-test-filter|all|skip]"
@@ -67,22 +67,13 @@ if [[ "$SWIFT_TEST_REAL_ZENZAI" != "0" && "$SWIFT_TEST_REAL_ZENZAI" != "1" ]]; t
   exit 1
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$REPO_ROOT/.local/logs"
 SWIFT_VENDOR_CACHE_DIR="${SWIFT_VENDOR_CACHE_DIR:-$REPO_ROOT/.local/cache/AzooKeyKanaKanjiConverter}"
 SWIFT_VENDOR_REPO_URL="${SWIFT_VENDOR_REPO_URL:-https://github.com/batao9/AzooKeyKanaKanjiConverter}"
 SWIFT_VENDOR_REVISION="${SWIFT_VENDOR_REVISION:-06dea1a967c0ccde3177fcadbf0ff104f26ff0d4}"
 mkdir -p "$LOG_DIR"
 
-DEFAULT_GATEWAY_IP="$(ip route | awk '/default/ {print $3; exit}' || true)"
-HOST_IP="${SSH_HOST:-${DEFAULT_GATEWAY_IP:-127.0.0.1}}"
-FALLBACK_HOST=""
-if [[ "$HOST_IP" == "127.0.0.1" && -n "$DEFAULT_GATEWAY_IP" ]]; then
-  FALLBACK_HOST="$DEFAULT_GATEWAY_IP"
-elif [[ "$HOST_IP" != "127.0.0.1" ]]; then
-  FALLBACK_HOST="127.0.0.1"
-fi
-ACTIVE_HOST="$HOST_IP"
+vm_init_ssh_hosts
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 HOST_TIMESTAMP_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CACHE_ROOT_BASE64="$(printf '%s' "${VM_GUEST_CACHE_ROOT:-}" | base64 | tr -d '\r\n')"
@@ -98,24 +89,7 @@ REMOTE_TAR_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-src.tar.gz"
 REMOTE_PS_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-vm-client-test.ps1"
 REMOTE_SWIFT_VENDOR_TAR_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-swift-vendor.tar.gz"
 
-SSH_OPTS=(
-  -i "$SSH_KEY"
-  -p "$SSH_PORT"
-  -o StrictHostKeyChecking=accept-new
-  -o BatchMode=yes
-  -o ConnectTimeout=5
-  -o ServerAliveInterval=5
-  -o ServerAliveCountMax=2
-)
-SCP_OPTS=(
-  -i "$SSH_KEY"
-  -P "$SSH_PORT"
-  -o StrictHostKeyChecking=accept-new
-  -o BatchMode=yes
-  -o ConnectTimeout=5
-  -o ServerAliveInterval=5
-  -o ServerAliveCountMax=2
-)
+vm_init_ssh_opts
 
 TMP_SRC_ARCHIVE=""
 TMP_REMOTE_PS=""
@@ -127,57 +101,6 @@ exec > >(tee "$LOG_FILE") 2>&1
 
 log() {
   printf '[vm-client-test] %s\n' "$*"
-}
-
-require_env() {
-  local name="$1"
-  if [[ -z "${!name:-}" ]]; then
-    log "環境変数 $name を設定してください"
-    exit 1
-  fi
-}
-
-vbox() {
-  "$VBOX_MANAGE" "$@"
-}
-
-matches_fixed() {
-  if command -v rg >/dev/null 2>&1; then
-    rg -F "$1" -q
-  else
-    grep -F "$1" -q
-  fi
-}
-
-matches_regex() {
-  if command -v rg >/dev/null 2>&1; then
-    rg -q "$1"
-  else
-    grep -q -- "$1"
-  fi
-}
-
-is_vm_running() {
-  local running_vms
-  running_vms="$(vbox list runningvms)"
-  if printf '%s\n' "$running_vms" | matches_fixed "\"$VM_NAME\""; then
-    return 0
-  fi
-  printf '%s\n' "$running_vms" | matches_fixed "{$VM_NAME}"
-}
-
-snapshot_exists() {
-  vbox snapshot "$VM_NAME" list --machinereadable | matches_fixed "=\"$SNAPSHOT_NAME\""
-}
-
-prune_orphan_media_after_restore() {
-  if [[ "$PRUNE_ORPHAN_MEDIA_AFTER_RESTORE" != "1" ]]; then
-    return 0
-  fi
-
-  if ! "$REPO_ROOT/scripts/vm_prune_orphan_media.sh" "$VM_NAME"; then
-    log "orphan media prune に失敗しました。処理を続行します"
-  fi
 }
 
 ssh_run() {
@@ -193,39 +116,6 @@ ssh_run_test() {
 scp_to_vm() {
   timeout --foreground "${SCP_COMMAND_TIMEOUT_SEC}s" \
     scp "${SCP_OPTS[@]}" "$1" "$SSH_USER@$ACTIVE_HOST:$2"
-}
-
-wait_for_ssh() {
-  local tries=120
-  local hosts=("$HOST_IP")
-  if [[ -n "$FALLBACK_HOST" && "$FALLBACK_HOST" != "$HOST_IP" ]]; then
-    hosts+=("$FALLBACK_HOST")
-  fi
-
-  for ((i=1; i<=tries; i++)); do
-    local host
-    for host in "${hosts[@]}"; do
-      if timeout --foreground "${SSH_READY_TIMEOUT_SEC}s" \
-        ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "echo ready" >/dev/null 2>&1; then
-        ACTIVE_HOST="$host"
-        log "SSH 接続確認: OK (host=$ACTIVE_HOST, try $i/$tries)"
-        return 0
-      fi
-    done
-    sleep 2
-  done
-  return 1
-}
-
-wait_for_vm_poweroff() {
-  local tries=60
-  for ((i=1; i<=tries; i++)); do
-    if ! is_vm_running; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
 }
 
 start_vm() {
@@ -245,18 +135,6 @@ start_vm() {
   done
   printf '%s\n' "$output" >&2
   return 1
-}
-
-shutdown_vm_normally() {
-  if ! is_vm_running; then
-    return 0
-  fi
-  log "VM を通常停止します: $VM_NAME"
-  vbox controlvm "$VM_NAME" acpipowerbutton >/dev/null || true
-  if ! wait_for_vm_poweroff; then
-    log "通常停止がタイムアウトしました。VM の状態を保持します: $VM_NAME"
-    return 1
-  fi
 }
 
 cleanup() {
@@ -358,20 +236,6 @@ ensure_preconditions() {
       log "作業ツリーに未コミット差分または未追跡ファイルがあります。指定ブランチをクリーン状態にしてください。"
       exit 1
     fi
-  fi
-}
-
-ensure_submodules() {
-  log "サブモジュールを同期・初期化します"
-  git -C "$REPO_ROOT" submodule sync --recursive
-  git -C "$REPO_ROOT" submodule update --init --recursive
-
-  local submodule_status
-  submodule_status="$(git -C "$REPO_ROOT" submodule status --recursive || true)"
-  if echo "$submodule_status" | matches_regex "^-"; then
-    log "未初期化サブモジュールがあります。続行できません。"
-    echo "$submodule_status"
-    exit 1
   fi
 }
 

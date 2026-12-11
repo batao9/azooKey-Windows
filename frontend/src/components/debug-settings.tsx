@@ -13,21 +13,12 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { getConfigAfterPendingUpdates, saveConfigWithToast } from "@/lib/config";
+import {
+    DEFAULT_DEBUG_CONFIG,
+    type DebugConfig,
+    type ServerLogLevel,
+} from "@/lib/config-schema";
 import { SettingsRow, SettingsSection } from "@/components/settings-section";
-
-type ServerLogLevel = "off" | "error" | "warn" | "info" | "debug";
-
-type DebugConfigState = {
-    server_log_enabled: boolean;
-    server_log_level: ServerLogLevel;
-    server_crash_trace_enabled: boolean;
-};
-
-const DEFAULT_DEBUG_CONFIG: DebugConfigState = {
-    server_log_enabled: false,
-    server_log_level: "warn",
-    server_crash_trace_enabled: true,
-};
 
 const SERVER_LOG_LEVELS = new Set<ServerLogLevel>([
     "off",
@@ -42,7 +33,7 @@ const normalizeServerLogLevel = (value: unknown): ServerLogLevel =>
         ? (value as ServerLogLevel)
         : DEFAULT_DEBUG_CONFIG.server_log_level;
 
-const normalizeDebugConfig = (value?: Record<string, unknown>): DebugConfigState => ({
+const normalizeDebugConfig = (value?: Partial<DebugConfig> & Record<string, unknown>): DebugConfig => ({
     server_log_enabled:
         typeof value?.server_log_enabled === "boolean"
             ? value.server_log_enabled
@@ -57,7 +48,7 @@ const normalizeDebugConfig = (value?: Record<string, unknown>): DebugConfigState
 export const DebugSettings = () => {
     const [isRestartingServer, setIsRestartingServer] = useState(false);
     const [debugConfig, setDebugConfig] =
-        useState<DebugConfigState>(DEFAULT_DEBUG_CONFIG);
+        useState<DebugConfig>(DEFAULT_DEBUG_CONFIG);
 
     const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
     const [loadAttempt, setLoadAttempt] = useState(0);
@@ -67,7 +58,7 @@ export const DebugSettings = () => {
         getConfigAfterPendingUpdates()
             .then((data) => {
                 if (cancelled) return;
-                setDebugConfig(normalizeDebugConfig(data.debug));
+                setDebugConfig(normalizeDebugConfig(data.debug as Partial<DebugConfig> & Record<string, unknown>));
                 setLoadState("ready");
             })
             .catch(() => { if (!cancelled) setLoadState("error"); });
@@ -94,7 +85,7 @@ export const DebugSettings = () => {
         }
     };
 
-    const updateDebugConfig = async (patch: Partial<DebugConfigState>) => {
+    const updateDebugConfig = async (patch: Partial<DebugConfig>) => {
         const data = await saveConfigWithToast((config) => {
             config.debug = {
                 ...DEFAULT_DEBUG_CONFIG,
@@ -104,7 +95,7 @@ export const DebugSettings = () => {
         });
 
         if (data) {
-            setDebugConfig(normalizeDebugConfig(data.debug));
+            setDebugConfig(normalizeDebugConfig(data.debug as Partial<DebugConfig> & Record<string, unknown>));
         }
     };
 

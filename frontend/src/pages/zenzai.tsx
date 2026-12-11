@@ -7,6 +7,7 @@ import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsRow, SettingsSection } from "@/components/settings-section";
 import { getConfigAfterPendingUpdates, saveConfigWithToast } from "@/lib/config";
+import type { AppConfig } from "@/lib/config-schema";
 import { createDebouncedSaver, type ConfigSaveState } from "@/lib/config-save-controller.js";
 
 const PROFILE_SAVE_DELAY_MS = 500;
@@ -20,7 +21,7 @@ export const Zenzai = () => {
     const [restartRequired, setRestartRequired] = useState(false);
     const [profileSaveState, setProfileSaveState] = useState<ConfigSaveState>("saved");
     const profileEdited = useRef(false);
-    const profileSaver = useMemo(() => createDebouncedSaver<string, any>({
+    const profileSaver = useMemo(() => createDebouncedSaver<string, AppConfig | null>({
         delayMs: PROFILE_SAVE_DELAY_MS,
         onStateChange: setProfileSaveState,
         save: (profile) => saveConfigWithToast((config) => { config.zenzai.profile = profile; }),

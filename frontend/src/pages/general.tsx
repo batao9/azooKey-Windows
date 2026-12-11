@@ -18,54 +18,24 @@ import { DebugSettings } from "@/components/debug-settings";
 import { RomajiEditor, normalizeRomajiRows, type RomajiRow } from "@/components/romaji-editor";
 import { Zenzai } from "@/pages/zenzai";
 import { getConfigAfterPendingUpdates, saveConfigWithToast } from "@/lib/config";
+import {
+    DEFAULT_GENERAL_CONFIG,
+    DEFAULT_SHORTCUT_CONFIG,
+    DEFAULT_WIDTH_GROUPS,
+    LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
+    LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
+    type CharacterWidthGroups,
+    type GeneralConfig,
+    type LearningMode,
+    type NumpadInputMode,
+    type PunctuationStyle,
+    type ReconversionKey,
+    type ShortcutConfig,
+    type SpaceInputMode,
+    type SymbolStyle,
+    type WidthMode,
+} from "@/lib/config-schema";
 
-type WidthMode = "half" | "full";
-type LearningMode = "enabled" | "read_only" | "disabled";
-type ReconversionKey = "convert" | "shift_convert" | "space" | "win_slash" | "disabled";
-type GeneralConfigState = {
-    punctuation_style: string;
-    symbol_style: string;
-    space_input: string;
-    numpad_input: string;
-    punctuation_commit: boolean;
-    punctuation_commit_punctuation: boolean;
-    punctuation_commit_exclamation: boolean;
-    punctuation_commit_question: boolean;
-    show_candidate_window_after_space: boolean;
-    show_live_conversion_reading: boolean;
-    live_conversion_reading_vertical_adjustment: number;
-    jev_conversion: boolean;
-    experimental_typo_correction: boolean;
-    experimental_mixed_input: boolean;
-    english_dictionary: boolean;
-    katakana_english_dictionary: boolean;
-};
-type CharacterWidthGroupsState = Record<
-    "alphabet" | "number" | "bracket" | "comma_period" | "middle_dot_corner_bracket" |
-    "quote" | "colon_semicolon" | "hash_group" | "tilde" | "math_symbol" | "question_exclamation",
-    WidthMode
->;
-
-const DEFAULT_GENERAL_CONFIG: GeneralConfigState = {
-    punctuation_style: "touten_kuten",
-    symbol_style: "corner_bracket_middle_dot",
-    space_input: "always_half",
-    numpad_input: "direct_input",
-    punctuation_commit: false,
-    punctuation_commit_punctuation: true,
-    punctuation_commit_exclamation: true,
-    punctuation_commit_question: true,
-    show_candidate_window_after_space: false,
-    show_live_conversion_reading: true,
-    live_conversion_reading_vertical_adjustment: 4,
-    jev_conversion: false,
-    experimental_typo_correction: false,
-    experimental_mixed_input: false,
-    english_dictionary: true,
-    katakana_english_dictionary: true,
-};
-const LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN = -12;
-const LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX = 12;
 const clampLiveConversionReadingVerticalAdjustment = (value: unknown): number => {
     const number = typeof value === "number" ? value
         : typeof value === "string" ? Number.parseInt(value, 10) : Number.NaN;
@@ -74,28 +44,23 @@ const clampLiveConversionReadingVerticalAdjustment = (value: unknown): number =>
             Math.max(LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN, Math.round(number)))
         : DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment;
 };
-const DEFAULT_WIDTH_GROUPS: CharacterWidthGroupsState = {
-    alphabet: "half", number: "half", bracket: "full", comma_period: "full",
-    middle_dot_corner_bracket: "full", quote: "full", colon_semicolon: "full",
-    hash_group: "half", tilde: "full", math_symbol: "full", question_exclamation: "full",
-};
-const PUNCTUATION_OPTIONS = [
+const PUNCTUATION_OPTIONS: { value: PunctuationStyle; label: string }[] = [
     { value: "touten_kuten", label: "、。" },
     { value: "fullwidth_comma_fullwidth_period", label: "，．" },
     { value: "touten_fullwidth_period", label: "、．" },
     { value: "fullwidth_comma_kuten", label: "，。" },
 ];
-const SYMBOL_OPTIONS = [
+const SYMBOL_OPTIONS: { value: SymbolStyle; label: string }[] = [
     { value: "corner_bracket_middle_dot", label: "「」・" },
     { value: "square_bracket_backslash", label: "［］／" },
     { value: "corner_bracket_backslash", label: "「」／" },
     { value: "square_bracket_middle_dot", label: "［］・" },
 ];
-const SPACE_OPTIONS = [
+const SPACE_OPTIONS: { value: SpaceInputMode; label: string }[] = [
     { value: "always_half", label: "常に半角" },
     { value: "follow_input_mode", label: "入力モードに従う" },
 ];
-const NUMPAD_OPTIONS = [
+const NUMPAD_OPTIONS: { value: NumpadInputMode; label: string }[] = [
     { value: "direct_input", label: "直接入力" },
     { value: "always_half", label: "常に半角" },
     { value: "follow_input_mode", label: "入力モードに従う" },
@@ -119,7 +84,7 @@ const WIDTH_OPTIONS = [
     { value: "half", label: "半角" },
     { value: "full", label: "全角" },
 ];
-const WIDTH_ROWS: { key: keyof CharacterWidthGroupsState; label: string }[] = [
+const WIDTH_ROWS: { key: keyof CharacterWidthGroups; label: string }[] = [
     { key: "number", label: "数字" },
     { key: "bracket", label: "() {} []" },
     { key: "comma_period", label: "、。" },
@@ -131,14 +96,14 @@ const WIDTH_ROWS: { key: keyof CharacterWidthGroupsState; label: string }[] = [
     { key: "math_symbol", label: "< > = + - / *" },
     { key: "question_exclamation", label: "? !" },
 ];
-const normalizeGeneralConfig = (value?: Record<string, unknown>): GeneralConfigState => {
+const normalizeGeneralConfig = (value?: Partial<GeneralConfig> & Record<string, unknown>): GeneralConfig => {
     const next = { ...DEFAULT_GENERAL_CONFIG };
-    for (const key of Object.keys(next) as (keyof GeneralConfigState)[]) {
+    for (const key of Object.keys(next) as (keyof GeneralConfig)[]) {
         if (typeof value?.[key] === typeof next[key]) {
             Object.assign(next, { [key]: value![key] });
         }
     }
-    if (next.space_input === "always_full") next.space_input = "follow_input_mode";
+    if ((next.space_input as string) === "always_full") next.space_input = "follow_input_mode";
     if (!["direct_input", "always_half", "follow_input_mode"].includes(next.numpad_input)) {
         next.numpad_input = DEFAULT_GENERAL_CONFIG.numpad_input;
     }
@@ -148,9 +113,9 @@ const normalizeGeneralConfig = (value?: Record<string, unknown>): GeneralConfigS
 };
 const normalizeLearningMode = (value: unknown): LearningMode =>
     value === "enabled" || value === "read_only" || value === "disabled" ? value : "enabled";
-const normalizeWidthGroups = (value?: Record<string, unknown>): CharacterWidthGroupsState => {
+const normalizeWidthGroups = (value?: Partial<CharacterWidthGroups> & Record<string, unknown>): CharacterWidthGroups => {
     const next = { ...DEFAULT_WIDTH_GROUPS };
-    for (const key of Object.keys(next) as (keyof CharacterWidthGroupsState)[]) {
+    for (const key of Object.keys(next) as (keyof CharacterWidthGroups)[]) {
         if (value?.[key] === "half" || value?.[key] === "full") next[key] = value[key];
     }
     return next;
@@ -182,16 +147,16 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
         setLoadState("loading");
         getConfigAfterPendingUpdates().then((data) => {
             if (cancelled) return;
-            const shortcuts = data.shortcuts ?? {};
+            const shortcuts = data.shortcuts ?? DEFAULT_SHORTCUT_CONFIG;
             setShortcutValue({
                 ctrlSpaceToggle: shortcuts.ctrl_space_toggle ?? true,
                 altBackquoteToggle: shortcuts.alt_backquote_toggle ?? true,
                 eisuToggle: shortcuts.eisu_toggle ?? false,
                 reconversionKey: normalizeReconversionKey(shortcuts.reconversion_key),
             });
-            setGeneralValue(normalizeGeneralConfig(data.general));
+            setGeneralValue(normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>));
             setLearningMode(normalizeLearningMode(data.learning?.mode));
-            setWidthGroups(normalizeWidthGroups(data.character_width?.groups));
+            setWidthGroups(normalizeWidthGroups(data.character_width?.groups as Partial<CharacterWidthGroups> & Record<string, unknown>));
             setRomajiRows(normalizeRomajiRows(data.romaji_table?.rows));
             setLoadState("ready");
         }).catch(() => { if (!cancelled) setLoadState("error"); });
@@ -205,12 +170,12 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
         return () => { cancelled = true; };
     }, [page, loadAttempt]);
 
-    const updateGeneralConfig = async <K extends keyof GeneralConfigState>(key: K, nextValue: GeneralConfigState[K]) => {
+    const updateGeneralConfig = async <K extends keyof GeneralConfig>(key: K, nextValue: GeneralConfig[K]) => {
         const data = await saveConfigWithToast((config) => {
-            config.general = config.general ?? {};
+            config.general = config.general ?? { ...DEFAULT_GENERAL_CONFIG };
             config.general[key] = nextValue;
         });
-        if (data) setGeneralValue(normalizeGeneralConfig(data.general));
+        if (data) setGeneralValue(normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>));
     };
     const updateDictionaryConfig = async (key: "english_dictionary" | "katakana_english_dictionary", value: boolean) => {
         if (dictionarySaving) return;
@@ -218,9 +183,9 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
         try { await updateGeneralConfig(key, value); }
         finally { setDictionarySaving(false); }
     };
-    const updateShortcut = async (key: string, nextValue: boolean | ReconversionKey) => {
+    const updateShortcut = async <K extends keyof ShortcutConfig>(key: K, nextValue: ShortcutConfig[K]) => {
         const data = await saveConfigWithToast((config) => {
-            config.shortcuts = config.shortcuts ?? {};
+            config.shortcuts = config.shortcuts ?? { ...DEFAULT_SHORTCUT_CONFIG };
             config.shortcuts[key] = nextValue;
         });
         if (data) {
@@ -232,17 +197,20 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
             });
         }
     };
-    const updateWidthGroup = async (key: keyof CharacterWidthGroupsState, nextValue: WidthMode) => {
+    const updateWidthGroup = async (key: keyof CharacterWidthGroups, nextValue: WidthMode) => {
         const data = await saveConfigWithToast((config) => {
-            config.character_width = config.character_width ?? {};
-            config.character_width.groups = config.character_width.groups ?? {};
+            config.character_width = config.character_width ?? {
+                symbol_fullwidth: {},
+                groups: { ...DEFAULT_WIDTH_GROUPS },
+            };
+            config.character_width.groups = config.character_width.groups ?? { ...DEFAULT_WIDTH_GROUPS };
             config.character_width.groups[key] = nextValue;
         });
-        if (data) setWidthGroups(normalizeWidthGroups(data.character_width?.groups));
+        if (data) setWidthGroups(normalizeWidthGroups(data.character_width?.groups as Partial<CharacterWidthGroups> & Record<string, unknown>));
     };
     const updateLearningMode = async (nextValue: LearningMode) => {
         const data = await saveConfigWithToast((config) => {
-            config.learning = config.learning ?? {};
+            config.learning = config.learning ?? { mode: "enabled" };
             config.learning.mode = nextValue;
         });
         if (data) setLearningMode(normalizeLearningMode(data.learning?.mode));
@@ -299,10 +267,10 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
                 const nextValue = saveState.pendingValue;
                 saveState.pendingValue = null;
                 const data = await saveConfigWithToast((config) => {
-                    config.general = config.general ?? {};
+                    config.general = config.general ?? { ...DEFAULT_GENERAL_CONFIG };
                     config.general.live_conversion_reading_vertical_adjustment = nextValue;
                 });
-                if (data && saveState.pendingValue === null) setGeneralValue(normalizeGeneralConfig(data.general));
+                if (data && saveState.pendingValue === null) setGeneralValue(normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>));
             }
         } finally { saveState.saving = false; }
         if (saveState.pendingValue !== null) void flushLiveConversionReadingVerticalAdjustmentSave();
@@ -326,13 +294,33 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
             {page === "input" && <>
                 <SettingsSection title="文字の入力">
                     {([
-                        ["punctuation_style", "句読点", PUNCTUATION_OPTIONS],
-                        ["symbol_style", "記号", SYMBOL_OPTIONS],
-                        ["space_input", "スペース", SPACE_OPTIONS],
-                        ["numpad_input", "テンキー", NUMPAD_OPTIONS],
-                    ] as const).map(([key, label, options]) => (
+                        {
+                            key: "punctuation_style" as const,
+                            label: "句読点",
+                            options: PUNCTUATION_OPTIONS,
+                            onChange: (value: string) => void updateGeneralConfig("punctuation_style", value as PunctuationStyle),
+                        },
+                        {
+                            key: "symbol_style" as const,
+                            label: "記号",
+                            options: SYMBOL_OPTIONS,
+                            onChange: (value: string) => void updateGeneralConfig("symbol_style", value as SymbolStyle),
+                        },
+                        {
+                            key: "space_input" as const,
+                            label: "スペース",
+                            options: SPACE_OPTIONS,
+                            onChange: (value: string) => void updateGeneralConfig("space_input", value as SpaceInputMode),
+                        },
+                        {
+                            key: "numpad_input" as const,
+                            label: "テンキー",
+                            options: NUMPAD_OPTIONS,
+                            onChange: (value: string) => void updateGeneralConfig("numpad_input", value as NumpadInputMode),
+                        },
+                    ]).map(({ key, label, options, onChange }) => (
                         <SettingsRow key={key} label={label} htmlFor={key}>
-                            <Select value={generalValue[key]} onValueChange={(value) => void updateGeneralConfig(key, value)}>
+                            <Select value={generalValue[key]} onValueChange={onChange}>
                                 <SelectTrigger id={key}><SelectValue /></SelectTrigger>
                                 <SelectContent>{options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
                             </Select>

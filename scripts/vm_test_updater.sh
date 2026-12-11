@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Windows VM 上で updater の download/hash/install 起動経路を検証するスクリプトです。
-# 詳細出力は .local/logs にリダイレクトして使うことを想定しています。
+# Legacy Windows VM updater download/hash/install smoke-test script.
+# Standard VM lifecycle workflows should enter via `python3 scripts/vm.py`.
+# Shared VirtualBox/SSH helpers live in `scripts/vm_common.sh`.
 
 set -euo pipefail
 
@@ -15,29 +16,18 @@ SHUTDOWN_AFTER_TEST="${SHUTDOWN_AFTER_TEST:-1}"
 UPDATER_TIMEOUT_SEC="${UPDATER_TIMEOUT_SEC:-1200}"
 UPDATER_BASE_INSTALLER="${UPDATER_BASE_INSTALLER:-}"
 
-if [[ -z "$VBOX_MANAGE" ]]; then
-  if command -v VBoxManage >/dev/null 2>&1; then
-    VBOX_MANAGE="$(command -v VBoxManage)"
-  elif [[ -x "/mnt/c/Program Files/Oracle/VirtualBox/VBoxManage.exe" ]]; then
-    VBOX_MANAGE="/mnt/c/Program Files/Oracle/VirtualBox/VBoxManage.exe"
-  fi
-fi
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/vm_common.sh
+source "$REPO_ROOT/scripts/vm_common.sh"
+
+vm_resolve_vbox_manage
+
 ARTIFACT_DIR="$REPO_ROOT/.local/artifacts"
 LOG_DIR="$REPO_ROOT/.local/logs"
 PSEUDO_ROOT="$REPO_ROOT/.local/updater-release"
 mkdir -p "$ARTIFACT_DIR" "$LOG_DIR" "$PSEUDO_ROOT"
 
-DEFAULT_GATEWAY_IP="$(ip route | awk '/default/ {print $3; exit}' || true)"
-HOST_IP="${SSH_HOST:-${DEFAULT_GATEWAY_IP:-127.0.0.1}}"
-FALLBACK_HOST=""
-if [[ "$HOST_IP" == "127.0.0.1" && -n "$DEFAULT_GATEWAY_IP" ]]; then
-  FALLBACK_HOST="$DEFAULT_GATEWAY_IP"
-elif [[ "$HOST_IP" != "127.0.0.1" ]]; then
-  FALLBACK_HOST="127.0.0.1"
-fi
-ACTIVE_HOST="$HOST_IP"
+vm_init_ssh_hosts
 
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="$LOG_DIR/vm-updater-$TIMESTAMP.log"
@@ -48,37 +38,12 @@ REMOTE_TARGET_INSTALLER_WIN="$REMOTE_TMP_WIN\\azookey-updater-target.exe"
 REMOTE_TARGET_INSTALLER_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-updater-target.exe"
 TMP_REMOTE_PS=""
 
-SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8)
-SCP_OPTS=(-i "$SSH_KEY" -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8)
+vm_init_ssh_opts "" 8
 
 exec > >(tee "$LOG_FILE") 2>&1
 
 log() {
   printf '[vm-updater] %s\n' "$*"
-}
-
-require_env() {
-  local name="$1"
-  if [[ -z "${!name:-}" ]]; then
-    log "環境変数 $name を設定してください"
-    exit 1
-  fi
-}
-
-vbox() {
-  "$VBOX_MANAGE" "$@"
-}
-
-matches_fixed() {
-  if command -v rg >/dev/null 2>&1; then
-    rg -F "$1" -q
-  else
-    grep -F "$1" -q
-  fi
-}
-
-is_vm_running() {
-  vbox list runningvms | matches_fixed "\"$VM_NAME\""
 }
 
 ssh_run() {
@@ -87,38 +52,6 @@ ssh_run() {
 
 scp_to_vm() {
   scp "${SCP_OPTS[@]}" "$1" "$SSH_USER@$ACTIVE_HOST:$2"
-}
-
-wait_for_ssh() {
-  local tries=120
-  local hosts=("$HOST_IP")
-  if [[ -n "$FALLBACK_HOST" && "$FALLBACK_HOST" != "$HOST_IP" ]]; then
-    hosts+=("$FALLBACK_HOST")
-  fi
-
-  for ((i=1; i<=tries; i++)); do
-    local host
-    for host in "${hosts[@]}"; do
-      if timeout 10s ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "echo ready" >/dev/null 2>&1; then
-        ACTIVE_HOST="$host"
-        log "SSH 接続確認: OK (host=$ACTIVE_HOST, try $i/$tries)"
-        return 0
-      fi
-    done
-    sleep 2
-  done
-  return 1
-}
-
-wait_for_vm_poweroff() {
-  local tries=60
-  for ((i=1; i<=tries; i++)); do
-    if ! is_vm_running; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
 }
 
 shutdown_vm() {

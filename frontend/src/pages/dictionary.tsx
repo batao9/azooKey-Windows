@@ -140,7 +140,7 @@ export const Dictionary = () => {
         setIsSaving(true);
         try {
             const config = await saveConfigWithToast((config) => {
-                config.user_dictionary = config.user_dictionary ?? {};
+                config.user_dictionary = config.user_dictionary ?? { entries: [] };
                 config.user_dictionary.entries = validation.entries;
             }, "ユーザ辞書の保存に失敗しました");
             if (!config) return;
