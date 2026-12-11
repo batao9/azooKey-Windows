@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-anyhow = "1.0"
-shared = { path = "../shared" }
-tokio = { version = "1.42.0", features = ["rt-multi-thread", "net", "io-util"] }
+anyhow = { workspace = true }
+shared = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 
 [dependencies.windows]
-version = "0.58.0"
+workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",

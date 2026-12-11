@@ -2,19 +2,18 @@
 name = "azookey-server"
 version = "0.1.0"
 edition = "2021"
-resolver = "2"
 
 [dependencies]
-tokio = { version = "1.42.0", features = ["full"] }
-tonic = "0.12.3"
-tonic-reflection = "0.12.3"
-shared = { path = "../shared" }
+tokio = { workspace = true, features = ["full"] }
+tonic = { workspace = true }
+tonic-reflection = { workspace = true }
+shared = { workspace = true }
 async-stream = "0.3.6"
 futures-core = "0.3.31"
-serde_json = "1.0"
+serde_json = { workspace = true }
 
 [dependencies.windows]
-version = "0.58.0"
+workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -27,6 +26,6 @@ features = [
 ]
 
 [dev-dependencies]
-hyper-util = { version = "0.1.10", features = ["tokio"] }
-tower = { version = "0.4.13", features = ["util"] }
-tempfile = "3.14.0"
+hyper-util = { workspace = true }
+tower = { workspace = true }
+tempfile = { workspace = true }

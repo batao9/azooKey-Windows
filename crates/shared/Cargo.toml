@@ -2,18 +2,17 @@
 name = "shared"
 version = "0.1.0"
 edition = "2021"
-resolver = "2"
 
 [dependencies]
-chrono = { version = "0.4.39", default-features = false, features = ["clock"] }
+chrono = { workspace = true }
 prost = "0.13.4"
-semver = "1"
-tonic = "0.12.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+semver = { workspace = true }
+tonic = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Credentials",
@@ -23,7 +22,7 @@ windows = { version = "0.58.0", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3.14.0"
+tempfile = { workspace = true }
 
 [build-dependencies]
-tonic-build = "0.12.3"
+tonic-build = { workspace = true }

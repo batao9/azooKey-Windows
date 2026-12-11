@@ -2,31 +2,28 @@
 name = "azookey-windows"
 version = "0.1.0"
 edition = "2021"
-resolver = "2"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-anyhow = "1.0"
-log = "0.4"
-fern = "0.7.0"
-chrono = "0.4.39"
-windows-core = "0.58.0"
-shared = { path = "../shared" }
+anyhow = { workspace = true }
+chrono = { workspace = true, default-features = true }
+windows-core = { workspace = true }
+shared = { workspace = true }
 macros = { path = "../macros" }
-tonic = "0.12.3"
-tokio = { version = "1.42.0", features = ["rt-multi-thread", "net", "time", "io-util"] }
-tower = "0.5.1"
-hyper-util = { version = "0.1.9", features = ["tokio"] }
+tonic = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util"] }
+tower = { workspace = true }
+hyper-util = { workspace = true }
 tracing = "0.1.41"
 tracing-subscriber = "0.3.19"
 tracing-core = "0.1.33"
-serde_json = "1.0"
-serde = { version = "1.0", features = ["derive"] }
+serde_json = { workspace = true }
+serde = { workspace = true }
 
 [dependencies.windows]
-version = "0.58.0"
+workspace = true
 features = [
     "implement",
     "Win32_Foundation",

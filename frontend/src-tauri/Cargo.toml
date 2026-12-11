@@ -15,29 +15,29 @@ name = "frontend_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-anyhow = "1.0"
+anyhow = { workspace = true }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 tauri-plugin-fs = "2"
-shared = { path = "../../crates/shared" }
-tonic = "0.12.3"
-tokio = { version = "1.42.0", features = ["rt-multi-thread", "net", "time", "io-util"] }
-tower = "0.5.1"
-hyper-util = { version = "0.1.9", features = ["tokio"] }
+shared = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util"] }
+tower = { workspace = true }
+hyper-util = { workspace = true }
 reqwest = { version = "0.12.12", features = ["json"] }
-semver = "1.0"
+semver = { workspace = true }
 sha2 = "0.10"
 windows-registry = "0.2"
 
 [dependencies.windows]
-version = "0.58.0"
+workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -51,4 +51,4 @@ features = [
 ]
 
 [dev-dependencies]
-tempfile = "3.14.0"
+tempfile = { workspace = true }
