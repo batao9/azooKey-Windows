@@ -16,7 +16,7 @@ use std::{
 const SERVER_LOG_FILE_NAME: &str = "server.log";
 const SERVER_PERFORMANCE_LOG_FILE_NAME: &str = "server-performance.tsv";
 const SERVER_PERFORMANCE_LOG_HEADER: &str =
-    "timestamp_ms\trequest_id\tsource\toperation\tstage\telapsed_ms\tdetails\n";
+    "timestamp_ms\trequest_id\tcomponent\toperation\tstage\telapsed_ms\tdetails";
 const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const LOG_FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -725,4 +725,34 @@ pub(crate) fn install_panic_hook() {
 
         default_hook(panic_info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn performance_log_header_uses_component_column_without_blank_line() {
+        assert_eq!(
+            SERVER_PERFORMANCE_LOG_HEADER,
+            "timestamp_ms\trequest_id\tcomponent\toperation\tstage\telapsed_ms\tdetails"
+        );
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let log_path = temp_dir.path().join(SERVER_PERFORMANCE_LOG_FILE_NAME);
+        let mut sink =
+            RotatingLogSink::open(log_path.clone(), Some(SERVER_PERFORMANCE_LOG_HEADER))
+                .expect("open sink");
+        sink.write_line("1000\t1\trust\tappend_text\ttotal\t5\tstatus=success")
+            .expect("write row");
+        sink.flush();
+
+        let contents = fs::read_to_string(&log_path).expect("read log");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], SERVER_PERFORMANCE_LOG_HEADER);
+        assert_eq!(
+            lines[1],
+            "1000\t1\trust\tappend_text\ttotal\t5\tstatus=success"
+        );
+    }
 }
