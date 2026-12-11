@@ -1,7 +1,7 @@
 use super::{
     clause_state, ClauseActionBackend, ClauseActionStateMut, ClauseAdvance, ClauseBoundarySync,
-    ClauseCommand, ClauseSnapshot, ClauseState, ClauseTransitionInput, ConsumedPrefixRestore,
-    FutureClauseSnapshot, PreparedClauseBackend,
+    ClauseSnapshot, ClauseState, ConsumedPrefixRestore, FutureClauseSnapshot,
+    PreparedClauseBackend,
 };
 use crate::engine::client_action::ClientAction;
 use crate::engine::ipc_service::Candidates;
@@ -1560,13 +1560,9 @@ impl TextServiceFactory {
                     next_split_group_id: &mut temp_next_split_group_id,
                 };
                 let before = clause_state::MoveClauseProgressMarker::from_state(&temp_state);
-                let effect = ClauseState::transition_with_backend(
-                    &mut temp_state,
-                    ClauseCommand::MoveRight,
-                    ClauseTransitionInput::default(),
-                    &mut backend,
-                )?
-                .effect;
+                // Replay already-ranked candidates locally. Only the live transition can
+                // refresh candidates against the server's current clause and context.
+                let effect = ClauseState::apply_move_clause(&mut temp_state, &mut backend, 1)?;
                 let after = clause_state::MoveClauseProgressMarker::from_state(&temp_state);
                 (effect, before != after)
             };
