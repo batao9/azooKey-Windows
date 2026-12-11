@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { RefreshCcw } from "lucide-react";
 import { toast } from "sonner";
 
@@ -12,7 +11,7 @@ import {
     SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { getConfigAfterPendingUpdates, saveConfigWithToast } from "@/lib/config";
+import { getConfigAfterPendingUpdates, restartConversionServer, saveConfigWithToast } from "@/lib/config";
 import {
     DEFAULT_DEBUG_CONFIG,
     type DebugConfig,
@@ -72,7 +71,7 @@ export const DebugSettings = () => {
 
         setIsRestartingServer(true);
         try {
-            await invoke("restart_server");
+            await restartConversionServer();
             toast("サーバーを再起動しました");
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);

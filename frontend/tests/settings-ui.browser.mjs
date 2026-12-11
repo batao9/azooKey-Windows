@@ -18,6 +18,7 @@ function installMock() {
         user_dictionary: { entries: Array.from({ length: 25 }, (_, i) => ({ reading: `よみ${i}`, word: `単語${i}` })) },
     };
     window.settingsTest = { config, checks: 0, writes: 0, updateStarts: 0, failStart: false, holdStart: false, failCheck: false, failSave: false, failLoad: sessionStorage.getItem("failSettingsLoad") === "true", available: true, holdSave: false, jevApiKeySaved: false, keyChecks: 0, keyCheckArgs: [], holdKeyCheck: false, keyCheckError: null, links: [], callbacks: {}, listeners: {}, nextCallback: 0, destroys: 0 };
+    Object.assign(window.settingsTest, { restartBackends: [], holdRestart: false, failRestart: false });
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" } },
@@ -63,7 +64,12 @@ function installMock() {
                     return null;
                 case "get_default_romaji_rows": return [{ input: "ka", output: "か", next_input: "" }, { input: "kk", output: "っ", next_input: "k" }];
                 case "plugin:opener|open_url": state.links.push(args.url); return null;
-                case "restart_server": return null;
+                case "restart_server":
+                    state.restartBackends.push(args.zenzaiBackend);
+                    if (args.zenzaiBackend) config.zenzai.backend = args.zenzaiBackend;
+                    while (state.holdRestart) await new Promise((resolve) => setTimeout(resolve, 20));
+                    if (state.failRestart) throw new Error("mock restart failure");
+                    return null;
                 case "reset_learning_history": return { reset: true, server_applied: true };
                 default: throw new Error(`Unmocked command: ${command}`);
             }
@@ -222,6 +228,27 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByRole("dialog").waitFor({ state: "hidden" });
 
         await page.getByRole("link", { name: "変換と候補", exact: true }).click();
+        const backend = page.getByRole("combobox", { name: "バックエンド", exact: true });
+        await backend.click();
+        await page.getByRole("option", { name: "CPU (非推奨)", exact: true }).click();
+        assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "vulkan", "selecting must not save or affect the running server");
+        assert.deepEqual(await page.evaluate(() => window.settingsTest.restartBackends), []);
+        await page.evaluate(() => { window.settingsTest.holdRestart = true; window.settingsTest.failRestart = true; });
+        const applyBackend = page.getByRole("button", { name: "保存して適用", exact: true });
+        await applyBackend.click();
+        const restarting = page.getByRole("button", { name: "再起動中…", exact: true });
+        await restarting.waitFor();
+        assert.ok(await restarting.isDisabled());
+        assert.ok(await backend.isDisabled());
+        await restarting.evaluate((button) => button.click());
+        await page.evaluate(() => { window.settingsTest.holdRestart = false; });
+        await page.getByText("バックエンドを適用できませんでした。もう一度「保存して適用」を押してください。", { exact: true }).waitFor();
+        assert.ok(await applyBackend.isEnabled());
+        await page.evaluate(() => { window.settingsTest.failRestart = false; });
+        await applyBackend.click();
+        await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
+        assert.deepEqual(await page.evaluate(() => window.settingsTest.restartBackends), ["cpu", "cpu"]);
+        assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "cpu");
         await page.getByLabel("変換プロファイル", { exact: true }).fill("latest profile");
         await page.getByRole("link", { name: /Azookeyについて/ }).click();
         await page.waitForFunction(() => window.settingsTest.config.zenzai.profile === "latest profile");

@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsRow, SettingsSection } from "@/components/settings-section";
-import { getConfigAfterPendingUpdates, saveConfigWithToast } from "@/lib/config";
+import { getConfigAfterPendingUpdates, restartConversionServer, saveConfigWithToast } from "@/lib/config";
 import type { AppConfig } from "@/lib/config-schema";
 import { createDebouncedSaver, type ConfigSaveState } from "@/lib/config-save-controller.js";
 
@@ -18,7 +18,11 @@ export const Zenzai = () => {
     const [capabilityError, setCapabilityError] = useState(false);
     const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
     const [loadAttempt, setLoadAttempt] = useState(0);
-    const [restartRequired, setRestartRequired] = useState(false);
+    const [backendApplyState, setBackendApplyState] = useState<"idle" | "applying" | "applied" | "error">("idle");
+    const isApplyingBackend = backendApplyState === "applying";
+    const canApplyBackend = (value.backend === "cpu" && capability.cpu)
+        || (value.backend === "cuda" && capability.cuda)
+        || (value.backend === "vulkan" && capability.vulkan);
     const [profileSaveState, setProfileSaveState] = useState<ConfigSaveState>("saved");
     const profileEdited = useRef(false);
     const profileSaver = useMemo(() => createDebouncedSaver<string, AppConfig | null>({
@@ -64,14 +68,22 @@ export const Zenzai = () => {
         setValue((previous) => ({ ...previous, profile }));
         profileSaver.schedule(profile);
     };
-    const handleBackendChange = async (backend: string) => {
-        if (backend === value.backend) return;
-        const data = await saveConfigWithToast((config) => { config.zenzai.backend = backend; });
-        if (data) {
-            setValue((previous) => ({ ...previous, backend: data.zenzai.backend }));
-            setRestartRequired(true);
-            toast("バックエンドが変更されました", {
-                description: "変更を適用するには、PCを再起動してください",
+    const handleBackendChange = (backend: string) => {
+        setValue((previous) => ({ ...previous, backend }));
+        setBackendApplyState("idle");
+    };
+    const applyBackend = async () => {
+        if (isApplyingBackend || capabilityError || !canApplyBackend) return;
+        setBackendApplyState("applying");
+        // Enqueue any pending profile edit before saving the backend and restarting.
+        void profileSaver.flush();
+        try {
+            await restartConversionServer(value.backend);
+            setBackendApplyState("applied");
+        } catch (error) {
+            setBackendApplyState("error");
+            toast.error("バックエンドの適用に失敗しました", {
+                description: error instanceof Error ? error.message : String(error),
                 duration: 10000,
             });
         }
@@ -86,11 +98,11 @@ export const Zenzai = () => {
                 {loadState === "error" && <Button variant="outline" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>再試行</Button>}
             </div> : <>
                 <SettingsRow label="Zenzaiを使う" description="AIモデルを使って変換精度を高めます。" htmlFor="zenzai-enable">
-                    <Switch id="zenzai-enable" checked={value.enable} onCheckedChange={(enable) => void handleZenzaiChange(enable)} />
+                    <Switch id="zenzai-enable" checked={value.enable} disabled={isApplyingBackend} onCheckedChange={(enable) => void handleZenzaiChange(enable)} />
                 </SettingsRow>
                 {value.enable && <div className="settings-subgroup">
                     <SettingsRow label="バックエンド" htmlFor="zenzai-backend">
-                        <Select value={value.backend} disabled={capabilityError} onValueChange={(backend) => void handleBackendChange(backend)}>
+                        <Select value={value.backend} disabled={capabilityError || isApplyingBackend} onValueChange={handleBackendChange}>
                             <SelectTrigger id="zenzai-backend"><SelectValue placeholder="バックエンドを選択" /></SelectTrigger>
                             <SelectContent>
                                 <SelectItem value="cpu" disabled={!capability.cpu}>CPU (非推奨){!capability.cpu && " — AVX 対応 CPU が必要"}</SelectItem>
@@ -103,9 +115,17 @@ export const Zenzai = () => {
                     {value.backend === "cpu" && <p className="settings-description px-4 pb-3">
                         CPUバックエンドには AVX 対応 CPU が必要です。未対応の場合は標準変換を使います。
                     </p>}
+                    <SettingsRow label="バックエンドの適用" description="選択したバックエンドを保存し、変換サーバーを再起動します。入力中の文字を確定してから実行してください。">
+                        <Button variant="outline" onClick={() => void applyBackend()} disabled={capabilityError || !canApplyBackend || isApplyingBackend}>
+                            {isApplyingBackend ? "再起動中…" : "保存して適用"}
+                        </Button>
+                    </SettingsRow>
+                    {backendApplyState === "applied" && <p className="settings-description px-4 pb-3" role="status">設定を保存し、変換サーバーを再起動しました。</p>}
+                    {backendApplyState === "error" && <p className="px-4 pb-3 text-xs text-destructive" role="alert">バックエンドを適用できませんでした。もう一度「保存して適用」を押してください。</p>}
                     <SettingsRow label="変換プロファイル" description="名前・専門分野などを変換に反映します。" htmlFor="zenzai-profile">
                         <div className="w-full space-y-2">
                             <Textarea id="zenzai-profile" placeholder="例）山田太郎、数学科の学生。" value={value.profile}
+                                disabled={isApplyingBackend}
                                 aria-invalid={profileSaveState === "error"}
                                 aria-describedby={profileSaveState === "error" ? "zenzai-profile-error" : undefined}
                                 onChange={handleProfileChange} onBlur={() => { void profileSaver.flush(); }} />
@@ -115,7 +135,6 @@ export const Zenzai = () => {
                         </div>
                     </SettingsRow>
                 </div>}
-                {restartRequired && <p className="settings-description p-4" role="status">バックエンドの変更を適用するには、PCを再起動してください。</p>}
             </>}
         </SettingsSection>
     );

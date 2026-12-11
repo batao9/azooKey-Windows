@@ -34,6 +34,9 @@ const enqueueConfigUpdate = createSerialTaskQueue();
 export const getConfigAfterPendingUpdates = async (): Promise<AppConfig> =>
     enqueueConfigUpdate(() => invoke<AppConfig>("get_config"));
 
+export const restartConversionServer = (zenzaiBackend?: string): Promise<void> =>
+    enqueueConfigUpdate(() => invoke<void>("restart_server", { zenzaiBackend }));
+
 export const showConfigStartupNoticeOnce = async () => {
     try {
         const notice = await invoke<ConfigStartupNotice | null>(
