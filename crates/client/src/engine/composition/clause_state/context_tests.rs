@@ -66,6 +66,174 @@ fn state(composition: &mut Composition) -> ClauseActionStateMut<'_> {
     )
 }
 
+const MIXED_RAW: &str = "kyouhagoogledekensaku";
+const MIXED_READING: &str = "きょうはgoogleでけんさく";
+const MIXED_SUFFIX_RAW: &str = "googledekensaku";
+const MIXED_SUFFIX_READING: &str = "googleでけんさく";
+const MIXED_SUFFIX_DISPLAY: &str = "googleで検索";
+
+fn mixed_candidates(text: &str, suffix: &str, reading: &str, count: i32, id: u64) -> Candidates {
+    Candidates {
+        context_epoch: 2,
+        texts: vec![text.into()],
+        sub_texts: vec![suffix.into()],
+        corresponding_count: vec![count],
+        candidate_ids: vec![id],
+        hiragana: reading.into(),
+        ..Candidates::default()
+    }
+}
+
+struct MixedPreparationBackend {
+    raw_input: &'static str,
+    prepared: bool,
+}
+
+impl ClauseActionBackend for MixedPreparationBackend {
+    fn context_epoch(&self) -> u64 {
+        2
+    }
+
+    fn move_cursor(&mut self, offset: i32) -> Result<Candidates> {
+        assert_eq!(offset, 0);
+        assert!(!self.prepared);
+        Ok(mixed_candidates(
+            "今日は",
+            MIXED_SUFFIX_DISPLAY,
+            MIXED_READING,
+            6,
+            21,
+        ))
+    }
+
+    fn shrink_text(&mut self, _: i32) -> Result<Candidates> {
+        panic!("prepared navigation must not shrink again")
+    }
+
+    fn prepare_future_clauses(
+        &mut self,
+        offset: i32,
+        _: &Candidates,
+        candidate_id: u64,
+        leave_at_last: bool,
+    ) -> Result<(Vec<ClauseAdvance>, bool)> {
+        assert!(!self.prepared);
+        assert_eq!((offset, candidate_id), (6, 21));
+        self.prepared = true;
+        if leave_at_last {
+            self.raw_input = MIXED_SUFFIX_RAW;
+        }
+        let shrunk = mixed_candidates(
+            MIXED_SUFFIX_DISPLAY,
+            "",
+            MIXED_SUFFIX_READING,
+            MIXED_SUFFIX_RAW.len() as i32,
+            22,
+        );
+        Ok((
+            vec![ClauseAdvance {
+                navigation: shrunk.clone(),
+                shrunk,
+                raw_input: ClauseAdvanceRawInput::Unverified,
+            }],
+            true,
+        ))
+    }
+}
+
+#[test]
+fn first_mixed_input_arrow_replays_prepared_clauses_with_nonzero_context_epoch() {
+    use crate::engine::composition::CompositionReducer;
+    use crate::engine::{
+        client_action::ClientAction,
+        input_mode::InputMode,
+        user_action::{Navigation, UserAction},
+    };
+
+    for arrow in [Navigation::Right, Navigation::Left] {
+        // Live-conversion state after typing the repro string without Space or Enter.
+        let mut composition = Composition {
+            state: super::super::CompositionState::Composing,
+            preview: "今日はgoogleで検索".into(),
+            raw_input: MIXED_RAW.into(),
+            raw_hiragana: MIXED_READING.into(),
+            corresponding_count: MIXED_RAW.len() as i32,
+            candidates: mixed_candidates(
+                "今日はgoogleで検索",
+                "",
+                MIXED_READING,
+                MIXED_RAW.len() as i32,
+                20,
+            ),
+            ..Composition::default()
+        };
+        let starts_at_last = matches!(arrow, Navigation::Left);
+        let (_, actions) = CompositionReducer::plan_actions_for_user_action(
+            &composition,
+            &UserAction::Navigation(arrow),
+            &InputMode::Kana,
+            false,
+            &shared::AppConfig::default(),
+            false,
+        )
+        .unwrap();
+        let mut backend = MixedPreparationBackend {
+            raw_input: MIXED_RAW,
+            prepared: false,
+        };
+        for action in actions {
+            let mut input = ClauseTransitionInput::default();
+            let command = match action {
+                ClientAction::EnsureClauseNavigationReady {
+                    prepare_future_clauses,
+                } => {
+                    input.prepare_future_clauses = prepare_future_clauses;
+                    ClauseCommand::StartClauseNavigation
+                }
+                ClientAction::MoveClause(direction) => ClauseCommand::MoveBy(direction),
+                other => panic!("unexpected navigation action: {other:?}"),
+            };
+            let effect = ClauseState::transition_with_backend(
+                &mut state(&mut composition),
+                command,
+                input,
+                &mut backend,
+            )
+            .unwrap()
+            .effect;
+            assert!(effect.applied && !effect.server_reset);
+        }
+        assert!(backend.prepared);
+        assert_eq!(composition.raw_input, backend.raw_input);
+        assert_eq!(composition.candidates.context_epoch, 2);
+        if starts_at_last {
+            assert_eq!(composition.raw_input, MIXED_SUFFIX_RAW);
+            assert_eq!(
+                composition.corresponding_count,
+                MIXED_SUFFIX_RAW.len() as i32
+            );
+            assert_eq!(composition.fixed_prefix, "今日は");
+            assert_eq!(composition.preview, "今日はgoogleで検索");
+            assert_eq!(composition.candidates.candidate_ids, [22]);
+            assert!(composition.suffix.is_empty());
+            assert_eq!(composition.clause_snapshots.len(), 1);
+            assert!(composition.future_clause_snapshots.is_empty());
+        } else {
+            assert_eq!(composition.raw_input, MIXED_RAW);
+            assert_eq!(composition.corresponding_count, 6);
+            assert_eq!(composition.preview, "今日は");
+            assert_eq!(composition.suffix, MIXED_SUFFIX_DISPLAY);
+            assert_eq!(composition.candidates.candidate_ids, [21]);
+            assert!(composition.clause_snapshots.is_empty());
+            assert_eq!(composition.future_clause_snapshots.len(), 1);
+            assert_eq!(
+                composition.future_clause_snapshots[0].raw_input,
+                MIXED_SUFFIX_RAW
+            );
+        }
+    }
+}
+
 #[test]
 fn right_context_change_then_left_navigation_refreshes_rankings_without_changing_input_or_boundaries(
 ) {
