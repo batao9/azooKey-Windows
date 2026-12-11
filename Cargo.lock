@@ -313,9 +313,9 @@ dependencies = [
 name = "azookey-server"
 version = "0.1.0"
 dependencies = [
- "async-stream",
  "futures-core",
  "hyper-util",
+ "ipc-transport",
  "serde_json",
  "shared",
  "tempfile",
@@ -334,6 +334,7 @@ dependencies = [
  "chrono",
  "embed-resource 3.0.1",
  "hyper-util",
+ "ipc-transport",
  "macros",
  "serde",
  "serde_json",
@@ -1192,6 +1193,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hyper-util",
+ "ipc-transport",
  "reqwest",
  "semver",
  "serde",
@@ -2005,6 +2007,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc150e5ce2330295b8616ce0e3f53250e53af31759a9dbedad1621ba29151847"
 dependencies = [
  "cfb",
+]
+
+[[package]]
+name = "ipc-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "futures-core",
+ "shared",
+ "tokio",
+ "tonic",
+ "windows",
 ]
 
 [[package]]
@@ -4880,7 +4895,7 @@ name = "ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "azookey-server",
+ "ipc-transport",
  "serde",
  "serde_json",
  "shared",

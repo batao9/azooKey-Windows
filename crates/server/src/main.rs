@@ -3447,8 +3447,7 @@ mod path_tests {
             azookey_service_server::AzookeyService, ClearTextRequest, SetContextRequest,
             StartReconversionRequest,
         };
-        use std::{os::windows::io::IntoRawHandle, sync::Arc};
-        use tokio::net::windows::named_pipe::NamedPipeClient;
+        use std::sync::Arc;
         use tonic::{transport::server::Connected, Code, Request};
 
         fn request<T>(body: T, client: &Arc<PipeClient>) -> Request<T> {
@@ -3463,16 +3462,12 @@ mod path_tests {
             super::next_request_id()
         );
         let mut incoming = Box::pin(TonicNamedPipeServer::new(&path).unwrap());
-        let first_handle = shared::open_named_pipe_client_handle(&path).unwrap();
-        let _first_pipe =
-            unsafe { NamedPipeClient::from_raw_handle(first_handle.into_raw_handle()) }.unwrap();
+        let _first_pipe = ipc_transport::open_named_pipe_client(&path).unwrap();
         let first_transport = std::future::poll_fn(|cx| incoming.as_mut().poll_next(cx))
             .await
             .unwrap()
             .unwrap();
-        let second_handle = shared::open_named_pipe_client_handle(&path).unwrap();
-        let _second_pipe =
-            unsafe { NamedPipeClient::from_raw_handle(second_handle.into_raw_handle()) }.unwrap();
+        let _second_pipe = ipc_transport::open_named_pipe_client(&path).unwrap();
         let second_transport = std::future::poll_fn(|cx| incoming.as_mut().poll_next(cx))
             .await
             .unwrap()

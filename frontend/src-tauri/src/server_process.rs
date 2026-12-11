@@ -1,25 +1,17 @@
 use anyhow::{Context as _, Result};
-use shared::{launcher_pipe_path, AppConfig};
+use shared::AppConfig;
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
-    time,
+    time::Duration,
 };
 use windows::{
     core::PWSTR,
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE,
-            WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::{GetTokenInformation, TokenSessionId, TOKEN_QUERY},
         System::{
             Diagnostics::ToolHelp::{
@@ -36,16 +28,12 @@ use windows::{
 };
 
 const SERVER_EXE_NAME: &str = "azookey-server.exe";
-const LAUNCHER_RESTART_COMMAND: &[u8] = b"restart-server\n";
-const LAUNCHER_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-const LAUNCHER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-const LAUNCHER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_SYNCHRONIZE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);
 const SERVER_EXIT_TIMEOUT_MS: u32 = 5_000;
 const WATCHDOG_RESTART_WAIT: Duration = Duration::from_millis(2_500);
 
 pub fn restart_server(config: &AppConfig) -> Result<()> {
-    if request_launcher_restart()? {
+    if ipc_transport::try_request_launcher_server_restart()? {
         return Ok(());
     }
 
@@ -71,75 +59,6 @@ fn restart_server_direct(config: &AppConfig) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn request_launcher_restart() -> Result<bool> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async {
-        let Some(mut client) = open_launcher_pipe().await? else {
-            return Ok(false);
-        };
-
-        client
-            .write_all(LAUNCHER_RESTART_COMMAND)
-            .await
-            .context("Failed to write launcher restart request")?;
-        client
-            .flush()
-            .await
-            .context("Failed to flush launcher restart request")?;
-
-        let mut response = [0u8; 512];
-        let size = time::timeout(LAUNCHER_RESPONSE_TIMEOUT, client.read(&mut response))
-            .await
-            .context("Timed out waiting for launcher restart response")?
-            .context("Failed to read launcher restart response")?;
-        parse_launcher_response(&response[..size])?;
-
-        Ok(true)
-    })
-}
-
-async fn open_launcher_pipe() -> Result<Option<NamedPipeClient>> {
-    let pipe_path = launcher_pipe_path()?;
-    let started_at = Instant::now();
-
-    loop {
-        match ClientOptions::new().open(pipe_path) {
-            Ok(client) => return Ok(Some(client)),
-            Err(error) if launcher_pipe_missing(error.raw_os_error()) => return Ok(None),
-            Err(error)
-                if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32)
-                    && started_at.elapsed() < LAUNCHER_CONNECT_TIMEOUT =>
-            {
-                time::sleep(LAUNCHER_RETRY_INTERVAL).await;
-            }
-            Err(error) => {
-                return Err(error).context("Failed to connect launcher restart pipe");
-            }
-        }
-    }
-}
-
-fn launcher_pipe_missing(raw_os_error: Option<i32>) -> bool {
-    raw_os_error == Some(ERROR_FILE_NOT_FOUND.0 as i32)
-        || raw_os_error == Some(ERROR_PATH_NOT_FOUND.0 as i32)
-}
-
-fn parse_launcher_response(bytes: &[u8]) -> Result<()> {
-    let response = std::str::from_utf8(bytes)
-        .context("Launcher restart response is not UTF-8")?
-        .trim();
-
-    if response == "ok" {
-        return Ok(());
-    }
-
-    if let Some(message) = response.strip_prefix("error:") {
-        anyhow::bail!("Launcher failed to restart server: {}", message.trim());
-    }
-
-    anyhow::bail!("Unexpected launcher restart response: {response}");
 }
 
 fn resolve_server_path() -> Result<PathBuf> {
@@ -314,7 +233,8 @@ impl Drop for HandleGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_path, parse_launcher_response, wide_null_terminated_to_string};
+    use super::{normalize_path, wide_null_terminated_to_string};
+    use ipc_transport::parse_launcher_response;
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt as _, path::Path};
 
     #[test]
