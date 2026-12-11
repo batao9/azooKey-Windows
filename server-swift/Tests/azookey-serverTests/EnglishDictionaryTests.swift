@@ -319,6 +319,42 @@ func englishDictionaryMissingResourceFailsWithoutCrash() {
     }
 }
 
+@Test func zenzaiBackendIsReadAtStartupButNotOnSettingsReload() async throws {
+    try await MainActor.run {
+        try withDictionarySettingsServer {
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let settings = root.appending(path: "settings.json")
+
+            func writeSettings(backend: String, learning: String) throws {
+                let json = """
+                {"zenzai":{"enable":false,"backend":"\(backend)"},"learning":{"mode":"\(learning)"},
+                 "general":{"english_dictionary":false,"katakana_english_dictionary":false}}
+                """
+                try Data(json.utf8).write(to: settings)
+            }
+
+            try writeSettings(backend: "cpu", learning: "disabled")
+            try #require(applyLoadedConfig(at: settings, startingUp: true))
+            #expect(config["backend"] as? String == "cpu")
+            composingText.insertAtCursorPosition("あ", inputStyle: .direct)
+            let preedit = composingText
+
+            // The frontend saved the requested backend, but the old process is
+            // still alive. Other settings can be reloaded without switching it.
+            try writeSettings(backend: "vulkan", learning: "read_only")
+            try #require(applyLoadedConfig(at: settings, startingUp: false))
+            #expect(config["backend"] as? String == "cpu")
+            #expect(currentLearningType == .onlyOutput)
+            #expect(composingText == preedit)
+
+            try #require(applyLoadedConfig(at: settings, startingUp: true))
+            #expect(config["backend"] as? String == "vulkan")
+        }
+    }
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_TEST_MODEL"] != nil))
 func englishDictionarySettingsPrepareZenzaiBeforeTheNextInput() async throws {
     let path = try #require(ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_TEST_MODEL"])

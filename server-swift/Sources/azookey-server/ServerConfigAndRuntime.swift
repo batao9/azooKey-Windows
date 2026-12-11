@@ -447,7 +447,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
 @_silgen_name("LoadConfig")
 @MainActor public func load_config() {
-    serverState.lastConfigApplySucceeded = applyLoadedConfig()
+    serverState.lastConfigApplySucceeded = applyLoadedConfig(at: settingsPath(), startingUp: false)
 }
 
 
@@ -456,9 +456,8 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     dictionaryModelPreparationInFlight ? 2 : (serverState.lastConfigApplySucceeded ? 1 : 0)
 }
 
-@MainActor private func applyLoadedConfig() -> Bool {
+@MainActor func applyLoadedConfig(at loadedSettingsPath: URL, startingUp: Bool) -> Bool {
     invalidateCachedEnvironment()
-    let loadedSettingsPath = settingsPath()
     var loadedSettings: AppSettings?
     var settingsLoadError: Error?
     do {
@@ -502,7 +501,11 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
     serverState.config["enable"] = false
     serverState.config["profile"] = ""
-    serverState.config["backend"] = "cpu"
+    // The launcher binds the runtime DLL directory for this process. Ordinary
+    // settings reloads must not switch it, including after a failed restart.
+    if startingUp {
+        serverState.config["backend"] = loadedSettings?.zenzai?.backend ?? "cpu"
+    }
     // The explicit v3.2 asset may coexist with legacy zenz.gguf. Resolve only
     // on config reload; no filesystem access is added to the key path. Legacy
     // assets never receive the v3.2-only right-context tag.
@@ -525,10 +528,6 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
             if let profileValue = zenzai.profile {
                 serverState.config["profile"] = profileValue
-            }
-
-            if let backendValue = zenzai.backend {
-                serverState.config["backend"] = backendValue
             }
         }
 
@@ -666,7 +665,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     ensureConverterRuntimeDirectory()
     clearLearningCandidateCache()
 
-    load_config()
+    serverState.lastConfigApplySucceeded = applyLoadedConfig(at: settingsPath(), startingUp: true)
     guard serverState.lastConfigApplySucceeded else {
         serverLog("ERROR", "Initialize: dictionary/config preparation failed; engine is not ready")
         return
