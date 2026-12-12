@@ -623,3 +623,34 @@ func englishDictionaryPerformance() async throws {
         #expect(checksum > 0)
     }
 }
+
+@Test func userDictionaryLastEntrySurvivesReloadAndStartup() async throws {
+    try await MainActor.run {
+        try withDictionarySettingsServer {
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let settings = root.appending(path: "settings.json")
+            for count in [50, 1000] {
+                var entries = (1..<count).map { ["reading": "よみ\($0)", "word": "登録語\($0)"] }
+                let marker = "辞書末尾\(count)"
+                entries.append(["reading": "じしょまつび", "word": marker])
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "learning": ["mode": "disabled"], "user_dictionary": ["entries": entries]
+                ] as [String: Any])
+                try data.write(to: settings)
+                for startup in [false, true] {
+                    let start = Date()
+                    try #require(applyLoadedConfig(at: settings, startingUp: startup))
+                    let loaded = Date()
+                    converter.stopComposition()
+                    var text = ComposingText()
+                    text.insertAtCursorPosition("ジショマツビ", inputStyle: .direct)
+                    let results = converter.requestCandidates(text, options: englishOptions()).mainResults
+                    print("USER_DICTIONARY count=\(count) startup=\(startup) load_ms=\(loaded.timeIntervalSince(start)*1000) conversion_ms=\(Date().timeIntervalSince(loaded)*1000)")
+                    #expect(results.contains { $0.text == marker })
+                }
+            }
+        }
+    }
+}

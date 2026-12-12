@@ -10,3 +10,12 @@ export declare const isDictionaryDirty: (
     draft: DictionaryEntry[],
     persisted: DictionaryEntry[] | null,
 ) => boolean;
+export declare function matchingRows(entries: DictionaryEntry[], query: string): number[];
+export declare function previewImport(bytes: Uint8Array, draft: DictionaryEntry[], csv: boolean): {
+    additions: DictionaryEntry[];
+    duplicates: number;
+    invalid: number;
+    overflow: number;
+    examples: number[];
+};
+export declare function exportDictionary(entries: DictionaryEntry[], microsoft: boolean): Uint8Array<ArrayBuffer>;

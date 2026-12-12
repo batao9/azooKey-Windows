@@ -565,7 +565,8 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
             }
             seen.insert(key)
 
-            let priorityAdjustedValue = PValue(-5 - Float(priorityRank) * 0.01)
+            // Preserve the original 50 scores without penalizing the tail of imported dictionaries.
+            let priorityAdjustedValue = PValue(-5 - Float(min(priorityRank, 49)) * 0.01)
             dynamicUserDictionary.append(
                 DicdataElement(
                     word: word,
