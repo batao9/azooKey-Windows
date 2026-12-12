@@ -632,7 +632,10 @@ func englishDictionaryPerformance() async throws {
             defer { try? FileManager.default.removeItem(at: root) }
             let settings = root.appending(path: "settings.json")
             for count in [50, 1000] {
-                var entries = (1..<count).map { ["reading": "よみ\($0)", "word": "登録語\($0)"] }
+                var entries = (1..<(count - 6)).map { ["reading": "よみ\($0)", "word": "登録語\($0)"] }
+                let longReading = String(repeating: "あ", count: 21)
+                let words = (1...6).map { "同音語\($0)" }
+                entries += words.map { ["reading": longReading, "word": $0] }
                 let marker = "辞書末尾\(count)"
                 entries.append(["reading": "じしょまつび", "word": marker])
                 let data = try JSONSerialization.data(withJSONObject: [
@@ -647,9 +650,20 @@ func englishDictionaryPerformance() async throws {
                     converter.stopComposition()
                     var text = ComposingText()
                     text.insertAtCursorPosition("ジショマツビ", inputStyle: .direct)
-                    let results = converter.requestCandidates(text, options: englishOptions()).mainResults
+                    let results = requestCandidatesWithOptionalNormalNBestSupplement(
+                        inputData: text, options: englishOptions(), useZenzai: false
+                    ).primary.mainResults
                     print("USER_DICTIONARY count=\(count) startup=\(startup) load_ms=\(loaded.timeIntervalSince(start)*1000) conversion_ms=\(Date().timeIntervalSince(loaded)*1000)")
                     #expect(results.filter { $0.text == marker }.count == 1, "Candidates: \(results.map(\.text))")
+                    converter.stopComposition()
+                    var longText = ComposingText()
+                    longText.insertAtCursorPosition(longReading, inputStyle: .direct)
+                    let all = requestCandidatesWithOptionalNormalNBestSupplement(
+                        inputData: longText, options: englishOptions(), useZenzai: false
+                    ).primary.mainResults.map(\.text)
+                    for word in words {
+                        #expect(all.filter { $0 == word }.count == 1)
+                    }
                 }
             }
         }

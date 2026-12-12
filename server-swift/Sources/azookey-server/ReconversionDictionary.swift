@@ -10,6 +10,7 @@ struct ReconversionDictionary {
     private static let magic = Array("AZR2".utf8)
     private var data = Data()
     private(set) var recordCount = 0
+    private(set) var userWordsByReading: [String: [DicdataElement]] = [:]
     private var userEntries: [String: [ReconversionDictionaryEntry]] = [:]
 
     mutating func load(from dictionaryURL: URL) throws {
@@ -33,6 +34,7 @@ struct ReconversionDictionary {
     }
 
     mutating func replaceUserEntries(_ dictionaryEntries: [DicdataElement]) {
+        userWordsByReading = Dictionary(grouping: dictionaryEntries, by: \.ruby)
         userEntries = Dictionary(grouping: dictionaryEntries, by: \.word).mapValues { entries in
             Dictionary(
                 entries.map {

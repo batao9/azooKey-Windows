@@ -624,8 +624,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
         warmupOptions: serverState.bundledDictionaryConfigurationInitialized && currentEffectiveZenzaiEnabled && previousModelReady && !backendChanged
             ? getOptions(zenzaiEnabled: true, requestRichCandidates: serverRuntimeRequestRichCandidates) : nil,
         prepareAsynchronously: serverState.bundledDictionaryConfigurationInitialized && !backendChanged)
-    // Exact lookups also cover long readings pruned by the static dictionary's prefix search.
-    serverState.converter.importDynamicUserDictionary(conversionDictionary, shortcuts: dynamicUserDictionary)
+    serverState.converter.importDynamicUserDictionary(conversionDictionary)
     serverState.reconversionDictionary.replaceUserEntries(dynamicUserDictionary)
     prepareMixedInputConversion(reset: previousMixedInput != ((serverState.config["experimentalMixedInput"] as? Bool) ?? false)
         || previousUsedCustomRomajiTable != currentUsedCustomRomajiTable)

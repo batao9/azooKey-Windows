@@ -46,7 +46,7 @@ private final class DictionaryResources: @unchecked Sendable {
         try reverse.load(from: directory)
         reverse.replaceUserEntries(userEntries)
         let main = KanaKanjiConverter(dictionaryURL: directory, preloadDictionary: preload)
-        main.importDynamicUserDictionary(conversionEntries, shortcuts: userEntries)
+        main.importDynamicUserDictionary(conversionEntries)
         self.mode = mode
         self.directory = directory
         self.reverse = reverse
@@ -70,7 +70,7 @@ private final class DictionaryResources: @unchecked Sendable {
     }
 
     func configureOverlays(userEntries: [DicdataElement], conversionEntries: [DicdataElement]) {
-        main.importDynamicUserDictionary(conversionEntries, shortcuts: userEntries)
+        main.importDynamicUserDictionary(conversionEntries)
         reverse.replaceUserEntries(userEntries)
         prepareNormalizer()
     }
