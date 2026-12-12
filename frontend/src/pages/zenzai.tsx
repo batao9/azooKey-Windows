@@ -6,7 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsRow, SettingsSection } from "@/components/settings-section";
-import { getConfigAfterPendingUpdates, restartConversionServer, saveConfigWithToast } from "@/lib/config";
+import { UnsavedChangesGuard } from "@/components/unsaved-changes-guard";
+import { getZenzaiSettingsAfterPendingUpdates, restartConversionServer, saveConfigWithToast } from "@/lib/config";
 import type { AppConfig } from "@/lib/config-schema";
 import { createDebouncedSaver, type ConfigSaveState } from "@/lib/config-save-controller.js";
 
@@ -14,15 +15,20 @@ const PROFILE_SAVE_DELAY_MS = 500;
 
 export const Zenzai = () => {
     const [value, setValue] = useState({ enable: false, profile: "", backend: "" });
+    const [savedBackend, setSavedBackend] = useState("");
+    const [backendRestartPending, setBackendRestartPending] = useState(false);
     const [capability, setCapability] = useState({ cpu: false, cuda: false, vulkan: false });
     const [capabilityError, setCapabilityError] = useState(false);
     const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
     const [loadAttempt, setLoadAttempt] = useState(0);
     const [backendApplyState, setBackendApplyState] = useState<"idle" | "applying" | "applied" | "error">("idle");
     const isApplyingBackend = backendApplyState === "applying";
-    const canApplyBackend = (value.backend === "cpu" && capability.cpu)
+    const backendDirty = loadState === "ready" && value.backend !== savedBackend;
+    const isBackendSupported = (value.backend === "cpu" && capability.cpu)
         || (value.backend === "cuda" && capability.cuda)
         || (value.backend === "vulkan" && capability.vulkan);
+    const canApplyBackend = !isApplyingBackend && !capabilityError && isBackendSupported
+        && (backendDirty || backendRestartPending);
     const [profileSaveState, setProfileSaveState] = useState<ConfigSaveState>("saved");
     const profileEdited = useRef(false);
     const profileSaver = useMemo(() => createDebouncedSaver<string, AppConfig | null>({
@@ -35,7 +41,7 @@ export const Zenzai = () => {
         let cancelled = false;
         profileSaver.resume();
         setLoadState("loading");
-        getConfigAfterPendingUpdates().then((data) => {
+        getZenzaiSettingsAfterPendingUpdates().then((data) => {
             if (cancelled) return;
             const zenzai = data.zenzai;
             if (!zenzai || typeof zenzai.enable !== "boolean" || typeof zenzai.profile !== "string" || typeof zenzai.backend !== "string") {
@@ -46,6 +52,8 @@ export const Zenzai = () => {
                 profile: profileEdited.current ? previous.profile : zenzai.profile,
                 backend: zenzai.backend,
             }));
+            setSavedBackend(zenzai.backend);
+            setBackendRestartPending(data.backend_restart_pending);
             setLoadState("ready");
         }).catch(() => { if (!cancelled) setLoadState("error"); });
         setCapabilityError(false);
@@ -73,14 +81,23 @@ export const Zenzai = () => {
         setBackendApplyState("idle");
     };
     const applyBackend = async () => {
-        if (isApplyingBackend || capabilityError || !canApplyBackend) return;
+        if (!canApplyBackend) return;
         setBackendApplyState("applying");
         // Enqueue any pending profile edit before saving the backend and restarting.
         void profileSaver.flush();
         try {
-            await restartConversionServer(value.backend);
-            setBackendApplyState("applied");
+            const restarted = await restartConversionServer(value.backend);
+            setSavedBackend(value.backend);
+            setBackendRestartPending(false);
+            setBackendApplyState(restarted ? "applied" : "idle");
         } catch (error) {
+            // Saving and restarting are separate operations. A failed restart can
+            // leave a saved value that should remain retryable after navigation.
+            const saved = await getZenzaiSettingsAfterPendingUpdates().catch(() => null);
+            if (saved) {
+                setSavedBackend(saved.zenzai.backend);
+                setBackendRestartPending(saved.backend_restart_pending);
+            }
             setBackendApplyState("error");
             toast.error("バックエンドの適用に失敗しました", {
                 description: error instanceof Error ? error.message : String(error),
@@ -91,6 +108,7 @@ export const Zenzai = () => {
 
     return (
         <SettingsSection title="Zenzai">
+            <UnsavedChangesGuard dirty={backendDirty && !isApplyingBackend} />
             {loadState !== "ready" ? <div className="p-4 space-y-2" role="status">
                 <p className={loadState === "error" ? "text-sm text-destructive" : "settings-description"}>
                     {loadState === "error" ? "Zenzaiの設定を読み込めませんでした。" : "設定を読み込んでいます…"}
@@ -116,12 +134,13 @@ export const Zenzai = () => {
                         CPUバックエンドには AVX 対応 CPU が必要です。未対応の場合は標準変換を使います。
                     </p>}
                     <SettingsRow label="バックエンドの適用" description="選択したバックエンドを保存し、変換サーバーを再起動します。入力中の文字を確定してから実行してください。">
-                        <Button variant="outline" onClick={() => void applyBackend()} disabled={capabilityError || !canApplyBackend || isApplyingBackend}>
-                            {isApplyingBackend ? "再起動中…" : "保存して適用"}
+                        <Button variant="outline" onClick={() => void applyBackend()} disabled={!canApplyBackend}>
+                            {isApplyingBackend ? "再起動中…" : backendRestartPending && !backendDirty ? "適用を再試行" : "保存して適用"}
                         </Button>
                     </SettingsRow>
                     {backendApplyState === "applied" && <p className="settings-description px-4 pb-3" role="status">設定を保存し、変換サーバーを再起動しました。</p>}
-                    {backendApplyState === "error" && <p className="px-4 pb-3 text-xs text-destructive" role="alert">バックエンドを適用できませんでした。もう一度「保存して適用」を押してください。</p>}
+                    {backendRestartPending && !backendDirty && !isApplyingBackend && <p className="px-4 pb-3 text-xs text-destructive" role="alert">設定は保存しましたが、変換サーバーへの適用を確認できませんでした。もう一度「適用を再試行」を押してください。</p>}
+                    {backendApplyState === "error" && (!backendRestartPending || backendDirty) && <p className="px-4 pb-3 text-xs text-destructive" role="alert">バックエンドを適用できませんでした。もう一度「保存して適用」を押してください。</p>}
                     <SettingsRow label="変換プロファイル" description="名前・専門分野などを変換に反映します。" htmlFor="zenzai-profile">
                         <div className="w-full space-y-2">
                             <Textarea id="zenzai-profile" placeholder="例）山田太郎、数学科の学生。" value={value.profile}
