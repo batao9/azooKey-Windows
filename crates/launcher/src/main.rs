@@ -15,23 +15,10 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use anyhow::Context as _;
+use ipc_transport::security::{current_logon_sid_string, pipe_security_descriptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows::{
-    core::{PCWSTR, PWSTR},
-    Win32::{
-        Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL},
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION,
-            },
-            GetTokenInformation, TokenLogonSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-            TOKEN_GROUPS, TOKEN_QUERY,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    },
-};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 
 const SERVER_RESTART_DELAY: Duration = Duration::from_secs(1);
 const SERVER_RESTART_WINDOW: Duration = Duration::from_secs(60);
@@ -474,89 +461,18 @@ async fn run_launcher_command_listener(
     }
 }
 
-fn create_launcher_pipe_security_descriptor() -> anyhow::Result<PSECURITY_DESCRIPTOR> {
-    let logon_sid = current_logon_sid_string()?;
-    let sddl = launcher_pipe_sddl(&logon_sid);
-    let sddl_wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let mut security_descriptor = PSECURITY_DESCRIPTOR::default();
-
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION,
-            &mut security_descriptor,
-            None,
-        )
-        .context("Failed to create launcher pipe security descriptor")?;
-    }
-
-    Ok(security_descriptor)
-}
-
 fn launcher_pipe_sddl(logon_sid: &str) -> String {
     format!("D:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GRGW;;;{logon_sid})S:(ML;;NW;;;ME)")
-}
-
-fn current_logon_sid_string() -> anyhow::Result<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-            .context("Failed to open current process token")?;
-
-        let result = logon_sid_string_from_token(token);
-        let _ = CloseHandle(token);
-        result
-    }
-}
-
-fn logon_sid_string_from_token(token: HANDLE) -> anyhow::Result<String> {
-    unsafe {
-        let mut token_info_length = 0;
-        let _ = GetTokenInformation(token, TokenLogonSid, None, 0, &mut token_info_length);
-        anyhow::ensure!(
-            token_info_length >= size_of::<TOKEN_GROUPS>() as u32,
-            "Failed to get current logon SID buffer size"
-        );
-
-        // TOKEN_GROUPS contains pointers; use the same aligned buffer and
-        // fail-closed single-logon-SID check as the server.
-        let word_count = (token_info_length as usize).div_ceil(size_of::<usize>());
-        let mut token_info = vec![0usize; word_count];
-        GetTokenInformation(
-            token,
-            TokenLogonSid,
-            Some(token_info.as_mut_ptr().cast()),
-            token_info_length,
-            &mut token_info_length,
-        )
-        .context("Failed to get current logon SID")?;
-
-        let token_groups = &*(token_info.as_ptr() as *const TOKEN_GROUPS);
-        anyhow::ensure!(
-            token_groups.GroupCount == 1,
-            "Expected one logon SID, got {}",
-            token_groups.GroupCount
-        );
-        let mut sid_string = PWSTR::null();
-        ConvertSidToStringSidW(token_groups.Groups[0].Sid, &mut sid_string)
-            .context("Failed to convert current logon SID to string")?;
-
-        let result = sid_string
-            .to_string()
-            .context("Failed to decode current logon SID string");
-        let _ = LocalFree(HLOCAL(sid_string.as_ptr().cast()));
-        result
-    }
 }
 
 fn create_launcher_command_pipe(
     path: &str,
     first_pipe_instance: bool,
 ) -> anyhow::Result<NamedPipeServer> {
-    let descriptor = create_launcher_pipe_security_descriptor()?;
+    let descriptor = pipe_security_descriptor(&launcher_pipe_sddl(&current_logon_sid_string()?))?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
+        lpSecurityDescriptor: descriptor.as_ptr(),
         bInheritHandle: false.into(),
     };
     let result = unsafe {
@@ -564,9 +480,6 @@ fn create_launcher_command_pipe(
             .first_pipe_instance(first_pipe_instance)
             .create_with_security_attributes_raw(path, addr_of_mut!(attributes) as *mut c_void)
     };
-    unsafe {
-        let _ = LocalFree(HLOCAL(descriptor.0));
-    }
     result.context("Failed to create launcher command pipe")
 }
 

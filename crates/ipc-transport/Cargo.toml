@@ -5,7 +5,8 @@ edition = "2021"
 
 [features]
 default = []
-server = ["dep:async-stream", "dep:futures-core", "tokio/macros"]
+pipe-security = []
+server = ["pipe-security", "dep:async-stream", "dep:futures-core", "tokio/macros"]
 test-util = []
 
 [dependencies]

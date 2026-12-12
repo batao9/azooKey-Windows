@@ -1,5 +1,7 @@
 pub mod client;
 pub mod identity;
+#[cfg(all(windows, feature = "pipe-security"))]
+pub mod security;
 #[cfg(all(windows, feature = "server"))]
 pub mod server;
 
