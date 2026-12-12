@@ -197,10 +197,6 @@ enum RomajiInputStyleSelection: Equatable {
     case custom
 }
 
-private func normalizeReading(_ reading: String) -> String {
-    reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
-}
-
 func resolveRomajiInputStyleSelection(
     rows: [RomajiTableRow]?
 ) -> RomajiInputStyleSelection {
@@ -558,14 +554,15 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
                 continue
             }
 
-            let normalizedReading = normalizeReading(reading)
+            let normalizedReading = hiraganaToKatakana(reading.precomposedStringWithCanonicalMapping)
             let key = normalizedReading + "\u{0}" + word
             if seen.contains(key) {
                 continue
             }
             seen.insert(key)
 
-            let priorityAdjustedValue = PValue(-5 - Float(priorityRank) * 0.01)
+            // Preserve the original 50 scores without penalizing the tail of imported dictionaries.
+            let priorityAdjustedValue = PValue(-5 - Float(min(priorityRank, 49)) * 0.01)
             dynamicUserDictionary.append(
                 DicdataElement(
                     word: word,

@@ -623,3 +623,57 @@ func englishDictionaryPerformance() async throws {
         #expect(checksum > 0)
     }
 }
+
+@Test func userDictionaryLastEntrySurvivesReloadAndStartup() async throws {
+    try await MainActor.run {
+        try withDictionarySettingsServer {
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let settings = root.appending(path: "settings.json")
+            for count in [50, 1000] {
+                var entries = (1..<(count - 6)).map { ["reading": "よみ\($0)", "word": "登録語\($0)"] }
+                let longReading = String(repeating: "あ", count: 21)
+                let words = (1...6).map { "同音語\($0)" }
+                entries += words.map { ["reading": longReading, "word": $0] }
+                let marker = "辞書末尾\(count)"
+                entries.append(["reading": "じしょまつび", "word": marker])
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "learning": ["mode": "disabled"], "user_dictionary": ["entries": entries]
+                ] as [String: Any])
+                try data.write(to: settings)
+                for startup in [false, true] {
+                    let start = Date()
+                    try #require(applyLoadedConfig(at: settings, startingUp: startup))
+                    let loaded = Date()
+                    #expect(reconversionDictionary.inferReadings(for: marker).contains("ジショマツビ"))
+                    converter.stopComposition()
+                    var text = ComposingText()
+                    text.insertAtCursorPosition("ジショマツビ", inputStyle: .direct)
+                    let results = requestCandidatesWithOptionalNormalNBestSupplement(
+                        inputData: text, options: englishOptions(), useZenzai: false
+                    ).primary.mainResults
+                    print("USER_DICTIONARY count=\(count) startup=\(startup) load_ms=\(loaded.timeIntervalSince(start)*1000) conversion_ms=\(Date().timeIntervalSince(loaded)*1000)")
+                    #expect(results.filter { $0.text == marker }.count == 1, "Candidates: \(results.map(\.text))")
+                    converter.stopComposition()
+                    var longText = ComposingText()
+                    longText.insertAtCursorPosition(longReading, inputStyle: .direct)
+                    let all = requestCandidatesWithOptionalNormalNBestSupplement(
+                        inputData: longText, options: englishOptions(), useZenzai: false
+                    ).primary.mainResults.map(\.text)
+                    for word in words {
+                        #expect(all.filter { $0 == word }.count == 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Test func missingHomophonePreservesRankedUserWord() {
+    let first = DicdataElement(word: "優先語", ruby: "ヨミ", cid: 1288, mid: 501, value: -5)
+    let other = DicdataElement(word: "追加語", ruby: "ヨミ", cid: 1288, mid: 501, value: -6)
+    var ranked = [Candidate(text: first.word, value: -5, composingCount: .surfaceCount(2), lastMid: first.mid, data: [first])]
+    supplementExactUserWords(&ranked, entries: [first, other], count: 2)
+    #expect(ranked.map(\.text) == [first.word, other.word])
+}

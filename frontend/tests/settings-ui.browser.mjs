@@ -2,7 +2,7 @@
 // No production dependency is needed. Tauri commands are mocked for browser regression checks.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createServer } from "vite";
@@ -419,6 +419,46 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await emitClose();
         await page.getByRole("button", { name: "破棄して閉じる", exact: true }).click();
         assert.equal(await page.evaluate(() => window.settingsTest.destroys), 2);
+        await page.reload();
+        await page.getByLabel("1 行目の読み", { exact: true }).fill("みほぞん");
+        const search = page.locator('input[type="search"]');
+        await search.fill("単語12");
+        const filtered = page.getByRole("textbox", { name: "13 行目の単語", exact: true });
+        await filtered.fill("編集後");
+        assert.equal(await filtered.inputValue(), "編集後");
+        await search.fill("よみ13");
+        await page.getByRole("button", { name: "14 行目を削除", exact: true }).click();
+        await search.fill("");
+        assert.equal(await page.getByLabel("14 行目の単語", { exact: true }).inputValue(), "単語14");
+        const file = {
+            name: "import.tsv", mimeType: "text/plain",
+            buffer: Buffer.from(Array.from({ length: 980 }, (_, i) => `ついか${i}\t追加${i}`).join("\n")),
+        };
+        const fileInput = page.locator('input[type="file"]');
+        await fileInput.setInputFiles(file);
+        await page.getByRole("button", { name: "キャンセル", exact: true }).click();
+        assert.equal(await filtered.inputValue(), "編集後");
+        assert.equal(await page.getByLabel("1 行目の読み", { exact: true }).inputValue(), "みほぞん");
+        await fileInput.setInputFiles(file);
+        await page.getByText(/上限超過 4 件/).waitFor();
+        await screenshot("dictionary-import");
+        const importStart = performance.now();
+        await page.getByRole("button", { name: "976 件を追加" }).click();
+        await page.getByText("1000/1000").waitFor();
+        await page.getByRole("button", { name: "次へ", exact: true }).click();
+        await page.getByLabel("51 行目の単語", { exact: true }).waitFor();
+        await search.fill("ついか975");
+        await page.getByLabel("1000 行目の単語", { exact: true }).waitFor();
+        console.log("Dictionary import, page change and search at 1,000 entries (ms)", performance.now() - importStart);
+        await page.getByRole("button", { name: "保存", exact: true }).click();
+        await page.getByText("ユーザ辞書を保存しました", { exact: true }).waitFor();
+        await page.getByRole("button", { name: "エクスポート" }).click();
+        const download = page.waitForEvent("download");
+        await page.getByRole("button", { name: "Google 日本語入力" }).click();
+        const exported = await readFile(await (await download).path(), "utf8");
+        assert.equal(exported.trimEnd().split("\n").length, 1000);
+        assert.ok(exported.includes("よみ12\t編集後") && exported.includes("ついか975\t追加975"));
+        assert.ok(!exported.includes("よみ13\t単語13"));
         assert.deepEqual(runtimeErrors, []);
     } finally {
         await browser.close();

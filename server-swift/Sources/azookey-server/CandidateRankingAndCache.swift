@@ -604,7 +604,7 @@ func hiraganaToKatakana(_ text: String) -> String {
 
     for scalar in text.unicodeScalars {
         let value = scalar.value
-        if (0x3041...0x3096).contains(value), let converted = UnicodeScalar(value + 0x60) {
+        if (0x3041...0x3096).contains(value) || (0x309D...0x309E).contains(value), let converted = UnicodeScalar(value + 0x60) {
             scalars.append(converted)
         } else {
             scalars.append(scalar)
@@ -843,13 +843,34 @@ func cursorPrefixBoundaryFirstClauseResults(
     options: ConvertRequestOptions,
     useZenzai: Bool
 ) -> HybridConversionResult {
-    if useZenzai {
-        return serverState.converter.requestCandidatesWithNormalNBestSupplement(inputData, options: options)
+    var result = useZenzai
+        ? serverState.converter.requestCandidatesWithNormalNBestSupplement(inputData, options: options)
+        : HybridConversionResult(primary: serverState.converter.requestCandidates(inputData, options: options))
+    // Static prefix pruning can miss long readings. Preserve regular candidates and their learning metadata.
+    guard !serverState.reconversionDictionary.userWordsByReading.isEmpty,
+          let entries = serverState.reconversionDictionary.userWordsByReading[hiraganaToKatakana(inputData.convertTarget)] else {
+        return result
     }
-    return HybridConversionResult(
-        primary: serverState.converter.requestCandidates(inputData, options: options),
-        normalNBestSupplement: nil
-    )
+    supplementExactUserWords(&result.primary.mainResults, entries: entries, count: inputData.convertTarget.count)
+    return result
+}
+
+func supplementExactUserWords(_ candidates: inout [Candidate], entries: [DicdataElement], count: Int) {
+    var seen = Set(candidates.lazy.filter { $0.rubyCount == count }.map(\.text))
+    var missing: [Candidate] = []
+    for entry in entries where seen.insert(entry.word).inserted {
+        missing.append(Candidate(
+            text: entry.word, value: entry.value(), composingCount: .surfaceCount(count),
+            lastMid: entry.mid, data: [entry]
+        ))
+    }
+    guard !missing.isEmpty else { return }
+    // Keep converter ranking when it already selected a registered homophone.
+    if missing.count < entries.count {
+        candidates.append(contentsOf: missing)
+    } else {
+        candidates.insert(contentsOf: missing, at: 0)
+    }
 }
 
 private let maxPendingRomajiConsonantSuffixLength = 3

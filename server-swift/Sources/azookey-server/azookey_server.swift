@@ -2,7 +2,7 @@ import KanaKanjiConverterModule
 import Foundation
 import ffi
 
-let maxUserDictionaryEntryCount = 50
+let maxUserDictionaryEntryCount = 1000
 let minInputCountForZenzaiCandidates = 4
 let minHiraganaCountForZenzaiCandidates = 2
 let zenzaiWarmupRomanInput = "nihongo"

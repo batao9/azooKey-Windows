@@ -264,6 +264,12 @@ fn merge_config_update(
     base_config: AppConfig,
     new_config: AppConfig,
 ) -> Result<AppConfig, String> {
+    if new_config.user_dictionary != base_config.user_dictionary
+        && current_config.user_dictionary != base_config.user_dictionary
+        && current_config.user_dictionary != new_config.user_dictionary
+    {
+        return Err("別の画面でユーザ辞書が変更されました。辞書を開き直してください".into());
+    }
     let mut current = serde_json::to_value(current_config).map_err(|error| error.to_string())?;
     let base = serde_json::to_value(base_config).map_err(|error| error.to_string())?;
     let updated = serde_json::to_value(new_config).map_err(|error| error.to_string())?;
@@ -769,6 +775,30 @@ mod tests {
         assert!(!retry.changed);
         assert!(!retry.server_applied);
         assert!(*state.server_config_dirty.lock().unwrap());
+    }
+
+    #[test]
+    fn conflicting_dictionary_updates_preserve_the_first_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let state = test_state();
+        let base = AppConfig::default();
+        let mut first = base.clone();
+        first
+            .user_dictionary
+            .entries
+            .push(shared::UserDictionaryEntry {
+                reading: "よみ".into(),
+                word: "先".into(),
+            });
+        let mut second = first.clone();
+        second.user_dictionary.entries[0].word = "後".into();
+        update_config_impl(&state, base.clone(), first.clone()).unwrap();
+        assert!(update_config_impl(&state, base, second).is_err());
+        assert_eq!(
+            AppConfig::read().unwrap().user_dictionary,
+            first.user_dictionary
+        );
     }
 
     #[test]
