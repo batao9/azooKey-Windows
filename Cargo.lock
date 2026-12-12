@@ -2016,9 +2016,11 @@ dependencies = [
  "anyhow",
  "async-stream",
  "futures-core",
+ "hyper-util",
  "shared",
  "tokio",
  "tonic",
+ "tower 0.5.2",
  "windows",
 ]
 
@@ -2174,6 +2176,7 @@ name = "launcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ipc-transport",
  "shared",
  "tokio",
  "windows",

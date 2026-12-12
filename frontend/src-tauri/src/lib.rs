@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shared::{
     AppConfig, AppConfigLoadResult, ConfigError, ConfigRecovery, ConfigWriteGuard, RomajiRule,
+    ZenzaiConfig,
 };
 use std::{path::PathBuf, sync::Mutex, time::Duration};
 
@@ -146,6 +147,27 @@ fn get_config(state: tauri::State<AppState>) -> AppConfig {
     get_config_impl(&state)
 }
 
+#[derive(Debug, Serialize)]
+struct ZenzaiSettings {
+    zenzai: ZenzaiConfig,
+    backend_restart_pending: bool,
+}
+
+#[tauri::command]
+fn get_zenzai_settings(state: tauri::State<AppState>) -> ZenzaiSettings {
+    get_zenzai_settings_impl(&state)
+}
+
+fn get_zenzai_settings_impl(state: &AppState) -> ZenzaiSettings {
+    let _update_guard = state.config_update_lock.lock().unwrap();
+    let zenzai = read_latest_config(state).zenzai;
+    let backend_restart_pending = PendingZenzaiRestart::for_backend(&zenzai.backend).is_some();
+    ZenzaiSettings {
+        zenzai,
+        backend_restart_pending,
+    }
+}
+
 #[tauri::command]
 fn has_jev_api_key() -> bool {
     shared::jev_credentials::read_jev_api_key().is_some()
@@ -170,6 +192,10 @@ async fn check_jev_api_key() -> Result<(), String> {
 
 fn get_config_impl(state: &AppState) -> AppConfig {
     let _update_guard = state.config_update_lock.lock().unwrap();
+    read_latest_config(state)
+}
+
+fn read_latest_config(state: &AppState) -> AppConfig {
     match AppConfig::read() {
         Ok(config) => {
             *state.settings.lock().unwrap() = config.clone();
@@ -345,7 +371,7 @@ fn reset_learning_history_impl(state: &AppState) -> ResetLearningHistoryResponse
 async fn restart_server(
     app: tauri::AppHandle,
     zenzai_backend: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         restart_server_impl(&app.state::<AppState>(), zenzai_backend.as_deref())
             .map_err(|error| format!("{error:#}"))
@@ -357,20 +383,76 @@ async fn restart_server(
 fn restart_server_impl(
     state: &AppState,
     zenzai_backend: Option<&str>,
-) -> Result<(), anyhow::Error> {
+) -> Result<bool, anyhow::Error> {
     restart_server_impl_with(state, zenzai_backend, server_process::restart_server)
+}
+
+// Settings may close after the backend is saved but before the new server is
+// available. Keep this retry state outside settings.json (which the server reads).
+#[derive(Debug, PartialEq, Eq)]
+struct PendingZenzaiRestart(String);
+
+impl PendingZenzaiRestart {
+    fn path(backend: &str) -> anyhow::Result<PathBuf> {
+        let name = match backend {
+            "cpu" => "zenzai-restart-cpu",
+            "cuda" => "zenzai-restart-cuda",
+            "vulkan" => "zenzai-restart-vulkan",
+            _ => anyhow::bail!("Invalid Zenzai backend"),
+        };
+        Ok(AppConfig::settings_path()?.with_file_name(name))
+    }
+
+    fn read(path: &std::path::Path) -> Option<Self> {
+        std::fs::read_to_string(path).ok().map(Self)
+    }
+
+    fn for_backend(backend: &str) -> Option<(PathBuf, Self)> {
+        let path = Self::path(backend).ok()?;
+        let attempt = Self::read(&path)?;
+        Some((path, attempt))
+    }
+
+    fn write(path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::io::Write as _;
+
+        let directory = path.parent().context("Missing settings directory")?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        let pending = Self(
+            file.path()
+                .file_name()
+                .context("Missing restart marker filename")?
+                .to_string_lossy()
+                .into_owned(),
+        );
+        file.write_all(pending.0.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(pending)
+    }
+
+    fn clear_if_current(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        // Restart and reconnect run outside the cross-process settings guard.
+        // Do not clear a newer apply attempt made by another settings process.
+        let _cross_process_guard = ConfigWriteGuard::acquire()?;
+        if Self::read(path).as_ref() == Some(self) {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
 }
 
 fn restart_server_impl_with(
     state: &AppState,
     zenzai_backend: Option<&str>,
     restart_process: impl FnOnce(&AppConfig) -> Result<(), anyhow::Error>,
-) -> Result<(), anyhow::Error> {
+) -> Result<bool, anyhow::Error> {
     if zenzai_backend.is_some_and(|backend| !matches!(backend, "cpu" | "cuda" | "vulkan")) {
         anyhow::bail!("Invalid Zenzai backend");
     }
     let _update_guard = state.config_update_lock.lock().unwrap();
-    let config = {
+    let (config, pending_restart) = {
         let _cross_process_guard = ConfigWriteGuard::acquire()?;
         let mut config = match AppConfig::read() {
             Ok(config) => config,
@@ -380,15 +462,33 @@ fn restart_server_impl_with(
             }
             Err(error) => return Err(error).context("Failed to read settings for backend change"),
         };
-        if let Some(backend) = zenzai_backend.filter(|&backend| backend != config.zenzai.backend) {
-            // The launcher chooses the runtime DLL directory when it starts the server.
-            // Do not send an update-config RPC to the process using the old runtime.
-            config.zenzai.backend = backend.to_owned();
-            config.write().context("Failed to save Zenzai backend")?;
-            *state.server_config_dirty.lock().unwrap() = true;
+        let mut pending = PendingZenzaiRestart::for_backend(&config.zenzai.backend);
+        if let Some(backend) = zenzai_backend {
+            let changed = backend != config.zenzai.backend;
+            if !changed && pending.is_none() {
+                return Ok(false);
+            }
+            let path = PendingZenzaiRestart::path(backend)?;
+            // Keep the prior backend's marker until its replacement is saved.
+            // If Settings closes mid-save, only the saved value's marker is used.
+            let attempt =
+                PendingZenzaiRestart::write(&path).context("Failed to save Zenzai backend")?;
+            if changed {
+                // The launcher selects the runtime DLL directory on process start.
+                config.zenzai.backend = backend.to_owned();
+                if let Err(error) = config.write() {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error).context("Failed to save Zenzai backend");
+                }
+                if let Some((old_path, _)) = pending {
+                    let _ = std::fs::remove_file(old_path);
+                }
+                *state.server_config_dirty.lock().unwrap() = true;
+            }
+            pending = Some((path, attempt));
         }
         *state.settings.lock().unwrap() = config.clone();
-        config
+        (config, pending)
     };
 
     restart_process(&config)?;
@@ -397,8 +497,13 @@ fn restart_server_impl_with(
         .context("Server restarted, but IPC reconnect failed")?;
     *state.ipc.lock().unwrap() = Some(ipc);
     *state.server_config_dirty.lock().unwrap() = false;
+    if let Some((path, pending)) = pending_restart {
+        if let Err(error) = pending.clear_if_current(&path) {
+            eprintln!("Failed to clear Zenzai restart marker: {error:#}");
+        }
+    }
 
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -514,6 +619,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             get_config,
+            get_zenzai_settings,
             has_jev_api_key,
             save_jev_api_key,
             delete_jev_api_key,
@@ -763,16 +869,35 @@ mod tests {
     }
 
     #[test]
-    fn changing_zenzai_backend_persists_latest_config_before_restarting() {
+    fn selecting_unchanged_backend_skips_restart() {
         let temp = tempfile::tempdir().unwrap();
         let _appdata = AppDataGuard::set(temp.path());
         let state = test_state();
+        let current = AppConfig::default();
+        current.write().unwrap();
+
+        let restarted = restart_server_impl_with(&state, Some(&current.zenzai.backend), |_| {
+            panic!("an unchanged backend must not restart the server");
+        })
+        .unwrap();
+
+        assert!(!restarted);
+        assert!(!get_zenzai_settings_impl(&state).backend_restart_pending);
+    }
+
+    #[test]
+    fn changing_zenzai_backend_persists_latest_config_before_restarting() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
         let mut current = AppConfig::default();
         current.zenzai.backend = "cpu".into();
         current.zenzai.profile = "latest profile".into();
         current.write().unwrap();
 
         for _ in 0..2 {
+            // Reopening Settings creates fresh AppState; the saved backend must
+            // still be retryable even when it already matches settings.json.
+            let state = test_state();
             let error = restart_server_impl_with(&state, Some("vulkan"), |config| {
                 let saved = AppConfig::read().unwrap();
                 assert_eq!(&saved, config);
@@ -782,8 +907,48 @@ mod tests {
             })
             .expect_err("report the failure and preserve the saved backend for retry");
             assert_eq!(error.to_string(), "injected restart failure");
-            assert!(*state.server_config_dirty.lock().unwrap());
+            let settings = get_zenzai_settings_impl(&state);
+            assert_eq!(settings.zenzai.backend, "vulkan");
+            assert!(settings.backend_restart_pending);
         }
+    }
+
+    #[test]
+    fn completing_old_restart_does_not_clear_new_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let path = PendingZenzaiRestart::path("vulkan").unwrap();
+        let old = PendingZenzaiRestart::write(&path).unwrap();
+        let newer = PendingZenzaiRestart::write(&path).unwrap();
+
+        old.clear_if_current(&path).unwrap();
+        assert_eq!(PendingZenzaiRestart::read(&path), Some(newer));
+        let current = PendingZenzaiRestart::read(&path).unwrap();
+        current.clear_if_current(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn interrupted_save_keeps_retry_for_the_still_saved_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let mut current = AppConfig::default();
+        current.zenzai.backend = "vulkan".into();
+        current.write().unwrap();
+        PendingZenzaiRestart::write(&PendingZenzaiRestart::path("vulkan").unwrap()).unwrap();
+        // Prepare CPU, then simulate the settings process closing before saving it.
+        PendingZenzaiRestart::write(&PendingZenzaiRestart::path("cpu").unwrap()).unwrap();
+
+        let state = test_state();
+        let settings = get_zenzai_settings_impl(&state);
+        assert_eq!(settings.zenzai.backend, "vulkan");
+        assert!(settings.backend_restart_pending);
+        let error = restart_server_impl_with(&state, Some("vulkan"), |config| {
+            assert_eq!(config.zenzai.backend, "vulkan");
+            anyhow::bail!("retry reached the restart step");
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "retry reached the restart step");
     }
 
     #[test]
@@ -801,6 +966,7 @@ mod tests {
         .expect_err("settings must be saved before the restart");
         assert_eq!(error.to_string(), "Failed to save Zenzai backend");
         assert!(!*state.server_config_dirty.lock().unwrap());
+        assert!(!get_zenzai_settings_impl(&state).backend_restart_pending);
     }
 
     #[test]

@@ -45,6 +45,16 @@ pub fn is_transient_pipe_connect_error(raw_os_error: Option<i32>) -> bool {
 /// if the launcher control pipe does not exist.
 #[cfg(windows)]
 pub fn try_request_launcher_server_restart() -> Result<bool> {
+    request_launcher_restart(LAUNCHER_RESTART_COMMAND)
+}
+
+#[cfg(all(windows, feature = "settings-restart"))]
+pub fn try_request_launcher_settings_restart() -> Result<bool> {
+    request_launcher_restart(b"restart-server-gracefully\n")
+}
+
+#[cfg(windows)]
+fn request_launcher_restart(command: &[u8]) -> Result<bool> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -54,7 +64,7 @@ pub fn try_request_launcher_server_restart() -> Result<bool> {
         };
 
         client
-            .write_all(LAUNCHER_RESTART_COMMAND)
+            .write_all(command)
             .await
             .context("Failed to write launcher restart request")?;
         client
@@ -71,6 +81,50 @@ pub fn try_request_launcher_server_restart() -> Result<bool> {
 
         Ok(true)
     })
+}
+
+/// Request a shutdown through the server's management authorization boundary.
+/// A replacement on the same pipe must not act on a stale process ID.
+#[cfg(all(windows, feature = "settings-restart"))]
+pub fn request_settings_shutdown(expected_process_id: u32) -> Result<()> {
+    use hyper_util::rt::TokioIo;
+    use shared::proto::{azookey_service_client::AzookeyServiceClient, RequestShutdownRequest};
+    use tonic::{transport::Endpoint, Request};
+
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let pipe_path = shared::server_pipe_path()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            time::timeout(TIMEOUT, async {
+                let channel = Endpoint::from_static("http://[::]:50051")
+                    .connect_with_connector(tower::service_fn(move |_| async move {
+                        loop {
+                            match open_named_pipe_client(pipe_path) {
+                                Ok(pipe) => break Ok(TokioIo::new(pipe)),
+                                Err(error)
+                                    if is_transient_pipe_connect_error(error.raw_os_error()) =>
+                                {
+                                    time::sleep(Duration::from_millis(20)).await;
+                                }
+                                Err(error) => break Err(error),
+                            }
+                        }
+                    }))
+                    .await?;
+                let mut request = Request::new(RequestShutdownRequest {
+                    expected_process_id,
+                });
+                request.set_timeout(TIMEOUT);
+                AzookeyServiceClient::new(channel)
+                    .request_shutdown(request)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .context("Timed out requesting server shutdown")?
+        })
 }
 
 #[cfg(windows)]

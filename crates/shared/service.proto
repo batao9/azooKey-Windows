@@ -228,6 +228,12 @@ message SetContextResponse {
   uint64 server_session_id = 1; // Identifies the current server process session.
 }
 
+// A late settings restart must not stop a replacement process on the same pipe.
+message RequestShutdownRequest {
+  uint32 expected_process_id = 1;
+}
+message RequestShutdownResponse {}
+
 message UpdateConfigRequest {
   uint64 request_id = 1;
 }
@@ -318,6 +324,7 @@ service AzookeyService {
   rpc ClearText (ClearTextRequest) returns (ClearTextResponse);
   rpc SetContext (SetContextRequest) returns (SetContextResponse);
   rpc UpdateConfig (UpdateConfigRequest) returns (UpdateConfigResponse);
+  rpc RequestShutdown (RequestShutdownRequest) returns (RequestShutdownResponse);
   rpc CommitLearningCandidate (CommitLearningCandidateRequest) returns (CommitLearningCandidateResponse);
   rpc CommitLearningCandidates (CommitLearningCandidatesRequest) returns (CommitLearningCandidatesResponse);
   rpc ResetLearningMemory (ResetLearningMemoryRequest) returns (ResetLearningMemoryResponse);
