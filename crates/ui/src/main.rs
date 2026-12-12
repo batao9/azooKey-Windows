@@ -7,7 +7,7 @@ use shared::{
     proto::window_service_server::WindowServiceServer, ui_pipe_path,
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_DEFAULT,
 };
-use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows};
 use tao::{
     event::{Event, StartCause, WindowEvent},
@@ -18,10 +18,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::Server;
 use ui::ipc::{WindowAction, WindowController, WindowService};
 use uiaccess::prepare_uiaccess_token;
-use utils::{
-    get_candidate_window_position, get_candidate_window_position_with_ruby_clearance,
-    get_ruby_window_size_for_rect, CandidateRect,
-};
+use utils::{candidate_layout, get_ruby_window_size_for_rect, CandidateRect};
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
 };
@@ -60,28 +57,14 @@ fn place_candidate_windows(
     candidate_window: &tao::window::Window,
     indicator_window: &tao::window::Window,
     rect: CandidateRect,
+    logical: LogicalSize<u32>,
     ruby_clearance: Option<(&tao::window::Window, i32)>,
 ) {
-    let (x, y) = if let Some((ruby_window, vertical_adjustment)) = ruby_clearance {
-        get_candidate_window_position_with_ruby_clearance(
-            rect.top,
-            rect.left,
-            rect.bottom,
-            rect.right,
-            candidate_window,
-            ruby_window,
-            vertical_adjustment,
-        )
-    } else {
-        get_candidate_window_position(
-            rect.top,
-            rect.left,
-            rect.bottom,
-            rect.right,
-            candidate_window,
-        )
-    };
+    let ((x, y), size) = candidate_layout(rect, logical, ruby_clearance);
     candidate_window.set_outer_position(PhysicalPosition::new(x, y));
+    if candidate_window.inner_size() != size {
+        candidate_window.set_inner_size(size);
+    }
     indicator_window.set_outer_position(PhysicalPosition::new(
         (rect.left - INDICATOR_WINDOW_LEFT_OFFSET) as f64,
         rect.bottom as f64,
@@ -177,23 +160,6 @@ fn candidate_window_width(candidates: &[String]) -> u32 {
     CANDIDATE_WINDOW_BASE_WIDTH
         .saturating_add(max_len.saturating_mul(CANDIDATE_CHARACTER_WIDTH))
         .clamp(CANDIDATE_WINDOW_MIN_WIDTH, CANDIDATE_WINDOW_MAX_WIDTH)
-}
-
-fn logical_width_for_physical_width(physical_width: u32, scale_factor: f64) -> f64 {
-    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    physical_width as f64 / scale_factor
-}
-
-fn set_candidate_window_width(candidate_window: &tao::window::Window, candidates: &[String]) {
-    let size = candidate_window.inner_size();
-    let width = candidate_window_width(candidates);
-    if size.width != width {
-        candidate_window.set_inner_size(PhysicalSize::new(width, size.height));
-    }
 }
 
 fn update_candidate_list(
@@ -329,6 +295,7 @@ fn keep_windows_topmost(
 #[derive(Debug)]
 pub enum UserEvent {
     UpdateHeight(i32),
+    RelayoutCandidate,
     Select {
         id: u32,
         index: i32,
@@ -446,6 +413,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let mut candidate_size = LogicalSize::new(CANDIDATE_WINDOW_MIN_WIDTH, 1);
     let mut last_candidate_rect: Option<CandidateRect> = None;
     let mut current_reading = String::new();
     let mut current_candidate_list_visible = true;
@@ -472,6 +440,13 @@ async fn main() -> anyhow::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => *control_flow = ControlFlow::Exit,
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } if window_id == candidate_window.id() => {
+                send_user_event(&event_loop_proxy, UserEvent::RelayoutCandidate);
+            }
             Event::UserEvent(script) => match script {
                 UserEvent::UpdateCandidates(candidates) => {
                     evaluate_script(
@@ -494,17 +469,16 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                UserEvent::UpdateHeight(height) => {
-                    let width = candidate_window.inner_size().width;
-                    let logical_width =
-                        logical_width_for_physical_width(width, candidate_window.scale_factor());
-                    candidate_window
-                        .set_inner_size(LogicalSize::new(logical_width, height.max(0) as f64));
+                UserEvent::UpdateHeight(_) | UserEvent::RelayoutCandidate => {
+                    if let UserEvent::UpdateHeight(height) = script {
+                        candidate_size.height = height.max(1) as u32;
+                    }
                     if let Some(rect) = last_candidate_rect {
                         place_candidate_windows(
                             &candidate_window,
                             &indicator_window,
                             rect,
+                            candidate_size,
                             ruby_clearance(
                                 &ruby_window,
                                 &current_reading,
@@ -546,6 +520,7 @@ async fn main() -> anyhow::Result<()> {
                             &candidate_window,
                             &indicator_window,
                             rect,
+                            candidate_size,
                             ruby_clearance(
                                 &ruby_window,
                                 &current_reading,
@@ -635,6 +610,7 @@ async fn main() -> anyhow::Result<()> {
                                 &candidate_window,
                                 &indicator_window,
                                 rect,
+                                candidate_size,
                                 ruby_clearance(
                                     &ruby_window,
                                     &current_reading,
@@ -654,7 +630,7 @@ async fn main() -> anyhow::Result<()> {
                         WindowAction::SetCandidate { candidates } => {
                             current_candidate_list_visible = true;
                             set_candidate_list_visible(&candidate_webview, true);
-                            set_candidate_window_width(&candidate_window, &candidates);
+                            candidate_size.width = candidate_window_width(&candidates);
                             click_target = None;
                             update_candidate_list(&candidate_webview, &candidates, None, 0);
                             if let Some(rect) = last_candidate_rect {
@@ -662,6 +638,7 @@ async fn main() -> anyhow::Result<()> {
                                     &candidate_window,
                                     &indicator_window,
                                     rect,
+                                    candidate_size,
                                     ruby_clearance(
                                         &ruby_window,
                                         &current_reading,
@@ -755,7 +732,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(ref candidates) = candidates {
                                 list_id = list_id.wrapping_add(1).max(1);
                                 click_target = clicks.map(|tx| (candidates.len(), tx));
-                                set_candidate_window_width(&candidate_window, candidates);
+                                candidate_size.width = candidate_window_width(candidates);
                                 update_candidate_list(
                                     &candidate_webview,
                                     candidates,
@@ -796,6 +773,7 @@ async fn main() -> anyhow::Result<()> {
                                     &candidate_window,
                                     &indicator_window,
                                     rect,
+                                    candidate_size,
                                     ruby_clearance(
                                         &ruby_window,
                                         &current_reading,
@@ -817,6 +795,7 @@ async fn main() -> anyhow::Result<()> {
                                         &candidate_window,
                                         &indicator_window,
                                         rect,
+                                        candidate_size,
                                         ruby_clearance(
                                             &ruby_window,
                                             &current_reading,
@@ -930,10 +909,7 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        candidate_window_width, logical_width_for_physical_width, CANDIDATE_WINDOW_MAX_WIDTH,
-        CANDIDATE_WINDOW_MIN_WIDTH,
-    };
+    use super::{candidate_window_width, CANDIDATE_WINDOW_MAX_WIDTH, CANDIDATE_WINDOW_MIN_WIDTH};
 
     #[test]
     fn candidate_window_width_uses_minimum_for_short_candidates() {
@@ -953,19 +929,5 @@ mod tests {
             candidate_window_width(&candidates),
             CANDIDATE_WINDOW_MAX_WIDTH
         );
-    }
-
-    #[test]
-    fn candidate_window_resize_preserves_physical_width_at_high_dpi() {
-        assert_eq!(logical_width_for_physical_width(300, 1.0), 300.0);
-        assert_eq!(logical_width_for_physical_width(300, 1.25), 240.0);
-        assert_eq!(logical_width_for_physical_width(300, 1.5), 200.0);
-        assert_eq!(logical_width_for_physical_width(300, 2.0), 150.0);
-    }
-
-    #[test]
-    fn candidate_window_resize_uses_safe_scale_for_invalid_dpi() {
-        assert_eq!(logical_width_for_physical_width(300, 0.0), 300.0);
-        assert_eq!(logical_width_for_physical_width(300, f64::NAN), 300.0);
     }
 }

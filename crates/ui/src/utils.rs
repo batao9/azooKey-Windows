@@ -2,7 +2,10 @@ use shared::{
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
 };
-use tao::window::Window;
+use tao::{
+    dpi::{LogicalSize, PhysicalSize},
+    window::Window,
+};
 use windows::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::{
@@ -74,97 +77,52 @@ fn monitor_from_target_start(target_rect: CandidateRect) -> HMONITOR {
     }
 }
 
-pub fn get_candidate_window_position(
-    top: i32,
-    left: i32,
-    bottom: i32,
-    right: i32,
-    window: &Window,
-) -> (f64, f64) {
-    let target_rect = CandidateRect::new(top, left, bottom, right);
-    let monitor = unsafe {
-        MonitorFromRect(
-            &RECT {
-                left,
-                top,
-                right,
-                bottom,
-            } as *const _,
-            MONITOR_DEFAULTTONEAREST,
-        )
-    };
-
-    let mut monitor_info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..MONITORINFO::default()
-    };
-
-    unsafe {
-        let _ = GetMonitorInfoW(monitor, &mut monitor_info);
+fn candidate_physical_size(logical: LogicalSize<u32>, scale: f64, work: RECT) -> PhysicalSize<u32> {
+    let mut size = logical.to_physical::<u32>(scale);
+    let width = work.right.saturating_sub(work.left);
+    if width > 0 {
+        size.width = size.width.min(width as u32);
     }
-
-    let size = CandidateWindowSize::new(
-        window.inner_size().width as i32,
-        window.inner_size().height as i32,
-    );
-    let (x, y) = candidate_window_position(target_rect, size, monitor_info.rcWork);
-
-    (x as f64, y as f64)
+    size
 }
 
-pub fn get_candidate_window_position_with_ruby_clearance(
-    top: i32,
-    left: i32,
-    bottom: i32,
-    right: i32,
-    candidate_window: &Window,
-    ruby_window: &Window,
-    vertical_adjustment: i32,
-) -> (f64, f64) {
-    let target_rect = CandidateRect::new(top, left, bottom, right);
-    let candidate_monitor = unsafe {
-        MonitorFromRect(
-            &RECT {
-                left,
-                top,
-                right,
-                bottom,
-            } as *const _,
-            MONITOR_DEFAULTTONEAREST,
-        )
+pub fn candidate_layout(
+    rect: CandidateRect,
+    logical: LogicalSize<u32>,
+    ruby: Option<(&Window, i32)>,
+) -> ((i32, i32), PhysicalSize<u32>) {
+    let bounds = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
     };
-    let ruby_monitor = monitor_from_target_start(target_rect);
-
-    let mut monitor_info = MONITORINFO {
+    let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
     };
-
     unsafe {
-        let _ = GetMonitorInfoW(candidate_monitor, &mut monitor_info);
+        let _ = GetMonitorInfoW(monitor, &mut info);
     }
-
-    let candidate_size = CandidateWindowSize::new(
-        candidate_window.inner_size().width as i32,
-        candidate_window.inner_size().height as i32,
-    );
-    let ruby_size = CandidateWindowSize::new(
-        ruby_window.inner_size().width as i32,
-        ruby_window.inner_size().height as i32,
-    );
-    let (x, y) = if candidate_monitor == ruby_monitor {
+    // The window may still be on the previous monitor when positioning starts.
+    let size = candidate_physical_size(logical, monitor_scale_factor(monitor), info.rcWork);
+    let candidate = CandidateWindowSize::new(size.width as i32, size.height as i32);
+    let position = if let Some((window, adjustment)) =
+        ruby.filter(|_| monitor == monitor_from_target_start(rect))
+    {
+        let ruby_size = window.inner_size();
         candidate_window_position_with_ruby_clearance(
-            target_rect,
-            candidate_size,
-            ruby_size,
-            monitor_info.rcWork,
-            vertical_adjustment,
+            rect,
+            candidate,
+            CandidateWindowSize::new(ruby_size.width as i32, ruby_size.height as i32),
+            info.rcWork,
+            adjustment,
         )
     } else {
-        candidate_window_position(target_rect, candidate_size, monitor_info.rcWork)
+        candidate_window_position(rect, candidate, info.rcWork)
     };
-
-    (x as f64, y as f64)
+    (position, size)
 }
 
 pub fn get_ruby_window_position(
@@ -750,4 +708,26 @@ mod tests {
 
         assert_eq!(size, RubyWindowSize::new(400.0, 39.0));
     }
+}
+
+#[test]
+fn candidate_layout_preserves_logical_width_across_height_and_monitor_changes() {
+    let work = RECT {
+        left: -900,
+        right: 0,
+        ..Default::default()
+    };
+    for (scale, width) in [(1.0, 225), (1.5, 338), (2.0, 450), (1.0, 225)] {
+        for height in [60, 240] {
+            let size = candidate_physical_size(LogicalSize::new(225, height), scale, work);
+            assert_eq!(
+                size,
+                PhysicalSize::new(width, (height as f64 * scale) as u32)
+            );
+        }
+    }
+    assert_eq!(
+        candidate_physical_size(LogicalSize::new(640, 60), 2.0, work).width,
+        900
+    );
 }
