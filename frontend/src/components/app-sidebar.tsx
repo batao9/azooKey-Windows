@@ -12,7 +12,7 @@ export const settingsPages = [
     { title: "キーとローマ字", url: "/keys", icon: Keyboard },
     { title: "ユーザ辞書", url: "/dictionary", icon: BookText },
     { title: "詳細設定", url: "/advanced", icon: Settings2 },
-    { title: "Azookeyについて", url: "/about", icon: Info },
+    { title: "azooKeyについて", url: "/about", icon: Info },
 ];
 
 export function AppSidebar() {
