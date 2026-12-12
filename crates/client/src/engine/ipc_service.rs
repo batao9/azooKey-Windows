@@ -210,8 +210,16 @@ impl IPCService {
         })
     }
 
+    fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+        // Tonic, ranking and log delivery must progress while the host is idle.
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+    }
+
     pub fn new() -> Result<Self> {
-        let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+        let runtime = Arc::new(Self::runtime()?);
         let connection_id = IPC_CONNECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let transport = Arc::new(TransportLifecycle::default());
 

@@ -45,7 +45,9 @@ pub fn is_transient_pipe_connect_error(raw_os_error: Option<i32>) -> bool {
 /// if the launcher control pipe does not exist.
 #[cfg(windows)]
 pub fn try_request_launcher_server_restart() -> Result<bool> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
         let Some(mut client) = open_launcher_pipe().await? else {
             return Ok(false);
