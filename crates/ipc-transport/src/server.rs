@@ -1,4 +1,8 @@
 use crate::identity::PipeClient;
+use crate::security::{
+    current_logon_sid_string, logon_sid_string_from_token, pipe_security_descriptor, sid_string,
+    OwnedSecurityDescriptor,
+};
 use async_stream::try_stream;
 use futures_core::stream::Stream;
 use std::{ffi::c_void, os::windows::io::AsRawHandle, pin::Pin, ptr::addr_of_mut, sync::Arc};
@@ -8,27 +12,20 @@ use tokio::{
 };
 use tonic::transport::server::Connected;
 use windows::{
-    core::{PCWSTR, PWSTR},
+    core::PCWSTR,
     Win32::{
-        Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL},
+        Foundation::{CloseHandle, HANDLE},
         Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION,
-            },
             FreeSid, GetTokenInformation, IsTokenRestricted,
             Isolation::{
                 DeriveAppContainerSidFromAppContainerName, GetAppContainerNamedObjectPath,
             },
-            TokenIsAppContainer, TokenLogonSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-            TOKEN_GROUPS, TOKEN_QUERY,
+            TokenIsAppContainer, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
         },
         System::{
             Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId},
             RemoteDesktop::ProcessIdToSessionId,
-            Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
+            Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
         },
     },
 };
@@ -46,25 +43,6 @@ unsafe impl Sync for UnsafeSecurityAttributes {}
 impl UnsafeSecurityAttributes {
     fn as_mut_ptr(&mut self) -> *mut c_void {
         addr_of_mut!(self.0).cast()
-    }
-}
-
-struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
-
-unsafe impl Send for OwnedSecurityDescriptor {}
-unsafe impl Sync for OwnedSecurityDescriptor {}
-
-impl OwnedSecurityDescriptor {
-    fn as_ptr(&self) -> *mut c_void {
-        self.0 .0
-    }
-}
-
-impl Drop for OwnedSecurityDescriptor {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = LocalFree(HLOCAL(self.as_ptr()));
-        }
     }
 }
 
@@ -277,25 +255,7 @@ fn create_pipe_security_descriptor(
     search_host_sid: Option<&str>,
 ) -> io::Result<OwnedSecurityDescriptor> {
     let logon_sid = current_logon_sid_string()?;
-    let sddl = pipe_sddl(&logon_sid, search_host_sid);
-    let sddl_wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let mut security_descriptor = PSECURITY_DESCRIPTOR::default();
-
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION,
-            &mut security_descriptor,
-            None,
-        )
-        .map_err(|error| {
-            io::Error::other(format!(
-                "failed to create named-pipe security descriptor: {error}"
-            ))
-        })?;
-    }
-
-    Ok(OwnedSecurityDescriptor(security_descriptor))
+    pipe_security_descriptor(&pipe_sddl(&logon_sid, search_host_sid))
 }
 
 fn pipe_sddl(logon_sid: &str, search_host_sid: Option<&str>) -> String {
@@ -384,65 +344,6 @@ fn appcontainer_pipe_path(local_path: &str, namespace: &str) -> io::Result<Strin
     }
 
     Ok(format!(r"\\.\pipe\{}\{leaf}", namespace.trim_matches('\\')))
-}
-
-fn current_logon_sid_string() -> io::Result<String> {
-    unsafe {
-        let mut token = Default::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(|error| {
-            io::Error::other(format!("failed to open current process token: {error}"))
-        })?;
-
-        let result = logon_sid_string_from_token(token);
-        let _ = CloseHandle(token);
-        result
-    }
-}
-
-fn logon_sid_string_from_token(token: windows::Win32::Foundation::HANDLE) -> io::Result<String> {
-    unsafe {
-        let mut token_info_length = 0;
-        let _ = GetTokenInformation(token, TokenLogonSid, None, 0, &mut token_info_length);
-        if token_info_length < size_of::<TOKEN_GROUPS>() as u32 {
-            return Err(io::Error::other(
-                "failed to get current logon SID buffer size",
-            ));
-        }
-
-        let word_count = (token_info_length as usize).div_ceil(size_of::<usize>());
-        let mut token_info = vec![0usize; word_count];
-        GetTokenInformation(
-            token,
-            TokenLogonSid,
-            Some(token_info.as_mut_ptr().cast()),
-            token_info_length,
-            &mut token_info_length,
-        )
-        .map_err(|error| io::Error::other(format!("failed to get current logon SID: {error}")))?;
-
-        let token_groups = &*(token_info.as_ptr() as *const TOKEN_GROUPS);
-        if token_groups.GroupCount != 1 {
-            return Err(io::Error::other(format!(
-                "expected one logon SID, got {}",
-                token_groups.GroupCount
-            )));
-        }
-
-        sid_string(token_groups.Groups[0].Sid)
-    }
-}
-
-fn sid_string(sid: PSID) -> io::Result<String> {
-    unsafe {
-        let mut value = PWSTR::null();
-        ConvertSidToStringSidW(sid, &mut value)
-            .map_err(|error| io::Error::other(format!("failed to convert SID: {error}")))?;
-        let result = value
-            .to_string()
-            .map_err(|error| io::Error::other(format!("failed to decode SID: {error}")));
-        let _ = LocalFree(HLOCAL(value.as_ptr().cast()));
-        result
-    }
 }
 
 #[cfg(test)]
