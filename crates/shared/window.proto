@@ -64,7 +64,19 @@ message SyncCandidateWindowResponse {
 }
 
 // 候補ウィンドウの制御サービス定義
+message WaitCandidateClickRequest {
+  uint64 server_session_id = 1;
+  uint64 candidate_revision = 2;
+  uint64 after_sequence = 3;
+}
+
+message CandidateClick {
+  uint64 sequence = 1;
+  int32 index = 2;
+}
+
 service WindowService {
+  rpc WaitCandidateClick (WaitCandidateClickRequest) returns (CandidateClick);
   rpc ShowWindow (EmptyResponse) returns (EmptyResponse); // ウィンドウを表示
   rpc HideWindow (EmptyResponse) returns (EmptyResponse); // ウィンドウを非表示
   rpc SetCandidate (SetCandidateRequest) returns (EmptyResponse); // 候補の設定

@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = { workspace = true }
-ipc-transport = { workspace = true, features = ["pipe-security"] }
+ipc-transport = { workspace = true, features = ["settings-restart", "pipe-security"] }
 shared = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 

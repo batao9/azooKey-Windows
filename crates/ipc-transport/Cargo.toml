@@ -7,17 +7,20 @@ edition = "2021"
 default = []
 pipe-security = []
 server = ["pipe-security", "dep:async-stream", "dep:futures-core", "tokio/macros"]
+settings-restart = ["dep:hyper-util", "dep:tower"]
 test-util = []
 
 [dependencies]
 anyhow = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 tonic = { workspace = true }
 async-stream = { version = "0.3.6", optional = true }
 futures-core = { version = "0.3.31", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+hyper-util = { workspace = true, optional = true }
 shared = { workspace = true }
+tower = { workspace = true, optional = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
