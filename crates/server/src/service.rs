@@ -170,6 +170,7 @@ pub(crate) fn valid_jev_request(request: &shared::proto::RerankCandidatesRequest
 
 #[derive(Debug, Clone, Default)]
 pub struct MyAzookeyService {
+    converter: Option<tokio::runtime::Handle>,
     pub(crate) mutation_lock: Arc<tokio::sync::Mutex<CompositionOwner>>,
     config_update_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -184,6 +185,39 @@ fn release_composition_state_for_recovery() {
     ffi::reset_text_for_recovery();
     ffi::set_context_empty();
     ffi::set_active_composition(false);
+}
+
+impl MyAzookeyService {
+    pub(crate) fn on_current_thread() -> Self {
+        Self {
+            converter: Some(tokio::runtime::Handle::current()),
+            ..Self::default()
+        }
+    }
+}
+
+// Swift state is @MainActor. Dropping the RPC aborts a queued task, while
+// synchronous FFI keeps its mutation guard until the call actually returns.
+macro_rules! on_converter {
+    ($service:ident, $method:ident, $request:ident) => {
+        if let Some(handle) = &$service.converter {
+            let mut local = $service.clone();
+            local.converter = None;
+            let mut task = tokio::task::JoinSet::new();
+            task.spawn_on(
+                async move {
+                    PipeClient::authorize_connection(&$request)?;
+                    local.$method($request).await
+                },
+                handle,
+            );
+            return task
+                .join_next()
+                .await
+                .expect("one converter task")
+                .map_err(|_| Status::internal("converter task failed"))?;
+        }
+    };
 }
 
 #[tonic::async_trait]
@@ -249,6 +283,7 @@ impl AzookeyService for MyAzookeyService {
                 raw_input: None,
             }));
         }
+        on_converter!(self, append_text, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -315,6 +350,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<ReplaceCompositionRequest>,
     ) -> Result<Response<ReplaceCompositionResponse>, Status> {
+        on_converter!(self, replace_composition, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state_for_recovery)?;
         let request = request.into_inner();
@@ -408,6 +444,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<StartReconversionRequest>,
     ) -> Result<Response<StartReconversionResponse>, Status> {
+        on_converter!(self, start_reconversion, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, false, release_composition_state)?;
         let _request_guard = ServerRequestGuard::begin(true);
@@ -539,6 +576,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<RemoveTextRequest>,
     ) -> Result<Response<RemoveTextResponse>, Status> {
+        on_converter!(self, remove_text, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -596,6 +634,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<MoveCursorRequest>,
     ) -> Result<Response<MoveCursorResponse>, Status> {
+        on_converter!(self, move_cursor, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -667,6 +706,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<AdjustClauseBoundaryRequest>,
     ) -> Result<Response<AdjustClauseBoundaryResponse>, Status> {
+        on_converter!(self, adjust_clause_boundary, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -817,6 +857,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<UpdateCompositionSnapshotRequest>,
     ) -> Result<Response<UpdateCompositionSnapshotResponse>, Status> {
+        on_converter!(self, update_composition_snapshot, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -858,6 +899,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<ClearTextRequest>,
     ) -> Result<Response<ClearTextResponse>, Status> {
+        on_converter!(self, clear_text, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, false, release_composition_state)?;
         let request = request.into_inner();
@@ -892,6 +934,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<ShrinkTextRequest>,
     ) -> Result<Response<ShrinkTextResponse>, Status> {
+        on_converter!(self, shrink_text, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -948,6 +991,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<AdvanceClauseRequest>,
     ) -> Result<Response<AdvanceClauseResponse>, Status> {
+        on_converter!(self, advance_clause, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -1017,6 +1061,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<PrepareFutureClausesRequest>,
     ) -> Result<Response<PrepareFutureClausesResponse>, Status> {
+        on_converter!(self, prepare_future_clauses, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -1126,6 +1171,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<shared::proto::SetContextRequest>,
     ) -> Result<Response<shared::proto::SetContextResponse>, Status> {
+        on_converter!(self, set_context, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -1171,6 +1217,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<shared::proto::UpdateConfigRequest>,
     ) -> Result<Response<shared::proto::UpdateConfigResponse>, Status> {
+        on_converter!(self, update_config, request);
         PipeClient::authorize_management(&request)?;
         let config_guard = self.config_update_lock.clone().lock_owned().await;
         let request = request.into_inner();
@@ -1249,6 +1296,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<shared::proto::CommitLearningCandidateRequest>,
     ) -> Result<Response<shared::proto::CommitLearningCandidateResponse>, Status> {
+        on_converter!(self, commit_learning_candidate, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -1295,6 +1343,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<shared::proto::CommitLearningCandidatesRequest>,
     ) -> Result<Response<shared::proto::CommitLearningCandidatesResponse>, Status> {
+        on_converter!(self, commit_learning_candidates, request);
         let mut mutation_guard = self.mutation_lock.lock().await;
         mutation_guard.authorize(&request, true, release_composition_state)?;
         let request = request.into_inner();
@@ -1350,6 +1399,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<shared::proto::ResetLearningMemoryRequest>,
     ) -> Result<Response<shared::proto::ResetLearningMemoryResponse>, Status> {
+        on_converter!(self, reset_learning_memory, request);
         PipeClient::authorize_management(&request)?;
         let _mutation_guard = self.mutation_lock.lock().await;
         let request = request.into_inner();
