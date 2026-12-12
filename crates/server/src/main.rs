@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or_else(|| std::io::Error::other("executable path is not valid UTF-8"))?;
     initialize(parent_dir_str).map_err(std::io::Error::other)?;
 
-    let service = MyAzookeyService::default();
+    let service = MyAzookeyService::on_current_thread();
     let shutdown_requested = service.shutdown_requested.clone();
 
     tokio::spawn(async {
@@ -136,6 +136,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut rpc = tokio::task::spawn_blocking(move || serve_rpc(service, stopped));
+    let result = tokio::select! {
+        result = &mut rpc => result,
+        _ = wait_for_shutdown_signal(&shutdown_requested) => {
+            // Flush on Swift's thread before draining connected clients.
+            swift_flush_learning_selection_overrides();
+            let _ = stop.send(());
+            rpc.await
+        }
+    };
+    swift_flush_learning_selection_overrides();
+    result??;
+    Ok(())
+}
+
+// Keep pipe I/O and independent RPCs progressing during synchronous conversion.
+#[tokio::main(flavor = "current_thread")]
+async fn serve_rpc(
+    service: MyAzookeyService,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> std::io::Result<()> {
     let reflection_service = ReflectionBuilder::configure()
         .register_encoded_file_descriptor_set(shared::proto::FILE_DESCRIPTOR_SET)
         .build_v1()
@@ -161,68 +183,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     })?;
 
-    async fn wait_for_shutdown_signal(shutdown_requested: &tokio::sync::Notify) {
-        let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
-        let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
-        let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff().ok();
-        let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
-
-        tokio::select! {
-            _ = shutdown_requested.notified() => {}
-            _ = async {
-                match ctrl_c.as_mut() {
-                    Some(signal) => {
-                        let _ = signal.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-            _ = async {
-                match ctrl_close.as_mut() {
-                    Some(signal) => {
-                        let _ = signal.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-            _ = async {
-                match ctrl_logoff.as_mut() {
-                    Some(signal) => {
-                        let _ = signal.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-            _ = async {
-                match ctrl_shutdown.as_mut() {
-                    Some(signal) => {
-                        let _ = signal.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-        }
-        // Flush pending debounced selection overrides immediately on shutdown signal
-        // before waiting for active named-pipe clients to drain. (Abrupt TerminateProcess
-        // kills remain bounded by the 500ms debounce window.)
-        swift_flush_learning_selection_overrides();
-    }
-
-    let serve_result = Server::builder()
+    Server::builder()
         .add_service(AzookeyServiceServer::new(service))
         .add_service(reflection_service)
-        .serve_with_incoming_shutdown(incoming, wait_for_shutdown_signal(&shutdown_requested))
-        .await;
+        .serve_with_incoming_shutdown(incoming, async {
+            let _ = stopped.await;
+        })
+        .await
+        .map_err(|error| {
+            log_event(
+                ServerLogLevel::Error,
+                &format!("AzookeyServer terminated with error: {error}"),
+            );
+            std::io::Error::other(error)
+        })
+}
 
-    swift_flush_learning_selection_overrides();
+async fn wait_for_shutdown_signal(shutdown_requested: &tokio::sync::Notify) {
+    let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
+    let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
+    let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff().ok();
+    let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
 
-    serve_result.map_err(|error| {
-        log_event(
-            ServerLogLevel::Error,
-            &format!("AzookeyServer terminated with error: {error}"),
-        );
-        std::io::Error::other(error)
-    })?;
-
-    Ok(())
+    tokio::select! {
+        _ = shutdown_requested.notified() => {}
+        _ = async {
+            match ctrl_c.as_mut() {
+                Some(signal) => {
+                    let _ = signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+        _ = async {
+            match ctrl_close.as_mut() {
+                Some(signal) => {
+                    let _ = signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+        _ = async {
+            match ctrl_logoff.as_mut() {
+                Some(signal) => {
+                    let _ = signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+        _ = async {
+            match ctrl_shutdown.as_mut() {
+                Some(signal) => {
+                    let _ = signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+    }
 }

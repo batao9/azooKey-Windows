@@ -192,6 +192,47 @@ async fn unsupported_reconversion_does_not_claim_or_release_composition() {
 }
 
 #[tokio::test]
+async fn cancelled_replay_does_not_claim_the_next_composition() {
+    use azookey_server::PipeClient;
+    use shared::proto::{
+        azookey_service_server::AzookeyService, AppendTextRequest, ReplaceCompositionRequest,
+    };
+    use tonic::Request;
+
+    let service = MyAzookeyService::on_current_thread();
+    let owner = PipeClient::new(true);
+    let next = PipeClient::new(true);
+    let mut replay = Request::new(ReplaceCompositionRequest::default());
+    replay.extensions_mut().insert(owner.clone());
+    let mut handshake = Request::new(AppendTextRequest::default());
+    handshake.extensions_mut().insert(next.clone());
+
+    let guard = service.mutation_lock.lock().await;
+    let mut pending = service.replace_composition(replay);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("replay must wait for the mutation lock"),
+        _ = tokio::task::yield_now() => {}
+    }
+    service
+        .append_text(handshake)
+        .await
+        .expect("handshake is independent");
+    drop(pending);
+    drop(guard);
+    tokio::task::yield_now().await;
+    let mut request = Request::new(());
+    request.extensions_mut().insert(next);
+    service
+        .mutation_lock
+        .lock()
+        .await
+        .authorize(&request, true, || panic!("nothing to release"))
+        .unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+}
+
+#[tokio::test]
 async fn mutation_lock_keeps_replace_transaction_exclusive() {
     let service = MyAzookeyService::default();
     let first = service.mutation_lock.lock().await;
