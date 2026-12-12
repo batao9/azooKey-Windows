@@ -127,6 +127,7 @@ pub fn create_ruby_webview<'a>(web_context: &'a mut WebContext) -> Result<WebVie
                     let currentRequestId = 0;
                     let measureFrame = null;
                     let resizeObserver = null;
+                    let lastSize = null;
 
                     function cssPixels(style, property) {
                         const value = Number.parseFloat(style.getPropertyValue(property));
@@ -191,6 +192,8 @@ pub fn create_ruby_webview<'a>(web_context: &'a mut WebContext) -> Result<WebVie
                             return;
                         }
 
+                        if (lastSize?.id === currentRequestId && lastSize.width === width && lastSize.height === height) return;
+                        lastSize = { id: currentRequestId, width, height };
                         window.ipc.postMessage(JSON.stringify({
                             type: 'ruby-resize',
                             requestId: currentRequestId,
