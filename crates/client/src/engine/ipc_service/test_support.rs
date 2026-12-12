@@ -66,7 +66,7 @@ where
 
 impl IPCService {
     pub(crate) fn recovery_for_test(pending: bool) -> Self {
-        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let runtime = Arc::new(Self::runtime().unwrap());
         let channel = {
             let _entered = runtime.enter();
             Endpoint::from_static("http://127.0.0.1:1").connect_lazy()

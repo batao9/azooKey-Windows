@@ -210,6 +210,7 @@ async fn dictionary_settings_rpc_keeps_input_responsive_and_rejects_missing_reso
         .into_inner();
     assert_ne!(preserved_mode.composing_text.unwrap().hiragana, "google");
     println!("DICTIONARY_SETTINGS_INVALID_CONFIG_PRESERVED succeeded");
+    measure_conversion_overlap(&mut input, server.0.id()).await;
     drop(input);
     drop(server);
     config["general"]["english_dictionary"] = true.into();
@@ -249,4 +250,98 @@ async fn dictionary_settings_rpc_keeps_input_responsive_and_rejects_missing_reso
         .unwrap()
         .contains("initialization failed"));
     println!("DICTIONARY_SETTINGS_RUST_STARTUP_MISSING_RESOURCE succeeded");
+}
+
+async fn measure_conversion_overlap(input: &mut AzookeyServiceClient<Channel>, pid: u32) {
+    fn report(label: &str, mut samples: Vec<u128>) {
+        samples.sort_unstable();
+        let p = |n: usize| samples[(samples.len() * n).div_ceil(100) - 1];
+        println!(
+            "RPC_LATENCY {label} n={} p50_us={} p95_us={} p99_us={}",
+            samples.len(),
+            p(50),
+            p(95),
+            p(99)
+        );
+    }
+    let mut independent = client(pid).await.unwrap();
+    let mut typing = Vec::new();
+    for _ in 0..12 {
+        input.clear_text(ClearTextRequest::default()).await.unwrap();
+        for key in "kyouhaiitenkidesu".chars() {
+            let start = Instant::now();
+            input
+                .append_text(AppendTextRequest {
+                    text_to_append: key.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            typing.push(start.elapsed().as_micros());
+        }
+    }
+    report("typing", typing);
+    let text = "aruteidonagaibunsyoudemofukusuubunsetunibunkatudekimasu".to_owned();
+    for replay in [false, true] {
+        let mut probes = Vec::new();
+        let mut serialized = Vec::new();
+        let mut heavy = Vec::new();
+        for _ in 0..20 {
+            input.clear_text(ClearTextRequest::default()).await.unwrap();
+            let mut edit = input.clone();
+            let start = Instant::now();
+            let conversion = async {
+                if replay {
+                    edit.replace_composition(ReplaceCompositionRequest {
+                        operations: text
+                            .chars()
+                            .map(|key| CompositionOperation {
+                                text: key.to_string(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                } else {
+                    edit.append_text(AppendTextRequest {
+                        text_to_append: text.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                }
+                heavy.push(start.elapsed().as_micros());
+            };
+            let overlap = async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let began = Instant::now();
+                tokio::join!(
+                    async {
+                        independent
+                            .append_text(AppendTextRequest::default())
+                            .await
+                            .unwrap();
+                        probes.push(began.elapsed().as_micros());
+                    },
+                    async {
+                        let response = input
+                            .move_cursor(MoveCursorRequest::default())
+                            .await
+                            .unwrap()
+                            .into_inner();
+                        serialized.push(began.elapsed().as_micros());
+                        assert!(!response.composing_text.unwrap().hiragana.is_empty());
+                    }
+                );
+            };
+            tokio::join!(conversion, overlap);
+        }
+        let kind = if replay { "replay" } else { "append" };
+        report(kind, heavy);
+        report(&format!("{kind}_independent"), probes);
+        report(&format!("{kind}_serialized"), serialized);
+    }
+    input.clear_text(ClearTextRequest::default()).await.unwrap();
 }

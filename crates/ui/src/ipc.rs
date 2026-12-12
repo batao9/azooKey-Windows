@@ -1,16 +1,18 @@
+use ipc_transport::PipeClient;
 use shared::proto::{
-    window_service_server::WindowService as WindowServiceProto, EmptyResponse, SetCandidateRequest,
-    SetInputModeRequest, SetPositionRequest, SetSelectionRequest, SyncCandidateWindowRequest,
-    SyncCandidateWindowResponse, UpdateCandidateWindowRequest,
+    window_service_server::WindowService as WindowServiceProto, CandidateClick, EmptyResponse,
+    SetCandidateRequest, SetInputModeRequest, SetPositionRequest, SetSelectionRequest,
+    SyncCandidateWindowRequest, SyncCandidateWindowResponse, UpdateCandidateWindowRequest,
+    WaitCandidateClickRequest,
 };
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        OnceLock,
+        Arc, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::{Request, Response, Status};
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,8 @@ pub enum WindowAction {
     },
     SetInputMode(String),
     UpdateCandidateWindow {
+        #[serde(skip)]
+        clicks: Option<watch::Sender<CandidateClick>>,
         visible: Option<bool>,
         position: Option<WindowPositionAction>,
         candidates: Option<Vec<String>>,
@@ -62,11 +66,17 @@ pub struct WindowPositionAction {
     pub right: i32,
 }
 
+#[derive(Debug, Default)]
+struct CandidateState {
+    revision: u64,
+    clicks: Option<(Arc<PipeClient>, watch::Receiver<CandidateClick>)>,
+}
+
 #[derive(Debug)]
 pub struct WindowService {
     pub controller: WindowController,
     session_id: u64,
-    candidate_revision: tokio::sync::Mutex<u64>,
+    candidates: tokio::sync::Mutex<CandidateState>,
 }
 
 impl WindowService {
@@ -86,7 +96,7 @@ impl WindowService {
         Self {
             controller,
             session_id,
-            candidate_revision: tokio::sync::Mutex::new(0),
+            candidates: Default::default(),
         }
     }
 
@@ -95,13 +105,14 @@ impl WindowService {
     async fn send_action(&self, action: WindowAction) -> Result<Response<EmptyResponse>, Status> {
         // Revision changes and actions must have the same queue order. Legacy
         // callers cannot prove which generation they are changing.
-        let mut revision = self.candidate_revision.lock().await;
+        let mut state = self.candidates.lock().await;
         self.controller
             .sender
             .send(action)
             .await
             .map_err(|_| Status::internal("window event channel is closed"))?;
-        *revision = revision.wrapping_add(1).max(1);
+        state.revision = state.revision.wrapping_add(1).max(1);
+        state.clicks = None;
 
         Ok(Response::new(EmptyResponse {}))
     }
@@ -175,14 +186,45 @@ impl WindowServiceProto for WindowService {
         &self,
         request: Request<UpdateCandidateWindowRequest>,
     ) -> Result<Response<EmptyResponse>, Status> {
-        self.send_action(candidate_window_action(request.into_inner()))
+        self.send_action(candidate_window_action(request.into_inner(), None))
             .await
+    }
+
+    async fn wait_candidate_click(
+        &self,
+        request: Request<WaitCandidateClickRequest>,
+    ) -> Result<Response<CandidateClick>, Status> {
+        let caller = PipeClient::from_request(&request)?;
+        let query = request.get_ref();
+        let mut clicks = {
+            let state = self.candidates.lock().await;
+            let Some((owner, clicks)) = &state.clicks else {
+                return Err(Status::cancelled("candidate list closed"));
+            };
+            if query.server_session_id != self.session_id
+                || query.candidate_revision != state.revision
+                || !Arc::ptr_eq(owner, caller)
+            {
+                return Err(Status::cancelled("candidate list changed"));
+            }
+            clicks.clone()
+        };
+        let click = *clicks
+            .wait_for(|click| click.sequence > query.after_sequence)
+            .await
+            .map_err(|_| Status::cancelled("candidate list closed"))?;
+        let state = self.candidates.lock().await;
+        if state.revision != query.candidate_revision || !caller.is_connected() {
+            return Err(Status::cancelled("candidate list changed"));
+        }
+        Ok(Response::new(click))
     }
 
     async fn sync_candidate_window(
         &self,
         request: Request<SyncCandidateWindowRequest>,
     ) -> Result<Response<SyncCandidateWindowResponse>, Status> {
+        let caller = PipeClient::from_request(&request).ok().cloned();
         let request = request.into_inner();
         let update = request
             .update
@@ -201,36 +243,53 @@ impl WindowServiceProto for WindowService {
                 ))
             }
         };
-        let mut revision = self.candidate_revision.lock().await;
+        let mut state = self.candidates.lock().await;
         if expected.is_some_and(|(session, expected)| {
-            session != self.session_id || expected == 0 || expected != *revision
+            session != self.session_id || expected == 0 || expected != state.revision
         }) {
             return Ok(Response::new(SyncCandidateWindowResponse {
                 server_session_id: self.session_id,
-                candidate_revision: *revision,
+                candidate_revision: state.revision,
                 applied: false,
             }));
         }
         let invalidate = update.candidates.is_some()
             || update.visible == Some(false)
             || update.input_mode.is_some();
+        let (sender, receiver) = match caller {
+            Some(owner)
+                if update.visible != Some(false)
+                    && update
+                        .candidates
+                        .as_ref()
+                        .is_some_and(|list| !list.candidates.is_empty()) =>
+            {
+                let (tx, rx) = watch::channel(CandidateClick::default());
+                (Some(tx), Some((owner, rx)))
+            }
+            _ => (None, None),
+        };
         self.controller
             .sender
-            .send(candidate_window_action(update))
+            .send(candidate_window_action(update, sender))
             .await
             .map_err(|_| Status::internal("window event channel is closed"))?;
         if invalidate {
-            *revision = revision.wrapping_add(1).max(1);
+            state.revision = state.revision.wrapping_add(1).max(1);
+            state.clicks = receiver;
         }
         Ok(Response::new(SyncCandidateWindowResponse {
             server_session_id: self.session_id,
-            candidate_revision: *revision,
+            candidate_revision: state.revision,
             applied: true,
         }))
     }
 }
 
-fn candidate_window_action(request: UpdateCandidateWindowRequest) -> WindowAction {
+fn candidate_window_action(
+    request: UpdateCandidateWindowRequest,
+    clicks: Option<watch::Sender<CandidateClick>>,
+) -> WindowAction {
     let position = request.position.map(|position| WindowPositionAction {
         top: position.top,
         left: position.left,
@@ -242,6 +301,7 @@ fn candidate_window_action(request: UpdateCandidateWindowRequest) -> WindowActio
         .map(|candidate_list| candidate_list.candidates);
 
     WindowAction::UpdateCandidateWindow {
+        clicks,
         visible: request.visible,
         position,
         candidates,
@@ -287,6 +347,57 @@ mod tests {
             expected_server_session_id: Some(response.server_session_id),
             expected_candidate_revision: Some(response.candidate_revision),
         }
+    }
+
+    #[tokio::test]
+    async fn clicks_belong_to_the_acknowledged_pipe_and_list() {
+        let (service, mut actions) = service_with_receiver();
+        let owner = PipeClient::new(true);
+        let mut update = Request::new(SyncCandidateWindowRequest {
+            update: Some(full_update("かな")),
+            ..Default::default()
+        });
+        update.extensions_mut().insert(owner.clone());
+        let list = service
+            .sync_candidate_window(update)
+            .await
+            .unwrap()
+            .into_inner();
+        let WindowAction::UpdateCandidateWindow {
+            clicks: Some(tx), ..
+        } = actions.recv().await.unwrap()
+        else {
+            panic!("missing click target")
+        };
+        let query = |client: Arc<PipeClient>, sequence| {
+            let mut req = Request::new(WaitCandidateClickRequest {
+                server_session_id: list.server_session_id,
+                candidate_revision: list.candidate_revision,
+                after_sequence: sequence,
+            });
+            req.extensions_mut().insert(client);
+            req
+        };
+        tx.send(CandidateClick {
+            sequence: 1,
+            index: 0,
+        })
+        .unwrap();
+        assert!(service
+            .wait_candidate_click(query(PipeClient::new(true), 0))
+            .await
+            .is_err());
+        let click = service
+            .wait_candidate_click(query(owner.clone(), 0))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(click.sequence, 1);
+        service
+            .hide_window(Request::new(EmptyResponse {}))
+            .await
+            .unwrap();
+        assert!(service.wait_candidate_click(query(owner, 0)).await.is_err());
     }
 
     #[tokio::test]
@@ -548,6 +659,7 @@ mod tests {
                 reading,
                 candidate_list_visible,
                 reading_vertical_adjustment,
+                ..
             } => {
                 assert_eq!(visible, Some(true));
                 let position = position.expect("position should be included");

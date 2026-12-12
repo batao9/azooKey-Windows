@@ -51,6 +51,8 @@ fn candidate_html() -> String {
                 <style>
                     body, html {
                         overscroll-behavior: none;
+                        font-family: "Yu Gothic UI", Meiryo, "Noto Sans JP", sans-serif;
+                        line-height: 22px;
                     }
                     body {
                         margin: 0;
@@ -182,6 +184,8 @@ fn candidate_html() -> String {
                         calculateRenderRange,
                     } = CandidateScroller;
                     let currentCandidates = [];
+                    let listId = 0;
+                    let lastHeight = null;
                     let currentSelectionIndex = 0;
                     let currentItemHeight = 0;
                     let renderedRangeStart = -1;
@@ -222,6 +226,17 @@ fn candidate_html() -> String {
                         text.className = 'candidate-text';
                         text.textContent = currentCandidates[index];
                         text.title = currentCandidates[index];
+                        li.setAttribute('role', 'option');
+                        li.setAttribute('aria-selected', String(index === currentSelectionIndex));
+                        li.setAttribute('aria-posinset', String(index + 1));
+                        li.setAttribute('aria-setsize', String(currentCandidates.length));
+                        const id = listId;
+                        li.addEventListener('mousedown', event => event.preventDefault());
+                        li.addEventListener('click', () => {
+                            if (id === listId && li.isConnected) {
+                                window.ipc.postMessage(JSON.stringify({ type: 'select', id, index }));
+                            }
+                        });
                         li.appendChild(text);
                         li.setAttribute('data-number', String(index + 1));
                         if (index === currentSelectionIndex) {
@@ -318,11 +333,12 @@ fn candidate_html() -> String {
                         renderedRangeEnd = range.end;
                     }
 
-                    function updateCandidates(candidates, selectedIndex = null) {
+                    function updateCandidates(candidates, selectedIndex = null, id = 0) {
                         if (!Array.isArray(candidates)) {
                             return;
                         }
 
+                        listId = id;
                         currentCandidates = candidates;
                         currentSelectionIndex = clampSelectionIndex(
                             selectedIndex === null ? currentSelectionIndex : selectedIndex
@@ -401,6 +417,8 @@ fn candidate_html() -> String {
                                           parseInt(window.getComputedStyle(body).paddingBottom);
                         const totalHeight = candidateListHeight + footerHeight + mainPadding + bodyPadding;
                         
+                        if (lastHeight === totalHeight) return;
+                        lastHeight = totalHeight;
                         window.ipc.postMessage(JSON.stringify({
                             type: 'resize',
                             height: totalHeight
@@ -421,7 +439,7 @@ fn candidate_html() -> String {
             </head>
             <body style="margin: 0;">
                 <main>
-                    <ol id="candidate-list">
+                    <ol id="candidate-list" role="listbox" aria-label="変換候補">
                     </ol>
                     <footer>
                         <svg width="20" height="14" viewBox="0 0 22 16" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -438,6 +456,7 @@ pub fn create_candidate_webview<'a>(web_context: &'a mut WebContext) -> Result<W
     let html = candidate_html();
 
     let webview_builder = WebViewBuilder::with_web_context(web_context)
+        .with_focused(false)
         .with_transparent(true)
         .with_html(html);
 

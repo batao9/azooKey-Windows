@@ -26,7 +26,7 @@ tauri-plugin-opener = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri-plugin-fs = "2"
-ipc-transport = { workspace = true }
+ipc-transport = { workspace = true, features = ["settings-restart"] }
 shared = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util"] }
@@ -35,6 +35,7 @@ hyper-util = { workspace = true }
 reqwest = { version = "0.12.12", features = ["json"] }
 semver = { workspace = true }
 sha2 = "0.10"
+tempfile = { workspace = true }
 windows-registry = "0.2"
 
 [dependencies.windows]
@@ -50,6 +51,3 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
-
-[dev-dependencies]
-tempfile = { workspace = true }

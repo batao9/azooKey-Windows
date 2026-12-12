@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use shared::{
-    launcher_pipe_path, zenzai_cpu_avx2_supported, zenzai_cpu_backend_supported, AppConfig,
+    launcher_pipe_path, zenzai_backend_dir, zenzai_cpu_avx2_supported,
+    zenzai_cpu_backend_supported, AppConfig,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::AsRawHandle as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr::addr_of_mut;
@@ -15,22 +17,13 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use anyhow::Context as _;
+use ipc_transport::security::{current_logon_sid_string, pipe_security_descriptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows::{
-    core::{PCWSTR, PWSTR},
-    Win32::{
-        Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL},
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION,
-            },
-            GetTokenInformation, TokenLogonSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-            TOKEN_GROUPS, TOKEN_QUERY,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    },
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::SECURITY_ATTRIBUTES,
+    System::Threading::WaitForSingleObject,
 };
 
 const SERVER_RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -39,6 +32,9 @@ const SERVER_RESTART_BURST_LIMIT: usize = 5;
 const SERVER_RESTART_COOLDOWN: Duration = Duration::from_secs(30);
 const SERVER_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LAUNCHER_RESTART_COMMAND: &str = "restart-server";
+const LAUNCHER_SETTINGS_RESTART_COMMAND: &str = "restart-server-gracefully";
+const SERVER_GRACEFUL_EXIT_MS: u32 = 3_000;
+const SERVER_FORCED_EXIT_MS: u32 = 4_000;
 const LAUNCHER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCHER_CRASH_TRACE_FILE_NAME: &str = "launcher-crash-trace.json";
 const LAUNCHER_PREVIOUS_CRASH_TRACE_FILE_NAME: &str = "launcher-crash-trace.previous.json";
@@ -393,8 +389,8 @@ fn wait_for_server_exit_or_restart_request(
         }
 
         match command_rx.recv_timeout(SERVER_WATCH_POLL_INTERVAL) {
-            Ok(LauncherCommand::RestartServer { reply }) => {
-                let result = terminate_server_child(server);
+            Ok(LauncherCommand::RestartServer { kind, reply }) => {
+                let result = terminate_server_child(server, kind);
                 let reply_result = result
                     .as_ref()
                     .map(|_| ())
@@ -413,7 +409,10 @@ fn wait_for_server_exit_or_restart_request(
     }
 }
 
-fn terminate_server_child(server: &mut Child) -> anyhow::Result<ExitStatus> {
+fn terminate_server_child(
+    server: &mut Child,
+    kind: LauncherCommandKind,
+) -> anyhow::Result<ExitStatus> {
     if let Some(status) = server
         .try_wait()
         .context("Failed to check azookey-server.exe status")?
@@ -421,9 +420,30 @@ fn terminate_server_child(server: &mut Child) -> anyhow::Result<ExitStatus> {
         return Ok(status);
     }
 
+    if matches!(kind, LauncherCommandKind::RestartServerGracefully) {
+        if let Err(error) = ipc_transport::request_settings_shutdown(server.id()) {
+            eprintln!("[launcher] graceful shutdown request was not acknowledged: {error:#}");
+        }
+        // A timed-out response may still mean shutdown began. Wait on the
+        // original child handle before falling back to forced termination.
+        let wait =
+            unsafe { WaitForSingleObject(HANDLE(server.as_raw_handle()), SERVER_GRACEFUL_EXIT_MS) };
+        if wait == WAIT_OBJECT_0 {
+            return server.wait().context("Failed to read server exit status");
+        }
+        if wait != WAIT_TIMEOUT {
+            anyhow::bail!("Unexpected server process wait result: {wait:?}");
+        }
+    }
+
     server
         .kill()
         .context("Failed to terminate azookey-server.exe")?;
+    match unsafe { WaitForSingleObject(HANDLE(server.as_raw_handle()), SERVER_FORCED_EXIT_MS) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => anyhow::bail!("Timed out waiting for forced server exit"),
+        wait => anyhow::bail!("Unexpected server process wait result: {wait:?}"),
+    }
     server
         .wait()
         .context("Failed to wait for azookey-server.exe after restart request")
@@ -474,89 +494,18 @@ async fn run_launcher_command_listener(
     }
 }
 
-fn create_launcher_pipe_security_descriptor() -> anyhow::Result<PSECURITY_DESCRIPTOR> {
-    let logon_sid = current_logon_sid_string()?;
-    let sddl = launcher_pipe_sddl(&logon_sid);
-    let sddl_wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let mut security_descriptor = PSECURITY_DESCRIPTOR::default();
-
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION,
-            &mut security_descriptor,
-            None,
-        )
-        .context("Failed to create launcher pipe security descriptor")?;
-    }
-
-    Ok(security_descriptor)
-}
-
 fn launcher_pipe_sddl(logon_sid: &str) -> String {
     format!("D:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GRGW;;;{logon_sid})S:(ML;;NW;;;ME)")
-}
-
-fn current_logon_sid_string() -> anyhow::Result<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-            .context("Failed to open current process token")?;
-
-        let result = logon_sid_string_from_token(token);
-        let _ = CloseHandle(token);
-        result
-    }
-}
-
-fn logon_sid_string_from_token(token: HANDLE) -> anyhow::Result<String> {
-    unsafe {
-        let mut token_info_length = 0;
-        let _ = GetTokenInformation(token, TokenLogonSid, None, 0, &mut token_info_length);
-        anyhow::ensure!(
-            token_info_length >= size_of::<TOKEN_GROUPS>() as u32,
-            "Failed to get current logon SID buffer size"
-        );
-
-        // TOKEN_GROUPS contains pointers; use the same aligned buffer and
-        // fail-closed single-logon-SID check as the server.
-        let word_count = (token_info_length as usize).div_ceil(size_of::<usize>());
-        let mut token_info = vec![0usize; word_count];
-        GetTokenInformation(
-            token,
-            TokenLogonSid,
-            Some(token_info.as_mut_ptr().cast()),
-            token_info_length,
-            &mut token_info_length,
-        )
-        .context("Failed to get current logon SID")?;
-
-        let token_groups = &*(token_info.as_ptr() as *const TOKEN_GROUPS);
-        anyhow::ensure!(
-            token_groups.GroupCount == 1,
-            "Expected one logon SID, got {}",
-            token_groups.GroupCount
-        );
-        let mut sid_string = PWSTR::null();
-        ConvertSidToStringSidW(token_groups.Groups[0].Sid, &mut sid_string)
-            .context("Failed to convert current logon SID to string")?;
-
-        let result = sid_string
-            .to_string()
-            .context("Failed to decode current logon SID string");
-        let _ = LocalFree(HLOCAL(sid_string.as_ptr().cast()));
-        result
-    }
 }
 
 fn create_launcher_command_pipe(
     path: &str,
     first_pipe_instance: bool,
 ) -> anyhow::Result<NamedPipeServer> {
-    let descriptor = create_launcher_pipe_security_descriptor()?;
+    let descriptor = pipe_security_descriptor(&launcher_pipe_sddl(&current_logon_sid_string()?))?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
+        lpSecurityDescriptor: descriptor.as_ptr(),
         bInheritHandle: false.into(),
     };
     let result = unsafe {
@@ -564,9 +513,6 @@ fn create_launcher_command_pipe(
             .first_pipe_instance(first_pipe_instance)
             .create_with_security_attributes_raw(path, addr_of_mut!(attributes) as *mut c_void)
     };
-    unsafe {
-        let _ = LocalFree(HLOCAL(descriptor.0));
-    }
     result.context("Failed to create launcher command pipe")
 }
 
@@ -581,7 +527,7 @@ async fn handle_launcher_command(
         .context("Failed to read launcher command")?;
 
     let result = match parse_launcher_command(&buffer[..size]) {
-        Ok(LauncherCommandKind::RestartServer) => request_server_restart(command_tx),
+        Ok(kind) => request_server_restart(command_tx, kind),
         Err(error) => Err(error),
     };
     let response = launcher_response(result);
@@ -602,14 +548,21 @@ fn parse_launcher_command(bytes: &[u8]) -> anyhow::Result<LauncherCommandKind> {
         .trim()
     {
         LAUNCHER_RESTART_COMMAND => Ok(LauncherCommandKind::RestartServer),
+        LAUNCHER_SETTINGS_RESTART_COMMAND => Ok(LauncherCommandKind::RestartServerGracefully),
         command => anyhow::bail!("Unknown launcher command: {command}"),
     }
 }
 
-fn request_server_restart(command_tx: &Sender<LauncherCommand>) -> anyhow::Result<()> {
+fn request_server_restart(
+    command_tx: &Sender<LauncherCommand>,
+    kind: LauncherCommandKind,
+) -> anyhow::Result<()> {
     let (reply_tx, reply_rx) = mpsc::channel();
     command_tx
-        .send(LauncherCommand::RestartServer { reply: reply_tx })
+        .send(LauncherCommand::RestartServer {
+            kind,
+            reply: reply_tx,
+        })
         .context("Server watchdog is not running")?;
 
     match reply_rx.recv_timeout(LAUNCHER_COMMAND_TIMEOUT) {
@@ -636,35 +589,12 @@ fn load_config() -> AppConfig {
     })
 }
 
-const LLAMA_CPU_AVX2_REQUIRED_DLLS: &[&str] = &[
-    "llama.dll",
-    "ggml.dll",
-    "ggml-base.dll",
-    "ggml-cpu.dll",
-    "ggml-rpc.dll",
-    "llava_shared.dll",
-];
-
-fn has_complete_llama_cpu_avx2_runtime(install_dir: &Path) -> bool {
-    let avx2_dir = install_dir.join("llama_cpu_avx2");
-    LLAMA_CPU_AVX2_REQUIRED_DLLS
-        .iter()
-        .all(|dll| avx2_dir.join(dll).is_file())
-}
-
 fn backend_dir_for_install(
     install_dir: &Path,
     config: &AppConfig,
     cpu_avx2_supported: bool,
 ) -> &'static str {
-    match config.zenzai.backend.as_str() {
-        "cuda" => "llama_cuda",
-        "vulkan" => "llama_vulkan",
-        _ if cpu_avx2_supported && has_complete_llama_cpu_avx2_runtime(install_dir) => {
-            "llama_cpu_avx2"
-        }
-        _ => "llama_cpu",
-    }
+    zenzai_backend_dir(install_dir, &config.zenzai.backend, cpu_avx2_supported)
 }
 
 fn prepend_to_path(path: &Path) -> String {
@@ -680,24 +610,24 @@ enum ServerExit {
 
 enum LauncherCommand {
     RestartServer {
+        kind: LauncherCommandKind,
         reply: Sender<std::result::Result<(), String>>,
     },
 }
 
 enum LauncherCommandKind {
     RestartServer,
+    RestartServerGracefully,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        backend_dir_for_install, launcher_pipe_sddl, launcher_response, parse_launcher_command,
-        process_command, restart_delay_after_server_exit, AppConfig, LauncherCommandKind,
-        LLAMA_CPU_AVX2_REQUIRED_DLLS, SERVER_RESTART_BURST_LIMIT, SERVER_RESTART_COOLDOWN,
-        SERVER_RESTART_DELAY,
+        launcher_pipe_sddl, launcher_response, parse_launcher_command, process_command,
+        restart_delay_after_server_exit, LauncherCommandKind, SERVER_RESTART_BURST_LIMIT,
+        SERVER_RESTART_COOLDOWN, SERVER_RESTART_DELAY,
     };
     use std::collections::VecDeque;
-    use std::fs;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -705,6 +635,14 @@ mod tests {
         assert!(matches!(
             parse_launcher_command(b"restart-server\n").unwrap(),
             LauncherCommandKind::RestartServer
+        ));
+    }
+
+    #[test]
+    fn parse_launcher_command_distinguishes_explicit_settings_restart() {
+        assert!(matches!(
+            parse_launcher_command(b"restart-server-gracefully\n").unwrap(),
+            LauncherCommandKind::RestartServerGracefully
         ));
     }
 
@@ -774,7 +712,7 @@ mod tests {
         // Initialization failure must reach main's gate before children spawn.
         assert!(start_launcher_command_listener(command_tx.clone(), &path).is_err());
         let watchdog = std::thread::spawn(move || {
-            while let Ok(super::LauncherCommand::RestartServer { reply }) = command_rx.recv() {
+            while let Ok(super::LauncherCommand::RestartServer { reply, .. }) = command_rx.recv() {
                 reply.send(Ok(())).unwrap();
             }
         });
@@ -870,50 +808,5 @@ mod tests {
             Some(SERVER_RESTART_COOLDOWN)
         );
         assert!(recent_restarts.is_empty());
-    }
-
-    #[test]
-    fn backend_dir_selects_avx2_only_when_supported_and_complete() {
-        let root = std::env::temp_dir().join(format!(
-            "azookey-launcher-avx2-backend-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-
-        let mut config = AppConfig::default();
-        config.zenzai.backend = "cpu".to_string();
-
-        // Missing llama_cpu_avx2 falls back to llama_cpu even on AVX2 CPUs.
-        assert_eq!(backend_dir_for_install(&root, &config, true), "llama_cpu");
-
-        // Partial llama_cpu_avx2 falls back to llama_cpu.
-        let avx2_dir = root.join("llama_cpu_avx2");
-        fs::create_dir_all(&avx2_dir).unwrap();
-        for dll in &LLAMA_CPU_AVX2_REQUIRED_DLLS[..LLAMA_CPU_AVX2_REQUIRED_DLLS.len() - 1] {
-            fs::write(avx2_dir.join(dll), b"stub").unwrap();
-        }
-        assert_eq!(backend_dir_for_install(&root, &config, true), "llama_cpu");
-
-        // Complete llama_cpu_avx2 is selected when AVX2+FMA is supported,
-        // and bypassed when unsupported.
-        let last_dll = LLAMA_CPU_AVX2_REQUIRED_DLLS.last().unwrap();
-        fs::write(avx2_dir.join(last_dll), b"stub").unwrap();
-        assert_eq!(
-            backend_dir_for_install(&root, &config, true),
-            "llama_cpu_avx2"
-        );
-        assert_eq!(backend_dir_for_install(&root, &config, false), "llama_cpu");
-
-        // Explicit GPU backends are unaffected.
-        config.zenzai.backend = "cuda".to_string();
-        assert_eq!(backend_dir_for_install(&root, &config, true), "llama_cuda");
-        config.zenzai.backend = "vulkan".to_string();
-        assert_eq!(
-            backend_dir_for_install(&root, &config, true),
-            "llama_vulkan"
-        );
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
