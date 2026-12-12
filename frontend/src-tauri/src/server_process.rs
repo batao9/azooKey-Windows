@@ -5,8 +5,6 @@ use std::{
     os::windows::ffi::OsStringExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
 use windows::{
     core::PWSTR,
@@ -28,12 +26,13 @@ use windows::{
 };
 
 const SERVER_EXE_NAME: &str = "azookey-server.exe";
+const LAUNCHER_EXE_NAME: &str = "launcher.exe";
 const PROCESS_SYNCHRONIZE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);
 const SERVER_EXIT_TIMEOUT_MS: u32 = 5_000;
-const WATCHDOG_RESTART_WAIT: Duration = Duration::from_millis(2_500);
+const SERVER_GRACEFUL_EXIT_MS: u32 = 3_000;
 
 pub fn restart_server(config: &AppConfig) -> Result<()> {
-    if ipc_transport::try_request_launcher_server_restart()? {
+    if ipc_transport::try_request_launcher_settings_restart()? {
         return Ok(());
     }
 
@@ -50,11 +49,16 @@ fn restart_server_direct(config: &AppConfig) -> Result<()> {
             .with_context(|| format!("Failed to terminate {SERVER_EXE_NAME} pid={process_id}"))?;
     }
 
-    // Give launcher watchdog a chance to restart its own child first. If the
-    // settings app is running without launcher, fall back to starting the server.
-    thread::sleep(WATCHDOG_RESTART_WAIT);
-
-    if matching_server_process_ids(&target)?.is_empty() {
+    if ipc_transport::try_request_launcher_settings_restart()? {
+        return Ok(());
+    }
+    let launcher_path = server_path.with_file_name(LAUNCHER_EXE_NAME);
+    if launcher_path.is_file() {
+        // Normal installations have a launcher. Let its first-instance pipe
+        // reservation arbitrate concurrent startup (e.g. the logon task) rather
+        // than racing it with a separately started conversion server.
+        start_launcher(&launcher_path)?;
+    } else if matching_server_process_ids(&target)?.is_empty() {
         start_server(&server_path, config)?;
     }
 
@@ -127,7 +131,15 @@ fn terminate_process(process_id: u32) -> Result<()> {
     let process = unsafe { OpenProcess(access, false, process_id)? };
     let _process_guard = HandleGuard(process);
 
+    if let Err(error) = ipc_transport::request_settings_shutdown(process_id) {
+        eprintln!("Graceful server shutdown request was not acknowledged: {error:#}");
+    }
     unsafe {
+        match WaitForSingleObject(process, SERVER_GRACEFUL_EXIT_MS) {
+            WAIT_OBJECT_0 => return Ok(()),
+            WAIT_TIMEOUT => {}
+            event => anyhow::bail!("Unexpected server process wait result: {event:?}"),
+        }
         TerminateProcess(process, 0)?;
         match WaitForSingleObject(process, SERVER_EXIT_TIMEOUT_MS) {
             WAIT_OBJECT_0 => Ok(()),
@@ -167,7 +179,11 @@ fn start_server(server_path: &Path, config: &AppConfig) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .context("Server executable directory not found")?;
-    let backend_path = install_dir.join(backend_dir(config));
+    let backend_path = install_dir.join(shared::zenzai_backend_dir(
+        install_dir,
+        &config.zenzai.backend,
+        shared::zenzai_cpu_avx2_supported(),
+    ));
     let path = prepend_to_path(&backend_path);
 
     Command::new(server_path)
@@ -183,12 +199,18 @@ fn start_server(server_path: &Path, config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn backend_dir(config: &AppConfig) -> &'static str {
-    match config.zenzai.backend.as_str() {
-        "cuda" => "llama_cuda",
-        "vulkan" => "llama_vulkan",
-        _ => "llama_cpu",
-    }
+fn start_launcher(launcher_path: &Path) -> Result<()> {
+    let install_dir = launcher_path
+        .parent()
+        .context("Launcher directory missing")?;
+    Command::new(launcher_path)
+        .current_dir(install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to start {}", launcher_path.display()))?;
+    Ok(())
 }
 
 fn zenzai_cpu_supported_env() -> &'static str {

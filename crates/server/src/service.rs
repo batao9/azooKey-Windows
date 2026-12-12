@@ -172,6 +172,7 @@ pub(crate) fn valid_jev_request(request: &shared::proto::RerankCandidatesRequest
 pub struct MyAzookeyService {
     pub(crate) mutation_lock: Arc<tokio::sync::Mutex<CompositionOwner>>,
     config_update_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) shutdown_requested: Arc<tokio::sync::Notify>,
 }
 
 fn release_composition_state() {
@@ -188,6 +189,20 @@ fn release_composition_state_for_recovery() {
 
 #[tonic::async_trait]
 impl AzookeyService for MyAzookeyService {
+    async fn request_shutdown(
+        &self,
+        request: Request<shared::proto::RequestShutdownRequest>,
+    ) -> Result<Response<shared::proto::RequestShutdownResponse>, Status> {
+        PipeClient::authorize_management(&request)?;
+        if request.get_ref().expected_process_id != std::process::id() {
+            return Err(Status::failed_precondition(
+                "server process no longer matches",
+            ));
+        }
+        self.shutdown_requested.notify_one();
+        Ok(Response::new(shared::proto::RequestShutdownResponse {}))
+    }
+
     async fn rerank_candidates(
         &self,
         request: Request<shared::proto::RerankCandidatesRequest>,
