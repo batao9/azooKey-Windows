@@ -604,7 +604,7 @@ func hiraganaToKatakana(_ text: String) -> String {
 
     for scalar in text.unicodeScalars {
         let value = scalar.value
-        if (0x3041...0x3096).contains(value), let converted = UnicodeScalar(value + 0x60) {
+        if (0x3041...0x3096).contains(value) || (0x309D...0x309E).contains(value), let converted = UnicodeScalar(value + 0x60) {
             scalars.append(converted)
         } else {
             scalars.append(scalar)

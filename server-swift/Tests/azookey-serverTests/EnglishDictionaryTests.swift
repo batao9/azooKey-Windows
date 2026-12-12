@@ -643,12 +643,13 @@ func englishDictionaryPerformance() async throws {
                     let start = Date()
                     try #require(applyLoadedConfig(at: settings, startingUp: startup))
                     let loaded = Date()
+                    #expect(reconversionDictionary.inferReadings(for: marker).contains("ジショマツビ"))
                     converter.stopComposition()
                     var text = ComposingText()
                     text.insertAtCursorPosition("ジショマツビ", inputStyle: .direct)
                     let results = converter.requestCandidates(text, options: englishOptions()).mainResults
                     print("USER_DICTIONARY count=\(count) startup=\(startup) load_ms=\(loaded.timeIntervalSince(start)*1000) conversion_ms=\(Date().timeIntervalSince(loaded)*1000)")
-                    #expect(results.contains { $0.text == marker })
+                    #expect(results.filter { $0.text == marker }.count == 1, "Candidates: \(results.map(\.text))")
                 }
             }
         }

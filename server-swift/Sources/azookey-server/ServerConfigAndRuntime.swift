@@ -197,10 +197,6 @@ enum RomajiInputStyleSelection: Equatable {
     case custom
 }
 
-private func normalizeReading(_ reading: String) -> String {
-    reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
-}
-
 func resolveRomajiInputStyleSelection(
     rows: [RomajiTableRow]?
 ) -> RomajiInputStyleSelection {
@@ -558,7 +554,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
                 continue
             }
 
-            let normalizedReading = normalizeReading(reading)
+            let normalizedReading = hiraganaToKatakana(reading.precomposedStringWithCanonicalMapping)
             let key = normalizedReading + "\u{0}" + word
             if seen.contains(key) {
                 continue
@@ -628,7 +624,8 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
         warmupOptions: serverState.bundledDictionaryConfigurationInitialized && currentEffectiveZenzaiEnabled && previousModelReady && !backendChanged
             ? getOptions(zenzaiEnabled: true, requestRichCandidates: serverRuntimeRequestRichCandidates) : nil,
         prepareAsynchronously: serverState.bundledDictionaryConfigurationInitialized && !backendChanged)
-    serverState.converter.importDynamicUserDictionary(conversionDictionary)
+    // Exact lookups also cover long readings pruned by the static dictionary's prefix search.
+    serverState.converter.importDynamicUserDictionary(conversionDictionary, shortcuts: dynamicUserDictionary)
     serverState.reconversionDictionary.replaceUserEntries(dynamicUserDictionary)
     prepareMixedInputConversion(reset: previousMixedInput != ((serverState.config["experimentalMixedInput"] as? Bool) ?? false)
         || previousUsedCustomRomajiTable != currentUsedCustomRomajiTable)
