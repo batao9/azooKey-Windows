@@ -78,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     initialize(parent_dir_str).map_err(std::io::Error::other)?;
 
     let service = MyAzookeyService::default();
+    let shutdown_requested = service.shutdown_requested.clone();
 
     tokio::spawn(async {
         let mut interval =
@@ -160,13 +161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     })?;
 
-    async fn wait_for_shutdown_signal() {
+    async fn wait_for_shutdown_signal(shutdown_requested: &tokio::sync::Notify) {
         let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
         let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
         let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff().ok();
         let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
 
         tokio::select! {
+            _ = shutdown_requested.notified() => {}
             _ = async {
                 match ctrl_c.as_mut() {
                     Some(signal) => {
@@ -209,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_result = Server::builder()
         .add_service(AzookeyServiceServer::new(service))
         .add_service(reflection_service)
-        .serve_with_incoming_shutdown(incoming, wait_for_shutdown_signal())
+        .serve_with_incoming_shutdown(incoming, wait_for_shutdown_signal(&shutdown_requested))
         .await;
 
     swift_flush_learning_selection_overrides();
