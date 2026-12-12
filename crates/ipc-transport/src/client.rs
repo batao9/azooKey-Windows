@@ -55,7 +55,9 @@ pub fn try_request_launcher_settings_restart() -> Result<bool> {
 
 #[cfg(windows)]
 fn request_launcher_restart(command: &[u8]) -> Result<bool> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
         let Some(mut client) = open_launcher_pipe().await? else {
             return Ok(false);

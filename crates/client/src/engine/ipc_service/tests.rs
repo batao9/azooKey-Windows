@@ -21,6 +21,18 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn ipc_worker_progresses_without_host_block_on() {
+    let runtime = IPCService::runtime().unwrap();
+    assert_eq!(runtime.metrics().num_workers(), 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
 struct NeverResponds {
     dropped: Arc<AtomicBool>,
 }
