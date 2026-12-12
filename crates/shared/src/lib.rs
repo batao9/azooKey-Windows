@@ -29,7 +29,7 @@ pub use config::{
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
 };
-pub use cpu::{zenzai_cpu_avx2_supported, zenzai_cpu_backend_supported};
+pub use cpu::{zenzai_backend_dir, zenzai_cpu_avx2_supported, zenzai_cpu_backend_supported};
 #[cfg(windows)]
 pub use pipe::open_named_pipe_client_handle;
 pub use pipe::{launcher_pipe_path, server_pipe_path, ui_pipe_path};

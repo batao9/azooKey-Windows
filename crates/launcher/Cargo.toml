@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = { workspace = true }
+ipc-transport = { workspace = true, features = ["settings-restart", "pipe-security"] }
 shared = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 
@@ -12,6 +13,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 workspace = true
 features = [
     "Win32_Foundation",
-    "Win32_Security_Authorization",
+    "Win32_Security",
     "Win32_System_Threading",
 ]

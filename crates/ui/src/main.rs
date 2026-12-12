@@ -200,6 +200,7 @@ fn update_candidate_list(
     candidate_webview: &wry::WebView,
     candidates: &[String],
     selected_index: Option<i32>,
+    list_id: u32,
 ) {
     match serde_json::to_string(candidates) {
         Ok(candidates) => {
@@ -208,7 +209,10 @@ fn update_candidate_list(
                 .unwrap_or_else(|| "null".to_string());
             evaluate_script(
                 candidate_webview,
-                &format!("updateCandidates({}, {})", candidates, selected_index),
+                &format!(
+                    "updateCandidates({}, {}, {list_id})",
+                    candidates, selected_index
+                ),
             );
         }
         Err(error) => {
@@ -325,6 +329,10 @@ fn keep_windows_topmost(
 #[derive(Debug)]
 pub enum UserEvent {
     UpdateHeight(i32),
+    Select {
+        id: u32,
+        index: i32,
+    },
     UpdateRubySize {
         request_id: u32,
         width: f64,
@@ -376,7 +384,16 @@ async fn main() -> anyhow::Result<()> {
         .with_ipc_handler(move |message| {
             if let Ok(message) = serde_json::from_str::<serde_json::Value>(message.body()) {
                 if let Some(type_value) = message.get("type") {
-                    if type_value == "resize" {
+                    if type_value == "select" {
+                        if let (Some(id), Some(index)) = (
+                            message["id"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                            message["index"]
+                                .as_u64()
+                                .and_then(|v| i32::try_from(v).ok()),
+                        ) {
+                            send_user_event(&proxy_clone, UserEvent::Select { id, index });
+                        }
+                    } else if type_value == "resize" {
                         if let Some(height) = message.get("height") {
                             let height = height.as_f64().unwrap_or(0.0);
                             send_user_event(&proxy_clone, UserEvent::UpdateHeight(height as i32));
@@ -432,6 +449,11 @@ async fn main() -> anyhow::Result<()> {
     let mut last_candidate_rect: Option<CandidateRect> = None;
     let mut current_reading = String::new();
     let mut current_candidate_list_visible = true;
+    let mut list_id = 0u32;
+    let mut click_target: Option<(
+        usize,
+        tokio::sync::watch::Sender<shared::proto::CandidateClick>,
+    )> = None;
     let mut current_window_visible = false;
     let mut current_ruby_size_request_id = 0_u32;
     let mut current_ruby_size_ready = false;
@@ -459,6 +481,18 @@ async fn main() -> anyhow::Result<()> {
                 }
                 UserEvent::UpdateInputMethod(input_method) => {
                     update_indicator(&indicator_webview, &input_method);
+                }
+                UserEvent::Select { id, index } => {
+                    if id == list_id && current_window_visible && current_candidate_list_visible {
+                        if let Some((count, tx)) = &click_target {
+                            if (index as usize) < *count {
+                                tx.send_modify(|click| {
+                                    click.sequence = click.sequence.wrapping_add(1);
+                                    click.index = index;
+                                });
+                            }
+                        }
+                    }
                 }
                 UserEvent::UpdateHeight(height) => {
                     let width = candidate_window.inner_size().width;
@@ -566,6 +600,7 @@ async fn main() -> anyhow::Result<()> {
                             );
                         }
                         WindowAction::Hide => {
+                            click_target = None;
                             current_window_visible = false;
                             current_reading.clear();
                             current_ruby_size_ready = false;
@@ -620,7 +655,8 @@ async fn main() -> anyhow::Result<()> {
                             current_candidate_list_visible = true;
                             set_candidate_list_visible(&candidate_webview, true);
                             set_candidate_window_width(&candidate_window, &candidates);
-                            update_candidate_list(&candidate_webview, &candidates, None);
+                            click_target = None;
+                            update_candidate_list(&candidate_webview, &candidates, None, 0);
                             if let Some(rect) = last_candidate_rect {
                                 place_candidate_windows(
                                     &candidate_window,
@@ -674,6 +710,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                         WindowAction::UpdateCandidateWindow {
+                            clicks,
                             visible,
                             position,
                             candidates,
@@ -712,12 +749,18 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
 
+                            if visible == Some(false) || input_mode.is_some() {
+                                click_target = None;
+                            }
                             if let Some(ref candidates) = candidates {
+                                list_id = list_id.wrapping_add(1).max(1);
+                                click_target = clicks.map(|tx| (candidates.len(), tx));
                                 set_candidate_window_width(&candidate_window, candidates);
                                 update_candidate_list(
                                     &candidate_webview,
                                     candidates,
                                     selected_index,
+                                    list_id,
                                 );
                             }
 
