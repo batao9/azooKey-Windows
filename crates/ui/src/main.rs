@@ -134,10 +134,14 @@ fn set_and_place_ruby_window(
     measured_size: RubyMeasuredSize,
     vertical_adjustment: i32,
 ) {
+    let scale = ruby_window.scale_factor();
     set_ruby_window_measured_size(ruby_window, Some(rect), measured_size);
     place_ruby_window(ruby_window, rect, vertical_adjustment);
-    set_ruby_window_measured_size(ruby_window, Some(rect), measured_size);
-    place_ruby_window(ruby_window, rect, vertical_adjustment);
+    // Moving across monitors can change the physical size of a logical pixel.
+    if ruby_window.scale_factor() != scale {
+        set_ruby_window_measured_size(ruby_window, Some(rect), measured_size);
+        place_ruby_window(ruby_window, rect, vertical_adjustment);
+    }
 }
 
 fn ruby_clearance<'a>(
@@ -185,11 +189,11 @@ fn logical_width_for_physical_width(physical_width: u32, scale_factor: f64) -> f
 }
 
 fn set_candidate_window_width(candidate_window: &tao::window::Window, candidates: &[String]) {
-    let height = candidate_window.inner_size().height;
-    candidate_window.set_inner_size(PhysicalSize::new(
-        candidate_window_width(candidates),
-        height,
-    ));
+    let size = candidate_window.inner_size();
+    let width = candidate_window_width(candidates);
+    if size.width != width {
+        candidate_window.set_inner_size(PhysicalSize::new(width, size.height));
+    }
 }
 
 fn update_candidate_list(
@@ -550,7 +554,6 @@ async fn main() -> anyhow::Result<()> {
                                 current_reading_vertical_adjustment,
                             ),
                         );
-                        place_ruby_window(&ruby_window, rect, current_reading_vertical_adjustment);
                     } else {
                         set_ruby_window_measured_size(&ruby_window, None, measured_size);
                     }
@@ -640,13 +643,6 @@ async fn main() -> anyhow::Result<()> {
                                     current_reading_vertical_adjustment,
                                 ),
                             );
-                            if current_ruby_size_ready && !current_reading.is_empty() {
-                                place_ruby_window(
-                                    &ruby_window,
-                                    rect,
-                                    current_reading_vertical_adjustment,
-                                );
-                            }
                             show_ruby_window_if_ready(
                                 &ruby_window,
                                 current_window_visible,
@@ -739,7 +735,7 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
 
-                            if let Some(ref reading) = reading {
+                            if let Some(reading) = reading.as_ref().filter(|value| **value != current_reading) {
                                 let keep_current_ruby_size =
                                     !reading.is_empty() && current_ruby_measured_size.is_some();
                                 current_reading = reading.clone();
@@ -808,13 +804,6 @@ async fn main() -> anyhow::Result<()> {
                                         current_reading_vertical_adjustment,
                                     ),
                                 );
-                                if current_ruby_size_ready && !current_reading.is_empty() {
-                                    place_ruby_window(
-                                        &ruby_window,
-                                        rect,
-                                        current_reading_vertical_adjustment,
-                                    );
-                                }
                                 show_ruby_window_if_ready(
                                     &ruby_window,
                                     current_window_visible,

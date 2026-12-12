@@ -185,6 +185,7 @@ fn candidate_html() -> String {
                     } = CandidateScroller;
                     let currentCandidates = [];
                     let listId = 0;
+                    let lastHeight = null;
                     let currentSelectionIndex = 0;
                     let currentItemHeight = 0;
                     let renderedRangeStart = -1;
@@ -416,6 +417,8 @@ fn candidate_html() -> String {
                                           parseInt(window.getComputedStyle(body).paddingBottom);
                         const totalHeight = candidateListHeight + footerHeight + mainPadding + bodyPadding;
                         
+                        if (lastHeight === totalHeight) return;
+                        lastHeight = totalHeight;
                         window.ipc.postMessage(JSON.stringify({
                             type: 'resize',
                             height: totalHeight
