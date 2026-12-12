@@ -1,10 +1,13 @@
-//! Recovery-only continuation after the host has had a message turn to consume
+//! TSF-thread candidate clicks and recovery continuation after the host has had a message turn to consume
 //! an IMM32 partial result. No timer, wait, worker thread, or per-key window.
 use std::{
     cell::{Cell, RefCell},
     fmt,
     rc::{Rc, Weak},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicI32, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use windows::{
     core::{w, Error, PCWSTR},
@@ -19,6 +22,7 @@ use windows::{
 };
 
 const PREPARE: u32 = WM_APP + 0x203;
+const CLICK: u32 = WM_APP + 0x205;
 const RUN: u32 = WM_APP + 0x204;
 static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
 
@@ -78,7 +82,20 @@ impl MessagePoster {
     }
 }
 
+struct ClickListener {
+    revision: crate::engine::window_state::CandidateWindowRevision,
+    task: tokio::task::JoinHandle<()>,
+    dispatch: Rc<dyn Fn()>,
+}
+
+impl Drop for ClickListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct State {
+    clicks: RefCell<Option<ClickListener>>,
     hwnd: Cell<HWND>,
     dispatch: Rc<NativeDispatch>,
     callback: RefCell<Option<Box<dyn FnOnce()>>>,
@@ -208,6 +225,7 @@ impl NativeReplay {
             }
         };
         let state = Rc::new(State {
+            clicks: RefCell::new(None),
             hwnd: Cell::new(hwnd),
             dispatch: dispatch.clone(),
             callback: RefCell::new(None),
@@ -228,6 +246,47 @@ impl NativeReplay {
             class,
             instance,
         })
+    }
+
+    pub(crate) fn listen_for_clicks(
+        &self,
+        ipc: &crate::engine::ipc_service::IPCService,
+        revision: crate::engine::window_state::CandidateWindowRevision,
+        apply: impl Fn(i32) + 'static,
+    ) {
+        if self
+            .state
+            .clicks
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| l.revision == revision && !l.task.is_finished())
+        {
+            return;
+        }
+        let hwnd = self.state.hwnd.get().0 as usize;
+        let latest = Arc::new(AtomicI32::new(-1));
+        let pending = latest.clone();
+        let Some(task) = ipc.listen_for_clicks(revision, move |index| {
+            if pending.swap(index, Ordering::Relaxed) >= 0 {
+                return true;
+            }
+            unsafe { PostMessageW(HWND(hwnd as _), CLICK, WPARAM(0), LPARAM(0)) }.is_ok()
+        }) else {
+            return;
+        };
+        // Never trust window message parameters as candidate indices.
+        let input = self.state.dispatch.clone();
+        let dispatch = Rc::new(move || {
+            let index = latest.swap(-1, Ordering::Relaxed);
+            if index >= 0 && input.depth.get() == 0 {
+                apply(index);
+            }
+        });
+        self.state.clicks.replace(Some(ClickListener {
+            revision,
+            task,
+            dispatch,
+        }));
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -275,6 +334,14 @@ unsafe extern "system" fn wndproc(
         state.hwnd.set(HWND::default());
         state.cancel();
         drop(Rc::from_raw(pointer));
+    } else if message == CLICK {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let callback = state.clicks.borrow().as_ref().map(|l| l.dispatch.clone());
+            if let Some(callback) = callback {
+                callback();
+            }
+        }));
+        return LRESULT(0);
     } else if message == PREPARE || message == RUN {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             state.message(message, wparam.0)

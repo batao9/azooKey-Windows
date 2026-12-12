@@ -219,24 +219,107 @@ impl TextServiceFactory {
 
     fn finish_candidate_window_request(
         &self,
+        ipc: &IPCService,
         scope: CandidateWindowRequestScope,
         delivery: WindowRpcDelivery,
         visible: Option<bool>,
     ) -> Result<()> {
+        if !self.candidate_window_request_is_current(scope) {
+            return Ok(());
+        }
         let mut service = self.borrow_mut()?;
-        if service.mode_switch_generation == scope.composition_generation {
+        service
+            .candidate_window_sync_state
+            .acknowledge(scope.candidate_generation, delivery.candidate_revision());
+        if delivery.was_sent() {
             service
-                .candidate_window_sync_state
-                .acknowledge(scope.candidate_generation, delivery.candidate_revision());
-            if service.candidate_window_sync_state.generation == scope.candidate_generation
-                && delivery.was_sent()
-            {
-                service
-                    .candidate_window_visibility_state
-                    .apply_visibility_update(visible);
+                .candidate_window_visibility_state
+                .apply_visibility_update(visible);
+        }
+        let state = service.candidate_window_sync_state;
+        drop(service);
+        if state.visible && state.candidate_list_visible && state.revision.is_some() {
+            if let Err(error) = self.listen_for_candidate_clicks(ipc, scope) {
+                tracing::debug!(?error, "Candidate click unavailable");
             }
         }
         Ok(())
+    }
+
+    fn listen_for_candidate_clicks(
+        &self,
+        ipc: &IPCService,
+        scope: CandidateWindowRequestScope,
+    ) -> Result<()> {
+        use windows::core::AsImpl;
+        self.ensure_native_replay()?;
+        if !self.candidate_window_request_is_current(scope) {
+            return Ok(());
+        }
+        let service = self.borrow()?;
+        let Some(revision) = service.candidate_window_sync_state.revision else {
+            return Ok(());
+        };
+        if let (Some(replay), Some(owner)) = (&service.native_replay, service.this.clone()) {
+            replay.listen_for_clicks(ipc, revision, move |index| {
+                let factory: &TextServiceFactory = unsafe { owner.as_impl() };
+                if let Err(error) = factory.apply_candidate_click(scope, revision, index) {
+                    tracing::debug!(?error, "Candidate click ignored");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn apply_candidate_click(
+        &self,
+        scope: CandidateWindowRequestScope,
+        revision: crate::engine::window_state::CandidateWindowRevision,
+        index: i32,
+    ) -> Result<()> {
+        use crate::engine::{client_action::SetSelectionType, state::IMEState};
+        if self.native_replay_pending()? || IMEState::keyboard_disabled().unwrap_or(true) {
+            return Ok(());
+        }
+        let _dispatch = self.native_dispatch_guard()?;
+        let manager = self.borrow()?.thread_mgr()?;
+        if !unsafe { manager.IsThreadFocus()? }.as_bool() {
+            return Ok(());
+        }
+        let focused = unsafe { manager.GetFocus()?.GetTop()? };
+        if !self.candidate_window_request_is_current(scope) {
+            return Ok(());
+        }
+        {
+            let service = self.borrow()?;
+            let state = service.candidate_window_sync_state;
+            let composition = service.borrow_composition()?;
+            if !state.visible
+                || !state.candidate_list_visible
+                || state.revision != Some(revision)
+                || !service
+                    .context
+                    .as_ref()
+                    .is_some_and(|ctx| crate::tsf::has_same_com_identity(ctx, &focused))
+                || service.disabled_context_observed
+                || composition.tip_composition.is_none()
+                || !matches!(
+                    composition.state,
+                    CompositionState::Composing | CompositionState::Previewing
+                )
+                || index as usize >= composition.candidates.texts.len()
+            {
+                return Ok(());
+            }
+        }
+        self.cancel_jev_conversion();
+        if !self.candidate_window_request_is_current(scope) {
+            return Ok(());
+        }
+        self.handle_action(
+            &[ClientAction::SetSelection(SetSelectionType::Number(index))],
+            CompositionState::Previewing,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -301,7 +384,7 @@ impl TextServiceFactory {
                 )
             },
         )?;
-        self.finish_candidate_window_request(scope, delivery, None)
+        self.finish_candidate_window_request(ipc_service, scope, delivery, None)
     }
 
     #[inline]
@@ -466,7 +549,7 @@ impl TextServiceFactory {
                 || self.candidate_window_request_is_current(scope),
                 || None,
             )?;
-            self.finish_candidate_window_request(scope, delivery, visible)?;
+            self.finish_candidate_window_request(ipc_service, scope, delivery, visible)?;
             Ok(())
         })();
 
