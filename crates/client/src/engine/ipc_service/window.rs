@@ -41,6 +41,28 @@ enum WindowUpdateAttempt {
 
 // implement methods to interact with candidate window server
 impl IPCService {
+    pub(crate) fn listen_for_clicks(
+        &self,
+        revision: CandidateWindowRevision,
+        post: impl Fn(i32) -> bool + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut client = self.window_client.clone()?;
+        Some(self.runtime.spawn(async move {
+            let mut query = shared::proto::WaitCandidateClickRequest {
+                server_session_id: revision.server_session_id,
+                candidate_revision: revision.candidate_revision,
+                after_sequence: 0,
+            };
+            while let Ok(response) = client.wait_candidate_click(query).await {
+                let click = response.into_inner();
+                if click.index < 0 || click.sequence <= query.after_sequence || !post(click.index) {
+                    break;
+                }
+                query.after_sequence = click.sequence;
+            }
+        }))
+    }
+
     fn ensure_window_client(
         &mut self,
         operation: &str,

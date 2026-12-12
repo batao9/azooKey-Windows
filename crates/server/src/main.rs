@@ -78,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     initialize(parent_dir_str).map_err(std::io::Error::other)?;
 
     let service = MyAzookeyService::on_current_thread();
+    let shutdown_requested = service.shutdown_requested.clone();
 
     tokio::spawn(async {
         let mut interval =
@@ -139,7 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rpc = tokio::task::spawn_blocking(move || serve_rpc(service, stopped));
     let result = tokio::select! {
         result = &mut rpc => result,
-        _ = wait_for_shutdown_signal() => {
+        _ = wait_for_shutdown_signal(&shutdown_requested) => {
             // Flush on Swift's thread before draining connected clients.
             swift_flush_learning_selection_overrides();
             let _ = stop.send(());
@@ -198,13 +199,14 @@ async fn serve_rpc(
         })
 }
 
-async fn wait_for_shutdown_signal() {
+async fn wait_for_shutdown_signal(shutdown_requested: &tokio::sync::Notify) {
     let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
     let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
     let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff().ok();
     let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
 
     tokio::select! {
+        _ = shutdown_requested.notified() => {}
         _ = async {
             match ctrl_c.as_mut() {
                 Some(signal) => {

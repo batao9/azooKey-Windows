@@ -1,4 +1,53 @@
 #[tokio::test]
+async fn settings_shutdown_requires_desktop_identity_and_current_process() {
+    use azookey_server::PipeClient;
+    use shared::proto::{azookey_service_server::AzookeyService, RequestShutdownRequest};
+    use tonic::{Code, Request};
+
+    let service = crate::service::MyAzookeyService::default();
+    let pid = std::process::id();
+    let request = |expected_process_id, management_allowed| {
+        let mut request = Request::new(RequestShutdownRequest {
+            expected_process_id,
+        });
+        request
+            .extensions_mut()
+            .insert(PipeClient::new(management_allowed));
+        request
+    };
+
+    assert_eq!(
+        service
+            .request_shutdown(request(pid, false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        service
+            .request_shutdown(request(0, true))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert!(tokio::time::timeout(
+        std::time::Duration::ZERO,
+        service.shutdown_requested.notified()
+    )
+    .await
+    .is_err());
+    service.request_shutdown(request(pid, true)).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::ZERO,
+        service.shutdown_requested.notified(),
+    )
+    .await
+    .expect("request for the running server must signal shutdown");
+}
+
+#[tokio::test]
 async fn jev_denied_request_never_waits_for_composition_lock() {
     use shared::proto::azookey_service_server::AzookeyService;
     let service = crate::service::MyAzookeyService::default();
