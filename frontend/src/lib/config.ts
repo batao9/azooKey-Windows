@@ -17,6 +17,11 @@ type UpdateConfigResponse = {
     message?: string | null;
 };
 
+type ZenzaiSettings = {
+    zenzai: AppConfig["zenzai"];
+    backend_restart_pending: boolean;
+};
+
 type UpdateInstallResult = {
     status: string;
     exit_code?: number | null;
@@ -34,8 +39,11 @@ const enqueueConfigUpdate = createSerialTaskQueue();
 export const getConfigAfterPendingUpdates = async (): Promise<AppConfig> =>
     enqueueConfigUpdate(() => invoke<AppConfig>("get_config"));
 
-export const restartConversionServer = (zenzaiBackend?: string): Promise<void> =>
-    enqueueConfigUpdate(() => invoke<void>("restart_server", { zenzaiBackend }));
+export const getZenzaiSettingsAfterPendingUpdates = (): Promise<ZenzaiSettings> =>
+    enqueueConfigUpdate(() => invoke<ZenzaiSettings>("get_zenzai_settings"));
+
+export const restartConversionServer = (zenzaiBackend?: string): Promise<boolean> =>
+    enqueueConfigUpdate(() => invoke<boolean>("restart_server", { zenzaiBackend }));
 
 export const showConfigStartupNoticeOnce = async () => {
     try {
