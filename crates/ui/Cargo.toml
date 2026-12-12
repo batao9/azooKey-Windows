@@ -25,3 +25,6 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
 ]
+
+[dev-dependencies]
+ipc-transport = { workspace = true, features = ["test-util"] }
