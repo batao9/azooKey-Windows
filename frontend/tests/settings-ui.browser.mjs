@@ -124,7 +124,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByRole("button", { name: "設定メニューを開閉", exact: true }).click();
         const rail = page.locator('[data-slot="sidebar"][data-state="collapsed"]');
         await rail.waitFor();
-        for (const name of ["入力と文字", "変換と候補", "キーとローマ字", "ユーザ辞書", "詳細設定", /Azookeyについて/]) {
+        for (const name of ["入力と文字", "変換と候補", "キーとローマ字", "ユーザ辞書", "詳細設定", /azooKeyについて/]) {
             const link = page.getByRole("link", { name, exact: typeof name === "string" });
             await assertInViewport(link, page);
             assert.ok(await link.locator("svg").isVisible(), "collapsed sidebar retains each navigation icon");
@@ -296,7 +296,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         assert.deepEqual(await page.evaluate(() => window.settingsTest.restartBackends), ["cpu", "cpu"]);
         assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "cpu");
         await page.getByLabel("変換プロファイル", { exact: true }).fill("latest profile");
-        await page.getByRole("link", { name: /Azookeyについて/ }).click();
+        await page.getByRole("link", { name: /azooKeyについて/ }).click();
         await page.waitForFunction(() => window.settingsTest.config.zenzai.profile === "latest profile");
         await page.getByText("不具合報告・要望", { exact: true }).waitFor();
         assert.equal(await page.getByText(/Discord/).count(), 0);
@@ -333,7 +333,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         assert.ok(await recheckButton.isDisabled(), "rechecking must not reset the launched state");
         await page.getByRole("link", { name: "入力と文字", exact: true }).click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await page.getByRole("link", { name: /Azookeyについて/ }).click();
+        await page.getByRole("link", { name: /azooKeyについて/ }).click();
         await page.getByText("アップデートを開始しました。完了までお待ちください。", { exact: true }).waitFor();
         assert.ok(await updateButton.isDisabled(), "launch protection must survive navigation");
         await updateButton.evaluate((button) => button.click());
