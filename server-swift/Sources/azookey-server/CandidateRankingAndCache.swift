@@ -851,8 +851,12 @@ func cursorPrefixBoundaryFirstClauseResults(
           let entries = serverState.reconversionDictionary.userWordsByReading[hiraganaToKatakana(inputData.convertTarget)] else {
         return result
     }
-    let count = inputData.convertTarget.count
-    var seen = Set(result.primary.mainResults.lazy.filter { $0.rubyCount == count }.map(\.text))
+    supplementExactUserWords(&result.primary.mainResults, entries: entries, count: inputData.convertTarget.count)
+    return result
+}
+
+func supplementExactUserWords(_ candidates: inout [Candidate], entries: [DicdataElement], count: Int) {
+    var seen = Set(candidates.lazy.filter { $0.rubyCount == count }.map(\.text))
     var missing: [Candidate] = []
     for entry in entries where seen.insert(entry.word).inserted {
         missing.append(Candidate(
@@ -860,8 +864,13 @@ func cursorPrefixBoundaryFirstClauseResults(
             lastMid: entry.mid, data: [entry]
         ))
     }
-    result.primary.mainResults.insert(contentsOf: missing, at: 0)
-    return result
+    guard !missing.isEmpty else { return }
+    // Keep converter ranking when it already selected a registered homophone.
+    if missing.count < entries.count {
+        candidates.append(contentsOf: missing)
+    } else {
+        candidates.insert(contentsOf: missing, at: 0)
+    }
 }
 
 private let maxPendingRomajiConsonantSuffixLength = 3

@@ -669,3 +669,11 @@ func englishDictionaryPerformance() async throws {
         }
     }
 }
+
+@Test func missingHomophonePreservesRankedUserWord() {
+    let first = DicdataElement(word: "優先語", ruby: "ヨミ", cid: 1288, mid: 501, value: -5)
+    let other = DicdataElement(word: "追加語", ruby: "ヨミ", cid: 1288, mid: 501, value: -6)
+    var ranked = [Candidate(text: first.word, value: -5, composingCount: .surfaceCount(2), lastMid: first.mid, data: [first])]
+    supplementExactUserWords(&ranked, entries: [first, other], count: 2)
+    #expect(ranked.map(\.text) == [first.word, other.word])
+}
