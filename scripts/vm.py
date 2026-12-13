@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -102,7 +103,7 @@ def validate_command_profile(profile, command):
         raise VmError('Toolchain preparation requires a build profile')
     if command in ('build', 'test') and profile.get('role') != 'build':
         raise VmError('Build/test commands require a build profile')
-    if command in ('stage', 'install') and profile.get('role') not in ('manual', 'disposable'):
+    if command in ('stage', 'install', 'installer-test', 'updater-test') and profile.get('role') not in ('manual', 'disposable'):
         raise VmError('Installation requires a manual or disposable profile')
 
 
@@ -278,12 +279,15 @@ class VM:
                 '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
                 f'{self.p["user"]}@{self.p["host"]}']
 
+    def ps_command(self, code):
+        code = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false); " + code
+        encoded = base64.b64encode(code.encode('utf-16le')).decode()
+        return self.ssh_args() + ['powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + encoded]
+
     def ps(self, code, timeout=None):
         if timeout is None:
             timeout = self.p.get('query_timeout', 15)
-        code = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false); " + code
-        encoded = base64.b64encode(code.encode('utf-16le')).decode()
-        return self.capture(self.ssh_args() + ['powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + encoded], timeout).stdout
+        return self.capture(self.ps_command(code), timeout).stdout
 
     def ready(self, seconds=90):
         end = time.monotonic() + seconds
@@ -551,19 +555,22 @@ class VM:
             self.finish_operation()
         return result
 
-    def environment(self):
-        env = dict(os.environ)
-        # Prevent stale ambient destructive-test flags from leaking into an ordinary build.
-        for key in list(env):
-            if key.startswith(('VERIFY_', 'RESTORE_', 'DISCARD_SAVED_STATE_', 'STAGING_VM_')) or key == 'UNINSTALL_AFTER_INSTALL':
-                del env[key]
-        env.update(VM_NAME=self.p['vm'], SNAPSHOT_NAME=self.p.get('snapshot', ''),
-                   SSH_USER=self.p['user'], SSH_PORT=str(self.p['port']), SSH_KEY=self.p['key'],
-                   SSH_HOST=self.p['host'], VBOX_MANAGE=self.p['vbox'], STAGING_VM_NAME='',
-                   VM_GUEST_CACHE_ROOT=self.p.get('guest_cache_root', ''),
-                   RESTORE_BEFORE_BUILD='0', RESTORE_AFTER_BUILD='0', RESTORE_BEFORE_TEST='0',
-                   RESTORE_AFTER_TEST='0', PRUNE_ORPHAN_MEDIA_AFTER_RESTORE='0', VM_LIFECYCLE_EXTERNAL='1')
-        return env
+    def job(self, name, parameters, timeout=14400):
+        # Stream long jobs to the controller log so the idle watchdog sees progress.
+        token, local = script_artifact(ROOT / 'scripts' / f'vm-{name}.ps1', self.directory)
+        remote = self.remote + '\\' + token + '.ps1'
+        self.transfer(str(local), remote)
+        args = ''.join(f' -{key}' if value is True else f' -{key} {ps_quote(value)}'
+                       for key, value in parameters.items() if value is not False)
+        command = self.ps_command(f'& {ps_quote(remote)}{args}; if (!$?) {{exit 1}}')
+        self.run_operation(name, command, timeout=timeout, remote_script=remote)
+
+    def upload_installer(self, artifact, remote):
+        path, _, digest = artifact
+        self.transfer(str(path), remote, timeout=300)
+        actual = self.ps(f'(Get-FileHash -LiteralPath {ps_quote(remote)} -Algorithm SHA256).Hash', timeout=120)
+        if actual.strip().lower() != digest:
+            raise VmError('Transferred installer hash mismatch', 'failed')
 
     def stage(self, installer, leave_running, prepared=None):
         installer, expected, digest = prepared if prepared is not None else installer_artifact(installer)
@@ -619,6 +626,136 @@ def ownership(profile, lock_root, allow_pending=False):
         yield reservation
 
 
+INSTALL_CASES = ('LegacyNsisMigration', 'MissingLegacyNsisUninstaller', 'LockedFileUpgrade',
+                 'PreviousInnoMigration', 'LockedPreviousInnoMigration', 'MissingPreviousInnoUninstaller',
+                 'TamperedPreviousInnoUninstaller', 'TamperedPreviousInnoData', 'PreviousInnoRegistryDeleteFailure',
+                 'SafeReinstall', 'TaskCreationFailure', 'TaskRunFailure')
+
+
+def test_parameters(args):
+    def option(key, default, pattern):
+        value = os.environ.get(key, default)
+        if not re.fullmatch(pattern, value):
+            raise VmError(f'Invalid {key}: expected {pattern}')
+        return value
+
+    cargo = 'skip' if args.cargo_filter == '-' else args.cargo_filter
+    swift = 'skip' if args.swift_filter == '-' else args.swift_filter
+    if cargo in ('', 'skip') and swift in ('', 'skip'):
+        raise VmError('Select at least one Cargo or Swift test')
+    return dict(CargoTestFilter=cargo, SwiftTestFilter=swift,
+                CargoTestPackage=option('CARGO_TEST_PACKAGE', 'azookey-windows', '[A-Za-z0-9_-]+'),
+                SwiftTestIterations=option('SWIFT_TEST_ITERATIONS', '1', '[1-9][0-9]*'),
+                SwiftTestJobs=option('SWIFT_TEST_JOBS', '2', '[1-9]|1[0-6]'),
+                SingleDictionary=option('SWIFT_TEST_SINGLE_DICTIONARY', '0', '[01]'),
+                UseZenzaiModel=option('SWIFT_TEST_REAL_ZENZAI', '0', '[01]') == '1')
+
+
+def source_parameters(args):
+    def git(*command):
+        return subprocess.check_output(['git', *command], cwd=ROOT, text=True, timeout=30).strip()
+
+    if not args.branch or git('branch', '--show-current') != args.branch:
+        raise VmError('Specify the current worktree branch')
+    if os.environ.get('ALLOW_DIRTY_WORKTREE', '1') != '1' and git('status', '--porcelain'):
+        raise VmError('Uncommitted worktree changes')
+    if args.command == 'test':
+        return test_parameters(args)
+    tag = git('describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*', '--always', 'HEAD')
+    return dict(BuildBranch=args.branch, BuildRevision=git('rev-parse', 'HEAD'),
+                BuildNumber=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S'),
+                BuildBaseVersion=tag.removeprefix('v') if tag.startswith('v') else '')
+
+
+def prepare_source(vm, directory, swift):
+    def run(*argv):
+        vm.run(list(map(str, argv)), timeout=1800, idle_timeout=float(vm.p.get('idle_timeout', 120)))
+
+    run('git', 'submodule', 'sync', '--recursive')
+    run('git', 'submodule', 'update', '--init', '--recursive')
+    for path in ('azooKey_dictionary_storage/Dictionary', 'azooKey_emoji_dictionary_storage/EmojiDictionary'):
+        if not any(p.is_file() for p in (ROOT / 'server-swift' / path).rglob('*')):
+            raise VmError(f'Empty dictionary: {path}')
+    files = {'SourceTarPath': directory / 'source.tar.gz'}
+    run('tar', '-czf', files['SourceTarPath'], '--exclude-vcs', '--exclude=./server-swift/.build',
+        '--exclude=./target', '--exclude=./build', '--exclude=./frontend/node_modules',
+        '--exclude=./.local', '--exclude=./logs', '--exclude=__pycache__', '.')
+    if swift:
+        # The guest patcher needs a git repository. Never transfer the host cache's config or hooks.
+        name = 'AzooKeyKanaKanjiConverter'
+        cache = Path(os.environ.get('SWIFT_VENDOR_CACHE_DIR', ROOT / '.local/cache' / name))
+        repo = os.environ.get('SWIFT_VENDOR_REPO_URL', 'https://github.com/batao9/' + name)
+        revision = os.environ.get('SWIFT_VENDOR_REVISION', '06dea1a967c0ccde3177fcadbf0ff104f26ff0d4')
+        if not (cache / '.git').exists():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            run('git', 'clone', '--no-checkout', '--', repo, cache)
+        else:
+            run('git', '-C', cache, 'fetch', '--tags', 'origin')
+        vendor = directory / name
+        # The pin can be reachable only from a remote-tracking branch in the cache.
+        run('git', 'init', vendor)
+        run('git', '-C', vendor, 'fetch', '--no-tags', '--', cache.resolve(), revision)
+        run('git', '-C', vendor, 'checkout', '--detach', 'FETCH_HEAD')
+        run('git', '-C', vendor, 'submodule', 'update', '--init', '--recursive')
+        files['SwiftVendorTarPath'] = directory / 'vendor.tar.gz'
+        run('tar', '-czf', files['SwiftVendorTarPath'], '-C', directory, name)
+    return files
+
+
+def source_job(vm, args, result):
+    params = args.parameters.copy()
+    token = uuid.uuid4().hex[:12]
+    params['SourceDir'] = rf'C:\w\azt-{token}'
+    if args.command == 'build':
+        params['ArtifactDir'] = rf'C:\work\artifacts-{token}'
+    if vm.p.get('guest_cache_root'):
+        params['CacheRootBase64'] = base64.b64encode(vm.p['guest_cache_root'].encode()).decode()
+    with tempfile.TemporaryDirectory(dir=vm.directory) as tmp:
+        files = prepare_source(vm, Path(tmp), params.get('SwiftTestFilter') not in (None, '', 'skip'))
+        vm.start()
+        for key, local in files.items():
+            params[key] = vm.remote + '\\' + local.name
+            vm.transfer(str(local), params[key], timeout=300)
+    params['HostTimestampUtc'] = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    vm.job(args.command, params, timeout=14400 if args.command == 'build' else 7200)
+    if args.command == 'build':
+        slug = re.sub(r'[^A-Za-z0-9_.-]', '_', args.branch)
+        stem = ROOT / '.local/artifacts' / f"azookey-setup-{slug}-{params['BuildNumber']}"
+        for src, suffix in [('build-info.json', '.build-info.json'), ('azookey-setup.exe', '.exe')]:
+            vm.transfer(params['ArtifactDir'] + '\\' + src, str(stem) + suffix, download=True, timeout=300)
+        installer, identity, digest = installer_artifact(str(stem) + '.exe')
+        if identity['channel'] != 'validation' or identity['revision'] != params['BuildRevision']:
+            raise VmError('Unexpected build identity', 'failed')
+        result['artifact'] = {'installer': str(installer), 'sha256': digest, 'build_info': identity}
+
+
+def installer_test(vm, args):
+    vm.start()
+    remote = vm.remote + '\\azookey-fixture'
+    params = dict(InstallerPath=remote + '.exe', InstallLogPath=remote + '.log',
+                  UninstallLogPath=remote + '-uninstall.log', InstallerTimeoutSec=1200,
+                  UninstallAfterInstall=args.uninstall)
+    vm.upload_installer(args.installer_artifact, params['InstallerPath'])
+    if args.case:
+        params['Verify' + args.case] = True
+    if args.previous:
+        params['PreviousInnoInstallerPath'] = remote + '-previous.exe'
+        vm.upload_installer(args.previous_artifact, params['PreviousInnoInstallerPath'])
+    try:
+        vm.job('installer-test', params, timeout=3600)
+    except VmError as error:
+        if not error.uncertain:
+            try:
+                vm.transfer(params['InstallLogPath'], str(vm.directory / 'install.log'), download=True, timeout=15)
+            except VmError as collection:
+                raise VmError(f'{error}; installer log recovery failed: {collection}', error.status,
+                              uncertain=collection.uncertain) from error
+        raise
+    vm.transfer(params['InstallLogPath'], str(vm.directory / 'install.log'), download=True)
+    if args.uninstall:
+        vm.transfer(params['UninstallLogPath'], str(vm.directory / 'uninstall.log'), download=True)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', default=str(ROOT / '.local/vm.json'))
@@ -660,6 +797,14 @@ def parser():
     test.add_argument('branch')
     test.add_argument('cargo_filter', nargs='?', default='composition')
     test.add_argument('swift_filter', nargs='?', default='skip')
+    fixture = subs.add_parser('installer-test')
+    fixture.add_argument('installer')
+    fixture.add_argument('--case', choices=INSTALL_CASES)
+    fixture.add_argument('--previous', type=Path)
+    fixture.add_argument('--uninstall', action='store_true')
+    updater = subs.add_parser('updater-test')
+    updater.add_argument('installer')
+    updater.add_argument('--base')
     for name in ('stage', 'install'):
         stage = subs.add_parser(name)
         stage.add_argument('installer')
@@ -743,12 +888,8 @@ def execute(vm, args, result):
         result['output'] = vm.script(Path(args.script).resolve(), interactive=args.interactive, timeout=args.timeout,
                                      prepared=getattr(args, 'script_artifact', None))
     elif cmd in ('build', 'test'):
-        vm.start()
-        command = ['bash', str(ROOT / 'scripts' / ('vm_build.sh' if cmd == 'build' else 'vm_test_client_composition.sh')), args.branch]
-        if cmd == 'test':
-            command += [args.cargo_filter, args.swift_filter]
-        vm.run_operation(cmd, command, timeout=14400, env=vm.environment(), branch=args.branch)
-        if cmd == 'test' and args.cargo_filter == 'dictionary_settings_rpc' and os.environ.get('CARGO_TEST_PACKAGE') == 'azookey-server':
+        source_job(vm, args, result)
+        if cmd == 'test' and args.cargo_filter == 'dictionary_settings_rpc' and args.parameters['CargoTestPackage'] == 'azookey-server':
             log = vm.log.read_text(errors='replace')
             probes = re.findall(r'^\[vm-client-test\] interactive_probe_ready=(.+\.ps1)\r?$', log, re.MULTILINE)
             if len(probes) != 1:
@@ -763,18 +904,17 @@ def execute(vm, args, result):
             if not all(marker in output for marker in required):
                 raise VmError('RPC probe exited without complete concurrency/startup evidence', 'failed')
             result['dictionary_rpc_probe'] = {'task_status': 'succeeded', 'output': output}
-        if cmd == 'build':
-            log = vm.log.read_text(errors='replace')
-            matches = re.findall(r'\[vm-build\] 完了: (.+\.exe) \((.+\.build-info\.json)\)', log)
-            if not matches:
-                raise VmError('Build exited zero without recovered artifact evidence', 'failed')
-            installer, metadata = map(Path, matches[-1])
-            if not installer.is_file() or not metadata.is_file():
-                raise VmError('Recovered build files are missing', 'failed')
-            with installer.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            result['artifact'] = {'installer': str(installer), 'sha256': digest,
-                                  'build_info': json.loads(metadata.read_text())}
+    elif cmd == 'installer-test':
+        installer_test(vm, args)
+    elif cmd == 'updater-test':
+        result['guest'] = vm.stage(args.base or args.installer, False, prepared=args.base_artifact)
+        _, identity, digest = args.installer_artifact
+        remote = vm.remote + '\\azookey-updater-target.exe'
+        vm.upload_installer(args.installer_artifact, remote)
+        vm.job(cmd, dict(LocalInstallerPath=remote, PseudoReleasePort=18000 + uuid.uuid4().int % 1000,
+                         WorkDir=vm.remote + '\\azookey-updater-smoke', UpdaterTimeoutSec=1200,
+                         RequirePayloadChange=digest != args.base_artifact[2]), timeout=1800)
+        result['target'] = identity
     elif cmd in ('stage', 'install'):
         result['guest'] = vm.stage(args.installer, args.leave_running, prepared=getattr(args, 'installer_artifact', None))
 
@@ -788,8 +928,21 @@ def main():
     try:
         # Validate local inputs before acquiring or resetting the guest. Reuse
         # the same identity/hash for transfer and installed-identity checks.
-        if args.command in ('stage', 'install'):
+        if args.command in ('build', 'test'):
+            args.parameters = source_parameters(args)
+        if args.command in ('stage', 'install', 'installer-test', 'updater-test'):
             args.installer_artifact = installer_artifact(args.installer)
+        if args.command == 'updater-test':
+            args.base_artifact = installer_artifact(args.base) if args.base else args.installer_artifact
+        if args.command == 'installer-test':
+            if args.uninstall and args.case not in (None, 'SafeReinstall', 'LegacyNsisMigration', 'PreviousInnoMigration'):
+                raise VmError('Cannot uninstall after an expected failure or locked upgrade')
+            if ('PreviousInno' in (args.case or '')) != bool(args.previous):
+                raise VmError('Specify --previous exactly for PreviousInno cases')
+            if args.previous:
+                # Legacy Inno releases predate build-info.json.
+                with args.previous.open('rb') as stream:
+                    args.previous_artifact = args.previous.resolve(), None, hashlib.file_digest(stream, 'sha256').hexdigest()
         if args.command == 'exec':
             args.script_artifact = script_artifact(args.script, directory)
         if args.command in ('upload', 'download'):
@@ -807,7 +960,7 @@ def main():
             result_path = directory / 'result.json'
             result_path.write_text(json.dumps(result, indent=2))
             cmd = args.command
-            managed = cmd in ('start', 'reboot', 'prepare', 'build', 'test', 'stage', 'install', 'exec', 'doctor', 'upload', 'download', 'handoff')
+            managed = cmd in ('start', 'reboot', 'prepare', 'build', 'test', 'stage', 'install', 'installer-test', 'updater-test', 'exec', 'doctor', 'upload', 'download', 'handoff')
             pending = json.loads(reservation.read_text()) if reservation is not None and reservation.exists() else {}
             session = pending.get('operation') == 'session'
             protected_maintenance = pending.get('mode') == 'maintenance'
@@ -833,7 +986,7 @@ def main():
                 execute(vm, args, result)
             result['task_status'] = 'succeeded'
             result['after'] = vm.state()
-    except (VmError, OSError, ValueError, KeyError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+    except (VmError, OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result['task_status'] = error.status if isinstance(error, VmError) else 'failed'
         result['error'] = str(error)
         if vm:

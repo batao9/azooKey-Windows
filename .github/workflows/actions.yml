@@ -42,13 +42,14 @@ jobs:
       with:
         python-version: '3.11'
 
-    - name: Check VM helper syntax
+    - name: Check VM guest script syntax
+      shell: pwsh
       run: |
-        bash -n scripts/vm_common.sh
-        bash -n scripts/vm_build.sh
-        bash -n scripts/vm_test_client_composition.sh
-        bash -n scripts/vm_stage_for_manual_test.sh
-        bash -n scripts/vm_test_updater.sh
+        foreach ($file in Get-ChildItem scripts/vm-*.ps1) {
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+          if ($errors) { throw ($errors -join "`n") }
+        }
 
     - name: Run VM tooling regression tests without a guest
       env:

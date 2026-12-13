@@ -23,7 +23,7 @@ Python 3.11以降、OpenSSH、VirtualBox CLI を使う Linux/WSL ホスト用。
 設定例のVM/snapshot識別子はプレースホルダーであり、実際の値は公開しない。ゲストに既存の依存・辞書キャッシュを使う場合は、build profileの`guest_cache_root`へそのWindows絶対パスを設定する。省略時はゲストの`LOCALAPPDATA`配下の`Azookey\vm-cache`を使う。controllerはこの設定をhelperへ渡すため、キャッシュ用cloneの実パスを公開スクリプトへ埋め込まない。
 キャッシュは事前作成必須ではない。Swift testのCPU runtimeがキャッシュにも転送sourceにもない場合は、固定版をその実行のsource treeへ取得し、linkとtest runnerの両方で同じruntimeを使う。既存の外部キャッシュは書き換えない。
 buildとSwift testは共通のruntime helperを使い、固定版packageの依存DLLを含めて検証する。buildは検証済みruntimeをpackaging treeへ配置するため、不完全なcache/sourceをそのままinstallerへ取り込まない。
-controller経由ではVirtualBoxの実行ファイルもprofileから渡す。旧helperを直接使う場合は`VBOX_MANAGE`を明示するか`VBoxManage`を`PATH`に置く。
+VirtualBoxの実行ファイルはprofileの`vbox`で指定する。VMの起動・復元・SSH・ファイル転送はすべて `scripts/vm.py` が担当し、ゲスト上の処理だけを `scripts/vm-*.ps1` に分けている。
 
 SSH準備完了は、後続操作と同じPowerShellからの認証済み応答で確認する。`cmd.exe`のechoだけの成功では、cold boot直後のPowerShell起動完了を示さない。確認は`ready_timeout`全体の期限内、各回を`query_timeout`（既定15秒）と残りの全体期限で制限した読み取り専用probeで行う。NATの転送ポートだけが先に開き、ゲストOS起動中はbannerが返らない場合がある。省電力についても`powercfg /a`の対応状態と設定値を分けて確認する。スリープ非対応ならGUIに項目が出ないことがあり、保存されているタイムアウト値だけからSSH停止原因を断定しない。
 
@@ -41,7 +41,17 @@ python3 scripts/vm.py --profile manual stage .local/artifacts/<exact-installer>.
 `stage` / `install` は同じ入口。隣の `<installer>.build-info.json` または `build-info.json` が必須。`latest` という曖昧な成果物識別子ではなく、ビルド結果の具体的なファイルを渡す。SHA256で転送物を検証し、インストール後の version / channel / revision / installerGeneration を照合する。このidentityは検証時の版であり、終了後に復元したベースの版とは区別する。
 ファイル・metadata・identity・SHA256のローカル事前検査は、VMのクリーン開始より先に行う。不正な成果物では、開いているセッションを復元・破棄しない。
 
-旧ローカル互換ラッパーではなく、上記の `scripts/vm.py` を入口にする。公開build/test helperはcontrollerから呼ぶ。`VM_LIFECYCLE_EXTERNAL=1`では前後の復元・異常時停止をcontrollerだけが所有し、helper側のrestoreフラグは0にして二重操作を防ぐ。
+旧シェルスクリプトに代わり、ビルドは `build`、Rust/Swiftテストは `test`、通常導入は `stage` を使う。`test` では実行しない側を `skip` にする。作業ツリーの未コミット変更も転送するため、クリーンな状態に限定する場合は `ALLOW_DIRTY_WORKTREE=0` を指定する。実行記録は `.local/logs/vm/<run-id>/commands.log`、成果物は `.local/artifacts/` に残る。
+
+インストーラーの個別検証と更新試験は `manual` または `disposable` で実行し、毎回復元して終了する。通常導入と同様に正確なファイルを指定する。旧 `VERIFY_*` などの環境変数は参照しない。
+
+```sh
+python3 scripts/vm.py --profile manual installer-test <installer> --case SafeReinstall --uninstall
+python3 scripts/vm.py --profile manual installer-test <installer> --case PreviousInnoMigration --previous <legacy-inno.exe>
+python3 scripts/vm.py --profile manual updater-test <installer> --base <base-installer>
+```
+
+`installer-test --help` の `--case` から1件を選ぶ。`PreviousInno` を含むケースでは `--previous` が必須（旧版のみbuild-info不要）。`updater-test` はベースを導入し、公式最新版のダウンロード・ハッシュ確認と、ゲスト内の疑似リリースからの更新を検証する。`--base` 省略時は同じ版を使う。
 
 公開対象はcontroller/helper・回帰テスト・設定テンプレート・一般的な運用手順とする。実設定、VM/snapshot一覧、実行ログ、スクリーンショット、調査・引き継ぎレポート、成果物とそのbuild-infoは`.local/`に保存する。これらには実パス・アカウント・UUID等が含まれるため、Gitへ追加しない。個人共通のハーネス設定もこのリポジトリへコピーしない。
 
@@ -106,7 +116,7 @@ python3 scripts/vm.py --profile manual handoff
 `task_status` は `succeeded` / `failed` / `blocked`、実行中は `running`。
 before/after状態、guest結果、コマンドの終了値と証拠パスを合わせて判断する。
 
-VMの実UUIDに対するホスト共通ロックで、worktreeやprofile名が違っても同じVMを同時操作しない。`status`はロック中も利用できる。旧スクリプトの直接実行はcontrollerの排他を通らないので、通常作業ではcontrollerを使う。
+VMの実UUIDに対するホスト共通ロックで、worktreeやprofile名が違っても同じVMを同時操作しない。`status`はロック中も利用できる。
 同じVMを対象とする一連の状態確認・準備・実行は順次行う。`status`と`operation-status`も同じVirtualBox objectへアクセスし、並列起動するとobject/lockの過渡エラーになり得るため、独立した読み取りとして並列化しない。`status`のロック例外は実行中操作の監視用であり、失敗した状態取得を正常状態と見なすものではない。
 実行前にホスト共通の永続予約も作る。通常の失敗回復はVMごと復元して予約を解消する。controllerの強制終了などで予約が残った場合も、次のクリーンrunまたは`reset`で復元する。復元の成功・電源off・対象snapshotを確認できなければ、最初のsnapshot照会の失敗でも予約を残して失敗とする。別worktreeのUI/保守セッションはshutdownでも暗黙に継続・破棄しない。所有者が終了させるか、明示した`reset --discard-session`で破棄する。実行中controllerのロックはリセットでも迂回しない。
 未解決のscript/interactive/reset予約を`start/shutdown --keep-current`や`snapshot`で保守セッションに置き換えない。先に`reset`、または終了を確認した`resolve-operation`で解決する。
