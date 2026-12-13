@@ -1,0 +1,260 @@
+diff --git a/Sources/KanaKanjiConverterModule/ConverterAPI/KanaKanjiConverter.swift b/Sources/KanaKanjiConverterModule/ConverterAPI/KanaKanjiConverter.swift
+index fe9b10f..26a9fb8 100644
+--- a/Sources/KanaKanjiConverterModule/ConverterAPI/KanaKanjiConverter.swift
++++ b/Sources/KanaKanjiConverterModule/ConverterAPI/KanaKanjiConverter.swift
+@@ -395,4 +395,19 @@ public final class KanaKanjiConverter {
+
+     /// 確定操作後の学習メモリの更新を確定させます。
++    public func flushLearningWrites() -> Bool {
++        self.dicdataStoreState.learningMemoryManager.writer?.flush() ?? true
++    }
++
++    public func discardLearningWrites() {
++        self.lastData = nil
++        self.dicdataStoreState.learningMemoryManager.discard()
++    }
++
++    public func transferLearningWrites(to replacement: KanaKanjiConverter) {
++        let source = self.dicdataStoreState.learningMemoryManager
++        let target = replacement.dicdataStoreState.learningMemoryManager
++        target.adopt(source)
++    }
++
+     public func commitUpdateLearningData() {
+         self.dicdataStoreState.saveMemory()
+diff --git a/Sources/KanaKanjiConverterModule/DictionaryManagement/DataStructure/LOUDS.swift b/Sources/KanaKanjiConverterModule/DictionaryManagement/DataStructure/LOUDS.swift
+index 49ad017..e04870c 100644
+--- a/Sources/KanaKanjiConverterModule/DictionaryManagement/DataStructure/LOUDS.swift
++++ b/Sources/KanaKanjiConverterModule/DictionaryManagement/DataStructure/LOUDS.swift
+@@ -19,4 +19,5 @@ package struct LOUDS: Sendable {
+     ///  - seealso: flatChar2nodeIndicesIndex
+     private let flatChar2nodeIndices: [Int]
++    var nodeCount: Int { flatChar2nodeIndices.count }
+     /// 256個の値を入れるArray。`flatChar2nodeIndices[flatChar2nodeIndicesIndex[char - 1] ..< flatChar2nodeIndicesIndex[char]]`が`nodeIndices`になる
+     private let flatChar2nodeIndicesIndex: [Int]
+diff --git a/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStore.swift b/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStore.swift
+index 6b64bd8..cf5614f 100644
+--- a/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStore.swift
++++ b/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStore.swift
+@@ -175,4 +175,5 @@ public final class DicdataStore {
+         }
+         if query == "memory" {
++            if let view = state.learningMemoryManager.view { return view.louds }
+             if state.memoryHasLoaded {
+                 return state.memoryLOUDS
+@@ -554,8 +555,10 @@ public final class DicdataStore {
+             for (key, value) in dict {
+                 let fileID = "\(identifier)\(key)"
++                let snapshot = state.learningMemoryManager.view
++                if let snapshot, snapshot.shards[fileID] == nil { continue }
+                 data.append(contentsOf: LOUDS.getMemoryDataForLoudstxt3(
+                     fileID,
+                     indices: value.map { $0 & DictionaryBuilder.localMask },
+-                    cache: self.loudstxts[fileID],
++                    cache: snapshot?.shards[fileID] ?? self.loudstxts[fileID],
+                     memoryURL: memoryURL
+                 ))
+diff --git a/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStoreState.swift b/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStoreState.swift
+index 11676aa..f9b4bcf 100644
+--- a/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStoreState.swift
++++ b/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStoreState.swift
+@@ -58,8 +58,9 @@ package final class DicdataStoreState {
+         if self.learningMemoryManager.config != newConfig {
+             let updated = self.learningMemoryManager.updateConfig(newConfig)
+-            if updated {
++            if updated || self.memoryHasLoaded {
+                 self.resetMemoryLOUDSCache()
+             }
+         }
++        self.learningMemoryManager.refreshView()
+     }
+
+diff --git a/Sources/KanaKanjiConverterModule/DictionaryManagement/LearningMemory.swift b/Sources/KanaKanjiConverterModule/DictionaryManagement/LearningMemory.swift
+index 097e5ca..d77ef3b 100644
+--- a/Sources/KanaKanjiConverterModule/DictionaryManagement/LearningMemory.swift
++++ b/Sources/KanaKanjiConverterModule/DictionaryManagement/LearningMemory.swift
+@@ -182,4 +182,9 @@ struct LongTermLearningMemory {
+     }
+
++    static func finishPublication(directoryURL: URL) throws {
++        try overwriteTempFiles(directoryURL: directoryURL, loudsFileTemp: nil, loudsCharsFileTemp: nil,
++            metadataFileTemp: nil, loudsTxt3FileCount: nil, removingRead2File: true)
++    }
++
+     /// 一時記憶と長期記憶の学習データをマージする
+     static func merge(tempTrie: consuming TemporalLearningMemoryTrie, forgetTargets: [DicdataElement] = [], directoryURL: URL, maxMemoryCount: Int, char2UInt8: [Character: UInt8]) throws {
+@@ -187,12 +192,5 @@ struct LongTermLearningMemory {
+         if fileExist(pauseFileURL(directoryURL: directoryURL)) {
+             debug("LongTermLearningMemory merge collapsion detected, trying recovery...")
+-            try overwriteTempFiles(
+-                directoryURL: directoryURL,
+-                loudsFileTemp: nil,
+-                loudsCharsFileTemp: nil,
+-                metadataFileTemp: nil,
+-                loudsTxt3FileCount: nil,
+-                removingRead2File: true
+-            )
++            try finishPublication(directoryURL: directoryURL)
+         }
+
+@@ -204,5 +202,6 @@ struct LongTermLearningMemory {
+         // dataCount(UInt32), count, data*count, count, data*count, ...
+         // MARK: 読み出しは、`metadataFile`が存在しなかった場合（学習が一切ない場合）に失敗する。
+-        let ltMetadata = (try? Data(contentsOf: metadataFileURL(asTemporaryFile: false, directoryURL: directoryURL))) ?? Data([.zero, .zero, .zero, .zero])
++        let metadataURL = metadataFileURL(asTemporaryFile: false, directoryURL: directoryURL)
++        let ltMetadata = fileExist(metadataURL) ? try Data(contentsOf: metadataURL) : Data(count: 4)
+         var metadataOffset = 0
+         // 最初の4byteはentry countに対応する
+@@ -219,6 +218,6 @@ struct LongTermLearningMemory {
+                 loudstxtData = try Data(contentsOf: loudsTxt3FileURL("\(loudstxtIndex)", asTemporaryFile: false, directoryURL: directoryURL))
+             } catch {
+-                debug("LongTermLearningMemory merge failed to read \(loudstxtIndex)", error)
+-                continue
++                if metadataOffset < ltMetadata.endIndex { throw error }
++                break
+             }
+             // loudstxt3の数
+@@ -440,5 +439,6 @@ struct LongTermLearningMemory {
+
+ /// 一時記憶用のデータなので、複雑な形状にしない。
+-struct TemporalLearningMemoryTrie {
++struct TemporalLearningMemoryTrie: Sendable {
++    var isEmpty: Bool { dicdata.isEmpty }
+     struct Node {
+         var dataIndices: [Int] = []      // loudstxt3の中のデータのインデックスリスト
+@@ -631,4 +631,28 @@ final class LearningManager {
+     }
+
++    private(set) var writer: LearningWriter?
++    private(set) var view: LearningView?
++
++    func discard() {
++        writer?.cancelAndDrain()
++        writer = nil
++        view = nil
++        config = LearningConfig()
++        temporaryMemory = .init()
++    }
++
++    func adopt(_ source: LearningManager) {
++        guard source.writer != nil else { return }
++        config = source.config
++        writer = source.writer
++        source.writer = nil
++        source.discard()
++        refreshView()
++    }
++
++    func refreshView() {
++        view = writer?.snapshot()
++    }
++
+     private var temporaryMemory: TemporalLearningMemoryTrie = .init()
+     private var options_: ConvertRequestOptions?
+@@ -647,4 +671,10 @@ final class LearningManager {
+     /// - Returns: Whether cache should be reseted or not.
+     func updateConfig(_ newConfig: LearningConfig) -> Bool {
++        if let writer {
++            guard writer.flush() else { return false }
++            self.writer = nil
++            self.view = nil
++        }
++        self.temporaryMemory = .init()
+         // 更新の必要がなければ何もしない
+         if !newConfig.learningType.needUsingMemory {
+@@ -661,12 +691,7 @@ final class LearningManager {
+         }
+         self.memoryCollapsed = LongTermLearningMemory.memoryCollapsed(directoryURL: memoryURL)
+-        if self.memoryCollapsed && newConfig.learningType.needUsingMemory {
++        if self.memoryCollapsed && newConfig.learningType.needUpdateMemory {
+             do {
+-                try LongTermLearningMemory.merge(
+-                    tempTrie: TemporalLearningMemoryTrie(),
+-                    directoryURL: memoryURL,
+-                    maxMemoryCount: newConfig.maxMemoryCount,
+-                    char2UInt8: self.char2UInt8
+-                )
++                try LongTermLearningMemory.finishPublication(directoryURL: memoryURL)
+             } catch {
+                 debug(#file, #function, "automatic merge failed", error)
+@@ -679,4 +704,10 @@ final class LearningManager {
+         }
+
++        if newConfig.learningType.needUpdateMemory {
++            writer = LearningWriter(directory: memoryURL, limit: config.maxMemoryCount, chars: char2UInt8,
++                recovering: memoryCollapsed)
++            // Reads use only the pinned view, never a partially published directory.
++            memoryCollapsed = false
++        }
+         switch newConfig.learningType {
+         case .inputAndOutput, .onlyOutput: break
+@@ -691,4 +722,7 @@ final class LearningManager {
+             return []
+         }
++        if let view {
++            return view.pending.perfectMatch(chars: charIDs) + view.saving.perfectMatch(chars: charIDs)
++        }
+         return self.temporaryMemory.perfectMatch(chars: charIDs)
+     }
+@@ -698,4 +732,13 @@ final class LearningManager {
+             return ([:], 0)
+         }
++        if let view {
++            var result = view.pending.movingTowardPrefixSearch(chars: charIDs, depth: depth)
++            if !view.saving.isEmpty {
++                let older = view.saving.movingTowardPrefixSearch(chars: charIDs, depth: depth)
++                result.dicdata.merge(older.dicdata, uniquingKeysWith: +)
++                result.availableMaxIndex = max(result.availableMaxIndex, older.availableMaxIndex)
++            }
++            return result
++        }
+         return self.temporaryMemory.movingTowardPrefixSearch(chars: charIDs, depth: depth)
+     }
+@@ -705,4 +748,7 @@ final class LearningManager {
+             return []
+         }
++        if let view {
++            return view.pending.prefixMatch(chars: charIDs) + view.saving.prefixMatch(chars: charIDs)
++        }
+         return self.temporaryMemory.prefixMatch(chars: charIDs)
+     }
+@@ -717,4 +763,17 @@ final class LearningManager {
+             return
+         }
++        if let writer {
++            view = nil
++            view = writer.update { trie in
++                swap(&self.temporaryMemory, &trie)
++                self.memorize(data: data, updatePart: updatePart)
++                swap(&self.temporaryMemory, &trie)
++            }
++        } else {
++            memorize(data: data, updatePart: updatePart)
++        }
++    }
++
++    private func memorize(data: [DicdataElement], updatePart: [DicdataElement]) {
+         // 単語単位
+         for datum in updatePart where DicdataStore.needWValueMemory(datum) {
+@@ -850,4 +909,8 @@ final class LearningManager {
+
+     func save() {
++        if let writer {
++            _ = writer.flush()
++            return
++        }
+         guard self.config.learningType.needUpdateMemory,
+               let memoryURL = config.memoryURL else {
+@@ -868,9 +931,7 @@ final class LearningManager {
+
+     func resetMemory() {
+-        self.temporaryMemory = TemporalLearningMemoryTrie()
+-        guard let memoryURL = config.memoryURL else {
+-            debug(#function, "memoryURL is nil")
+-            return
+-        }
++        let previous = config
++        discard()
++        guard let memoryURL = previous.memoryURL else { return }
+         do {
+             try LongTermLearningMemory.reset(directoryURL: memoryURL)

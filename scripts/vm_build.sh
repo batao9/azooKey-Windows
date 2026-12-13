@@ -214,6 +214,7 @@ create_archive() {
   log "WSL 側ソースをアーカイブします"
   tar -C "$REPO_ROOT" -czf "$archive" \
     --exclude-vcs \
+    --exclude='./server-swift/.build' \
     --exclude='./target' \
     --exclude='./build' \
     --exclude='./frontend/node_modules' \

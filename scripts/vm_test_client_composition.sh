@@ -289,6 +289,7 @@ create_archive() {
   log "WSL 側ソースをアーカイブします"
   tar -C "$REPO_ROOT" -czf "$archive" \
     --exclude-vcs \
+    --exclude='./server-swift/.build' \
     --exclude='./target' \
     --exclude='./build' \
     --exclude='./frontend/node_modules' \
@@ -703,16 +704,8 @@ if (![string]::IsNullOrWhiteSpace($SwiftVendorTarPath) -and (Test-Path $SwiftVen
   tar -xzf $SwiftVendorTarPath -C $vendorRoot
   if ($LASTEXITCODE -ne 0) { throw "Swift vendor archive extraction failed with exit code $LASTEXITCODE" }
 
-  $packageSwift = Join-Path $SourceDir "server-swift\Package.swift"
-  $packageRaw = Get-Content $packageSwift -Raw
-  $packageRaw = [regex]::Replace(
-    $packageRaw,
-    '(?ms)\.package\(\s*url:\s*"https://github\.com/(?:azookey|batao9)/AzooKeyKanaKanjiConverter",\s*(?:revision|branch):\s*"[^"]+",\s*traits:\s*\["Zenzai"\]\s*\)',
-    ".package(`n            path: `"../vendor/AzooKeyKanaKanjiConverter`",`n            traits: [`"Zenzai`"]`n        )"
-  )
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($packageSwift, $packageRaw, $utf8NoBom)
-  Write-Host "rewired Package.swift to use local AzooKeyKanaKanjiConverter vendor"
+  node (Join-Path $SourceDir 'scripts/prepare-learning-converter.mjs') (Join-Path $vendorRoot 'AzooKeyKanaKanjiConverter')
+  if ($LASTEXITCODE -ne 0) { throw "Learning converter preparation failed: $LASTEXITCODE" }
 }
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {

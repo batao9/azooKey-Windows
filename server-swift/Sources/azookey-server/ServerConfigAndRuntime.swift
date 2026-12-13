@@ -470,7 +470,10 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
         serverLog("ERROR", "LoadConfig: settings could not be read: \(settingsLoadError!)")
         return false
     }
-    // Persist any debounced learning selection overrides before switching config or directories.
+    guard serverState.converter.flushLearningWrites() else {
+        serverLog("ERROR", "LoadConfig: retaining current settings until learning data can be saved")
+        return false
+    }
     learningSelectionOverridesWriter.flush()
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     // Resource contents are immutable between explicit reloads.

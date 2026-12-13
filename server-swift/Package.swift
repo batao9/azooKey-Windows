@@ -19,11 +19,9 @@ let package = Package(
         .library(name: "ffi", targets: ["azookey-server"])
     ],
     dependencies: [
-        // Dependencies declare other packages that this package depends on.
-        // .package(url: /* package url */, from: "1.0.0"),
+        // Prepared from the pinned revision by scripts/prepare-learning-converter.mjs.
         .package(
-            url: "https://github.com/batao9/AzooKeyKanaKanjiConverter",
-            revision: "06dea1a967c0ccde3177fcadbf0ff104f26ff0d4",
+            path: ".build/learning/AzooKeyKanaKanjiConverter",
             traits: ["Zenzai"]
         )
     ],

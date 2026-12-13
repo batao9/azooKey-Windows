@@ -1461,14 +1461,16 @@ fn commit_learning_candidates_and_clear_text_combines_rpcs_and_falls_back_safely
     assert_eq!(service.candidate_context_epoch(), epoch_before);
     assert!(!service.input_ledger_snapshot().0.operations.is_empty());
 
-    // 5. DeadlineExceeded: treats as best-effort clear without sending a second ClearText RPC.
+    // 5. DeadlineExceeded: clear the ambiguous composition without restarting or replaying learning.
     *probe.failure_mode.lock().unwrap() = CommitProbeFailure::DeadlineExceeded;
     let epoch_before = service.candidate_context_epoch();
     service
         .commit_learning_candidates_and_clear_text(&[(46, 1)])
         .unwrap();
     assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 5);
-    assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 3);
+    assert!(!service.recovery_pending());
+    assert_eq!(service.recovery.generation.load(Ordering::Acquire), 0);
     assert_eq!(service.candidate_context_epoch(), epoch_before + 1);
     assert!(service.input_ledger_snapshot().0.operations.is_empty());
 
@@ -1478,7 +1480,7 @@ fn commit_learning_candidates_and_clear_text_combines_rpcs_and_falls_back_safely
         .commit_learning_candidates_and_clear_text(&[])
         .unwrap();
     assert_eq!(probe.commit_requests.load(Ordering::Relaxed), 5);
-    assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 3);
+    assert_eq!(probe.clear_requests.load(Ordering::Relaxed), 4);
 
     server.abort();
 }

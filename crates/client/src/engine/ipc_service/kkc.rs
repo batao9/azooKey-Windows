@@ -167,13 +167,13 @@ impl IPCService {
             request_id,
         });
         request.set_timeout(LEARNING_RPC_DEADLINE);
-        let response = Self::block_on_server_rpc(
-            self.runtime.as_ref(),
-            &self.recovery,
-            "commit_learning_candidate",
-            LEARNING_RPC_DEADLINE,
-            self.azookey_client.commit_learning_candidate(request),
-        )?;
+        let response = self
+            .runtime
+            .block_on(super::recovery::await_rpc_with_deadline(
+                "commit_learning_candidate",
+                LEARNING_RPC_DEADLINE,
+                self.azookey_client.commit_learning_candidate(request),
+            ))?;
         let response = response.into_inner();
         self.observe_server_session("commit_learning_candidate", response.server_session_id);
         Ok(())
@@ -199,14 +199,14 @@ impl IPCService {
             clear_text,
         });
         request.set_timeout(LEARNING_RPC_DEADLINE);
-        let response = Self::block_on_server_rpc(
-            self.runtime.as_ref(),
-            &self.recovery,
-            "commit_learning_candidates",
-            LEARNING_RPC_DEADLINE,
-            self.azookey_client.commit_learning_candidates(request),
-        )?
-        .into_inner();
+        let response = self
+            .runtime
+            .block_on(super::recovery::await_rpc_with_deadline(
+                "commit_learning_candidates",
+                LEARNING_RPC_DEADLINE,
+                self.azookey_client.commit_learning_candidates(request),
+            ))?
+            .into_inner();
         self.observe_server_session("commit_learning_candidates", response.server_session_id);
         Ok((response.committed_count, response.text_cleared))
     }
@@ -867,19 +867,9 @@ impl IPCService {
                     self.clear_text()
                 }
             }
-            Err(error) if is_ipc_deadline(&error) => {
-                // The timeout already requested a server restart, whose fresh process
-                // is empty. Do not send a second blocking ClearText RPC or advance the
-                // recovery generation a second time.
-                tracing::warn!(
-                    ?error,
-                    candidate_count = commits.len(),
-                    "Treating timed-out commit_learning_candidates_and_clear_text as best-effort clear"
-                );
-                self.recovery.context_epoch.fetch_add(1, Ordering::AcqRel);
-                self.clear_input_ledger();
-                Ok(())
-            }
+            // A learning deadline says nothing about server health. As with other
+            // ambiguous failures, only retry the idempotent clear. Its own
+            // deadline still provides recovery for a genuinely wedged server.
             Err(error) if is_ipc_permission_denied(&error) => Err(error),
             Err(error) => {
                 tracing::warn!(

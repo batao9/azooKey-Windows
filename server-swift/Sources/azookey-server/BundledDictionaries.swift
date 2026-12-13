@@ -212,6 +212,7 @@ public func run_dictionary_model_preparation(job: UnsafeMutableRawPointer) -> In
 
 @MainActor func applyPendingBundledDictionaries() {
     guard let prepared = serverState.pendingBundledDictionaryConfiguration else { return }
+    serverState.converter.transferLearningWrites(to: prepared.main)
     serverState.converter = prepared.main
     serverState.reconversionDictionary = prepared.reverse
     serverState.mixedInputConversionCache = prepared.normalizer
