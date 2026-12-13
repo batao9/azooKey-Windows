@@ -1,14 +1,6 @@
 {
-  "originHash" : "44ebbf7642e3cc6d925253c093dd2a16e8ef5c3a140fea3078fbc63bddad808c",
+  "originHash" : "b2cb3985f36dcc6679c80f2bae873d19b216cdd3ee083c4289c87bd6661d92ab",
   "pins" : [
-    {
-      "identity" : "azookeykanakanjiconverter",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/batao9/AzooKeyKanaKanjiConverter",
-      "state" : {
-        "revision" : "06dea1a967c0ccde3177fcadbf0ff104f26ff0d4"
-      }
-    },
     {
       "identity" : "jinja",
       "kind" : "remoteSourceControl",
@@ -50,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ensan-hcl/swift-tokenizers",
       "state" : {
-        "branch" : "feat/minimum",
-        "revision" : "407e51806c0c3354a9045f23859ed1704114e514"
+        "revision" : "4a606f66e0cc4d7d9f0197649e812f7fc86a4c34",
+        "version" : "0.0.1"
       }
     }
   ],

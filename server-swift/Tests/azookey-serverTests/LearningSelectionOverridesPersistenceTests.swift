@@ -83,6 +83,92 @@ struct LearningSelectionOverridesPersistenceTests {
     }
 
     @Test
+    func learningDictionaryRecoversInterruptedPublicationAndKeepsNewEdits() async throws {
+        try await MainActor.run {
+            try Self.withIsolatedLearningState(debounceSeconds: 5) { dictionary, url in
+                try Self.commitCandidate(reading: "かとう", output: "加藤", memoryURL: url)
+                try #require(converter.flushLearningWrites())
+                let marker = url.appendingPathComponent(".pause")
+                let staged = url.appendingPathComponent("memory.louds.2")
+                let held = url.appendingPathComponent("held")
+                try FileManager.default.moveItem(at: staged, to: held)
+                try Data().write(to: marker)
+                converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: false)
+                try Self.commitCandidate(reading: "はしる", output: "走る", memoryURL: url)
+                #expect(!converter.flushLearningWrites())
+                try FileManager.default.moveItem(at: held, to: staged)
+                #expect(converter.flushLearningWrites())
+                #expect(!FileManager.default.fileExists(atPath: marker.path))
+                let data = try Data(contentsOf: url.appendingPathComponent("memory0.loudstxt3"))
+                for word in ["加藤", "走る"] {
+                    #expect(data.range(of: Data(word.utf8)) != nil)
+                }
+            }
+        }
+    }
+
+    @Test
+    func learningDictionaryResumesAfterResetFailure() async throws {
+        try await MainActor.run {
+            try Self.withIsolatedLearningState(debounceSeconds: 5) { _, url in
+                try Self.commitCandidate(reading: "かとう", output: "加藤", memoryURL: url)
+                currentLearningMemoryDirectoryURL = nil
+                #expect(!reset_learning_memory())
+                currentLearningMemoryDirectoryURL = url
+                try Self.commitCandidate(reading: "はしる", output: "走る", memoryURL: url)
+                #expect(converter.flushLearningWrites())
+                let data = try Data(contentsOf: url.appendingPathComponent("memory0.loudstxt3"))
+                #expect(data.range(of: Data("走る".utf8)) != nil)
+                #expect(data.range(of: Data("加藤".utf8)) == nil)
+            }
+        }
+    }
+
+    @Test
+    func learningDictionaryRetriesFailedBatchBeforeNewLearning() async throws {
+        try await MainActor.run {
+            try Self.withIsolatedLearningState(debounceSeconds: 5) { dictionary, url in
+                let file = url.appendingPathComponent("memory.louds")
+                let obstacle = url.appendingPathComponent("memory.louds.2")
+                try FileManager.default.createDirectory(at: obstacle, withIntermediateDirectories: true)
+                try Self.commitCandidate(reading: "かとう", output: "加藤", memoryURL: url)
+                #expect(!converter.flushLearningWrites())
+                try Self.commitCandidate(reading: "はしる", output: "走る", memoryURL: url)
+                try FileManager.default.removeItem(at: obstacle)
+                let replacement = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: false)
+                converter.transferLearningWrites(to: replacement)
+                converter = replacement
+                #expect(converter.flushLearningWrites())
+                #expect(FileManager.default.fileExists(atPath: file.path))
+                let data = try Data(contentsOf: url.appendingPathComponent("memory0.loudstxt3"))
+                for word in ["加藤", "走る"] {
+                    #expect(data.range(of: Data(word.utf8)) != nil)
+                }
+            }
+        }
+    }
+
+    @Test
+    func learningDictionarySkippedInReadOnlyAndDisabledModes() async throws {
+        try await MainActor.run {
+            try Self.withIsolatedLearningState(debounceSeconds: 5) { _, url in
+                for mode in [LearningType.onlyOutput, .nothing] {
+                    currentLearningType = mode
+                    // A previously issued candidate ID may arrive after a mode change.
+                    var id: UInt64 = 1
+                    var kind: Int32 = 1
+                    #expect(commit_learning_candidate(candidateId: id, commitKind: kind))
+                    let count = commit_learning_candidates(candidateIds: &id, commitKinds: &kind, count: 1)
+                    #expect(count == 1)
+                    flush_learning_selection_overrides()
+                    let files = try FileManager.default.contentsOfDirectory(atPath: url.path)
+                    #expect(files.isEmpty)
+                }
+            }
+        }
+    }
+
+    @Test
     func rapidCommitsCoalesceIntoSingleDebouncedWriteAndSkipNoOpRecommits() async throws {
         try await MainActor.run {
             try Self.withIsolatedLearningState(debounceSeconds: 5.0) { _, memoryURL in
@@ -103,8 +189,11 @@ struct LearningSelectionOverridesPersistenceTests {
                 #expect(learningSelectionOverrides["カトウ"] == "加藤")
                 #expect(learningSelectionOverrides["ハシル"] == "走る")
 
+                let dictionary = memoryURL.appendingPathComponent("memory.louds")
+                #expect(!FileManager.default.fileExists(atPath: dictionary.path))
                 // Explicit flush writes the latest coalesced state once.
                 flush_learning_selection_overrides()
+                #expect(FileManager.default.fileExists(atPath: dictionary.path))
                 #expect(!learningSelectionOverridesWriter.hasPendingWrite)
                 #expect(learningSelectionOverridesWriter.completedWriteCount == 1)
 
@@ -149,6 +238,8 @@ struct LearningSelectionOverridesPersistenceTests {
                 try Self.commitCandidate(reading: "かとう", output: "加藤", memoryURL: memoryURL)
                 #expect(learningSelectionOverridesWriter.hasPendingWrite)
                 #expect(reset_learning_memory())
+                flush_learning_selection_overrides()
+                #expect(!FileManager.default.fileExists(atPath: memoryURL.appendingPathComponent("memory.louds").path))
                 #expect(!learningSelectionOverridesWriter.hasPendingWrite)
                 #expect(learningSelectionOverrides.isEmpty)
             }

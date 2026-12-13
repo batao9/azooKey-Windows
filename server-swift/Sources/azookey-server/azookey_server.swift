@@ -399,10 +399,8 @@ let maxReconversionReadingCount = 4
         return false
     }
 
-    ensureLearningMemoryDirectoryIfNeeded()
     serverState.converter.setCompletedData(candidate)
     serverState.converter.updateLearningData(candidate)
-    serverState.converter.commitUpdateLearningData()
     recordLearningSelectionOverride(candidate)
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog(
@@ -451,7 +449,6 @@ let maxReconversionReadingCount = 4
         return 0
     }
 
-    ensureLearningMemoryDirectoryIfNeeded()
     var selectionOverrideChanged = false
     for entry in candidates {
         serverState.converter.setCompletedData(entry.candidate)
@@ -459,7 +456,6 @@ let maxReconversionReadingCount = 4
         selectionOverrideChanged =
             updateLearningSelectionOverride(entry.candidate) || selectionOverrideChanged
     }
-    serverState.converter.commitUpdateLearningData()
     if selectionOverrideChanged {
         saveLearningSelectionOverrides()
     }
@@ -473,6 +469,9 @@ let maxReconversionReadingCount = 4
 
 @_silgen_name("FlushLearningSelectionOverrides")
 @MainActor public func flush_learning_selection_overrides() {
+    if !serverState.converter.flushLearningWrites() {
+        serverLog("ERROR", "Shutdown: learning dictionary flush failed")
+    }
     learningSelectionOverridesWriter.flush()
 }
 
@@ -480,8 +479,9 @@ let maxReconversionReadingCount = 4
 @MainActor public func reset_learning_memory() -> Bool {
     learningSelectionOverridesWriter.cancelAndDrain()
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
+    // Drain any in-flight publisher before removing its directory.
+    serverState.converter.discardLearningWrites()
     let resetDirectory = resetLearningMemoryDirectory()
-    serverState.converter.resetMemory()
     clearLearningCandidateCache()
     serverState.learningSelectionOverrides.removeAll(keepingCapacity: false)
     serverLog("INFO", "ResetLearningMemory: completed resetDirectory=\(resetDirectory)")

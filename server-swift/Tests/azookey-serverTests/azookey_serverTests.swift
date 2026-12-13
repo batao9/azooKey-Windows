@@ -851,6 +851,33 @@ private func testCandidate(
     }
 }
 
+@Test @MainActor func learningDictionaryPublishesAfterQuietPeriod() async throws {
+    // Keep this converter local so the timer can run while other tests use the FFI globals.
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let local = KanaKanjiConverter(
+        dictionaryURL: packageRootURL().appending(path: "azooKey_dictionary_storage/Dictionary"),
+        preloadDictionary: false
+    )
+    let options = testLearningConvertRequestOptions(memoryURL: url)
+    var source = ComposingText()
+    source.insertAtCursorPosition("かとう", inputStyle: .direct)
+    let candidates = local.requestCandidates(source, options: options).mainResults
+    let selected = try #require(candidates.first { $0.text == "加藤" })
+    local.updateLearningData(selected)
+    let file = url.appendingPathComponent("memory.louds")
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    for _ in 0..<100 {
+        if FileManager.default.fileExists(atPath: file.path) { break }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(FileManager.default.fileExists(atPath: file.path))
+    #expect(local.flushLearningWrites())
+    let data = try Data(contentsOf: url.appendingPathComponent("memory0.loudstxt3"))
+    #expect(data.range(of: Data("加藤".utf8)) != nil)
+}
+
 @Test func learningCandidateBatchCommitsAllSelectionsAndPersistsOverridesOnce() async throws {
     let packageRoot = packageRootURL()
     let dictionaryURL = packageRoot
@@ -909,6 +936,10 @@ private func testCandidate(
         }
 
         #expect(committedCount == 2)
+        let dictionary = memoryURL.appendingPathComponent("memory.louds")
+        #expect(!FileManager.default.fileExists(atPath: dictionary.path))
+        flush_learning_selection_overrides()
+        #expect(FileManager.default.fileExists(atPath: dictionary.path))
         learningSelectionOverrides.removeAll()
         loadLearningSelectionOverrides()
         #expect(learningSelectionOverrides["カトウ"] == "加藤")

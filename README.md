@@ -135,6 +135,9 @@ cargo install --force cargo-make
 ```
 
 #### ビルド
+
+`cargo make build` は固定リビジョンの変換エンジンをビルド用ディレクトリに取得し、学習辞書の非同期保存に必要な変更を適用します。SwiftPM を単独で使う場合は、リポジトリ直下で先に `node scripts/prepare-learning-converter.mjs` を実行してください。
+
 ```
 cargo make build [--debug/--release]
 ```
@@ -143,6 +146,8 @@ cargo make build [--debug/--release]
 `build`フォルダーが作成され、ビルドされた実行ファイルが格納されます。
 
 配布用インストーラーは Inno Setup で作成する `build/azookey-setup.exe` の 1 種類です。Tauri は設定アプリ `frontend.exe` のビルドにのみ使用し、Tauri/NSIS インストーラーは生成・同梱しません。`frontend.exe` を含むアプリ本体、IME DLL、サーバー、UI、ランチャー、辞書、Zenzai model、llama backend は Inno installer が `{autopf}\Azookey`（通常は `C:\Program Files\Azookey`）に配置します。設定・学習・ログ・`EngineRuntime` は `%APPDATA%\Azookey`、候補 UI の WebView2 data は `%LOCALAPPDATA%\Azookey\ui-webview` に保存します。
+
+変換学習を有効にすると、確定した内容は次の変換から利用できます。学習辞書は最後の確定から5秒後、連続入力中は最初の未保存の確定から60秒後を目安に保存します。保存中の追加分は次回にまとめます。正常終了・設定からの再起動・保存先の変更時には未保存分を書き出します。保存に失敗すると5秒後に再試行します。強制終了や停電、保存失敗が続いた場合は、最後に保存できた後の学習が失われることがあります。
 
 `launcher.exe`を通常権限で実行すると、そのログオンセッションの azookey の変換エンジンと候補 UI が起動します。
 

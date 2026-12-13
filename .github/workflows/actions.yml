@@ -227,6 +227,8 @@ jobs:
     - name: Build and run all Swift tests
       shell: pwsh
       run: |
+        node scripts/prepare-learning-converter.mjs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         swift build --package-path server-swift --build-tests -c release --verbose -Xswiftc -enable-testing -Xcc -D_CRT_USE_C_COMPLEX_H -Xcxx -D_CRT_USE_C_COMPLEX_H
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         # Use the same explicit Windows runner as the verified VM test helper.
