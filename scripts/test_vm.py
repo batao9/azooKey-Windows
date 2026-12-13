@@ -1,5 +1,6 @@
 """Behavioral tests of VM boundaries; never contact a VM or SSH endpoint."""
 import contextlib
+import base64
 import importlib.util
 import io
 import json
@@ -123,7 +124,8 @@ class VmTests(unittest.TestCase):
                    'DICTIONARY_SETTINGS_INVALID_CONFIG_PRESERVED succeeded\n'
                    'DICTIONARY_SETTINGS_RUST_STARTUP_MISSING_RESOURCE succeeded')
         self.machine.script = Mock(return_value=markers)
-        with patch.dict(os.environ, {'CARGO_TEST_PACKAGE': 'azookey-server'}):
+        with patch.dict(os.environ, {'CARGO_TEST_PACKAGE': 'azookey-server'}), patch.object(vm, 'source_job'):
+            args.parameters = vm.test_parameters(args)
             result = {}
             vm.execute(self.machine, args, result)
             self.assertEqual(result['dictionary_rpc_probe']['task_status'], 'succeeded')
@@ -380,7 +382,8 @@ class VmTests(unittest.TestCase):
     def lifecycle_command(self, arguments, pending=None, failure=None, real_dispatch=False,
                           failure_pending=None, clear_before_failure=False, profile_role=None):
         arguments = list(arguments)
-        if arguments[0] in ('stage', 'install') and arguments[1] == 'fixture.exe':
+        installs = ('stage', 'install', 'installer-test', 'updater-test')
+        if arguments[0] in installs and arguments[1] == 'fixture.exe':
             installer = self.root / 'fixture.exe'
             installer.write_bytes(b'installer fixture')
             installer.with_suffix('.build-info.json').write_text(json.dumps(dict(
@@ -392,7 +395,7 @@ class VmTests(unittest.TestCase):
                 source = self.root / arguments[source_index]
                 source.write_text("Write-Output 'fixture'\n", encoding='utf-8')
                 arguments[source_index] = str(source)
-        profile = {**self.profile, 'role': profile_role or ('manual' if arguments[0] in ('stage', 'install') else 'build')}
+        profile = {**self.profile, 'role': profile_role or ('manual' if arguments[0] in installs else 'build')}
         locks = self.root / '.cache/azookey-vm-locks'
         with vm.ownership(self.profile, locks, allow_pending=True) as reservation:
             if pending:
@@ -413,6 +416,7 @@ class VmTests(unittest.TestCase):
             if real_dispatch:
                 implementation(machine, args, result)
         with patch.object(vm, 'ROOT', self.root), \
+                patch.object(vm, 'source_parameters', return_value={}), \
                 patch.object(vm.Path, 'home', return_value=self.root), \
                 patch.object(vm, 'load_profile', return_value=profile), \
                 patch.object(vm.VM, 'state', return_value={'VMState': 'running', 'UUID': self.profile['vm']}), \
@@ -427,6 +431,7 @@ class VmTests(unittest.TestCase):
 
     def test_cli_build_test_install_and_standalone_probe_start_and_finish_clean(self):
         for args in (['build', 'feature/example'], ['test', 'feature/example'],
+                     ['installer-test', 'fixture.exe'], ['updater-test', 'fixture.exe'],
                      ['stage', 'fixture.exe'], ['install', 'fixture.exe'], ['exec', '--script', 'probe.ps1'], ['doctor']):
             with self.subTest(args=args):
                 code, result, reservation, events = self.lifecycle_command(args)
@@ -718,22 +723,85 @@ class VmTests(unittest.TestCase):
                 with vm.ownership({**self.profile, 'role': 'manual'}, self.root / 'locks'):
                     self.fail('Concurrent owner admitted')
 
-    def test_environment_does_not_inherit_destructive_staging_or_restore_flags(self):
-        with patch.dict(os.environ, {'STAGING_VM_NAME': 'user-vm', 'RESTORE_AFTER_BUILD': '1',
-                                    'VERIFY_SAFE_REINSTALL': '1', 'UNINSTALL_AFTER_INSTALL': '1'}):
-            env = self.machine.environment()
-        self.assertEqual(env['STAGING_VM_NAME'], '')
-        self.assertEqual(env['RESTORE_AFTER_BUILD'], '0')
-        self.assertEqual(env['RESTORE_BEFORE_BUILD'], '0')
-        self.assertEqual(env['VM_LIFECYCLE_EXTERNAL'], '1')
-        self.assertNotIn('VERIFY_SAFE_REINSTALL', env)
-        self.assertNotIn('UNINSTALL_AFTER_INSTALL', env)
+    def test_source_job_quotes_filters_and_only_passes_allowed_options(self):
+        args = vm.parser().parse_args(['--profile', 'build', 'test', 'feature/test', '-', "A'B|C"])
+        self.machine.start = Mock()
+        self.machine.transfer = Mock()
+        self.machine.run_operation = Mock()
+        self.machine.p['guest_cache_root'] = r'X:\cache with spaces'
+        env = {'VERIFY_SAFE_REINSTALL': '1', 'UNINSTALL_AFTER_INSTALL': '1', 'SWIFT_TEST_REAL_ZENZAI': '1',
+               'VM_GUEST_CACHE_ROOT': 'wrong'}
+        with patch.dict(os.environ, env), patch.object(vm, 'prepare_source', return_value={
+                'SourceTarPath': Path('source.tar.gz'), 'SwiftVendorTarPath': Path('vendor.tar.gz')}):
+            args.parameters = vm.test_parameters(args)
+            vm.execute(self.machine, args, {})
+        command = self.machine.run_operation.call_args.args[1]
+        code = base64.b64decode(command[-1].split()[-1]).decode('utf-16le')
+        self.assertIn("-SwiftTestFilter 'A''B|C'", code)
+        self.assertIn("-CargoTestFilter 'skip'", code)
+        self.assertIn('-UseZenzaiModel', code)
+        self.assertIn('-SwiftVendorTarPath', code)
+        self.assertIn(base64.b64encode(self.machine.p['guest_cache_root'].encode()).decode(), code)
+        self.assertNotIn('Reinstall', code)
+        self.assertNotIn('Uninstall', code)
 
-    def test_guest_cache_path_is_profile_owned_and_optional(self):
-        with patch.dict(os.environ, {'VM_GUEST_CACHE_ROOT': r'X:\unrelated-cache'}):
-            self.assertEqual(self.machine.environment()['VM_GUEST_CACHE_ROOT'], '')
-            self.machine.p['guest_cache_root'] = r'X:\build-cache\dependencies with spaces'
-            self.assertEqual(self.machine.environment()['VM_GUEST_CACHE_ROOT'], self.machine.p['guest_cache_root'])
+    def test_test_options_reject_invalid_package_and_switches(self):
+        args = vm.parser().parse_args(['--profile', 'build', 'test', 'feature/example'])
+        for key, bad in [('CARGO_TEST_PACKAGE', 'x;command'), ('SWIFT_TEST_REAL_ZENZAI', 'yes'),
+                         ('SWIFT_TEST_ITERATIONS', '0'), ('SWIFT_TEST_JOBS', '17')]:
+            with patch.dict(os.environ, {key: bad}), self.assertRaisesRegex(vm.VmError, key):
+                vm.test_parameters(args)
+
+    def test_installer_cases_and_profile_checked_before_reset(self):
+        for args in (['--case', 'PreviousInnoMigration'], ['--previous', 'unexpected.exe'],
+                     ['--case', 'LockedFileUpgrade', '--uninstall']):
+            code, _, _, events = self.lifecycle_command(['installer-test', 'fixture.exe', *args])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(events, [])
+        for cmd in ('updater-test', 'installer-test'):
+            code, _, _, events = self.lifecycle_command([cmd, 'fixture.exe'], profile_role='build')
+            self.assertNotEqual(code, 0)
+            self.assertEqual(events, [])
+
+    def test_build_rejects_wrong_revision_after_artifact_recovery(self):
+        args = vm.parser().parse_args(['--profile', 'build', 'build', 'feature/example'])
+        args.parameters = dict(BuildRevision='expected', BuildNumber='123')
+        self.machine.start = Mock()
+        self.machine.job = Mock()
+        def transfer(src, dst, **kwargs):
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_text(json.dumps(dict(channel='validation', version='1', revision='wrong', installerGeneration=2)))
+        self.machine.transfer = transfer
+        with patch.object(vm, 'ROOT', self.root), patch.object(vm, 'prepare_source', return_value={}):
+            with self.assertRaisesRegex(vm.VmError, 'Unexpected build identity'):
+                vm.execute(self.machine, args, {})
+
+    def test_updater_rejects_changed_installer_before_running_guest_job(self):
+        args = vm.parser().parse_args(['--profile', 'manual', 'updater-test', 'target.exe', '--base', 'base.exe'])
+        args.installer_artifact = (Path('target.exe'), {}, 'a' * 64)
+        args.base_artifact = (Path('base.exe'), {}, 'b' * 64)
+        self.machine.p['role'] = 'manual'
+        self.machine.stage = Mock()
+        self.machine.transfer = Mock()
+        self.machine.ps = Mock(return_value='B' * 64)
+        self.machine.job = Mock()
+        with self.assertRaisesRegex(vm.VmError, 'hash mismatch'):
+            vm.execute(self.machine, args, {})
+        self.machine.job.assert_not_called()
+        self.machine.ps.return_value = 'A' * 64 + '\r\n'
+        vm.execute(self.machine, args, {})
+        self.assertTrue(self.machine.job.call_args.args[1]['RequirePayloadChange'])
+
+    def test_fixture_transport_loss_skips_log_retry_before_recovery(self):
+        args = vm.parser().parse_args(['--profile', 'manual', 'installer-test', 'target.exe', '--case', 'SafeReinstall'])
+        args.installer_artifact = (Path('target.exe'), {}, 'a' * 64)
+        self.machine.start = Mock()
+        self.machine.upload_installer = Mock()
+        self.machine.transfer = Mock()
+        self.machine.job = Mock(side_effect=vm.VmError('SSH lost', uncertain=True))
+        with self.assertRaisesRegex(vm.VmError, 'SSH lost'):
+            vm.installer_test(self.machine, args)
+        self.machine.transfer.assert_not_called()
 
     def test_failed_command_is_task_failure_and_retains_exit_code(self):
         with patch.object(vm.subprocess, 'run', return_value=subprocess.CompletedProcess(['test'], 7)):

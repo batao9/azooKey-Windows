@@ -1,229 +1,3 @@
-#!/usr/bin/env bash
-# Legacy staging / installer failure-fixture script for Windows VirtualBox VM.
-# Standard staging should use `python3 scripts/vm.py --profile manual stage <installer>`.
-# This script remains for specialized destructive/upgrade fixture checks and shares
-# VirtualBox/SSH helpers via `scripts/vm_common.sh`.
-
-set -euo pipefail
-
-VM_NAME="${VM_NAME:-}"
-SNAPSHOT_NAME="${SNAPSHOT_NAME:-}"
-SSH_USER="${SSH_USER:-}"
-SSH_PORT="${SSH_PORT:-}"
-SSH_KEY="${SSH_KEY:-}"
-VBOX_MANAGE="${VBOX_MANAGE:-}"
-INSTALL_TIMEOUT_SEC="${INSTALL_TIMEOUT_SEC:-1200}"
-RESTORE_BEFORE_STAGE="${RESTORE_BEFORE_STAGE:-0}"
-DISCARD_SAVED_STATE_BEFORE_STAGE="${DISCARD_SAVED_STATE_BEFORE_STAGE:-0}"
-VM_DISPOSABLE="${VM_DISPOSABLE:-0}"
-SHUTDOWN_AFTER_INSTALL="${SHUTDOWN_AFTER_INSTALL:-1}"
-UNINSTALL_AFTER_INSTALL="${UNINSTALL_AFTER_INSTALL:-0}"
-VERIFY_LEGACY_NSIS_MIGRATION="${VERIFY_LEGACY_NSIS_MIGRATION:-0}"
-VERIFY_MISSING_LEGACY_NSIS_UNINSTALLER="${VERIFY_MISSING_LEGACY_NSIS_UNINSTALLER:-0}"
-VERIFY_LOCKED_FILE_UPGRADE="${VERIFY_LOCKED_FILE_UPGRADE:-0}"
-VERIFY_PREVIOUS_INNO_MIGRATION="${VERIFY_PREVIOUS_INNO_MIGRATION:-0}"
-VERIFY_LOCKED_PREVIOUS_INNO_MIGRATION="${VERIFY_LOCKED_PREVIOUS_INNO_MIGRATION:-0}"
-PREVIOUS_INNO_INSTALLER="${PREVIOUS_INNO_INSTALLER:-}"
-VERIFY_MISSING_PREVIOUS_INNO_UNINSTALLER="${VERIFY_MISSING_PREVIOUS_INNO_UNINSTALLER:-0}"
-VERIFY_TAMPERED_PREVIOUS_INNO_UNINSTALLER="${VERIFY_TAMPERED_PREVIOUS_INNO_UNINSTALLER:-0}"
-VERIFY_TAMPERED_PREVIOUS_INNO_DATA="${VERIFY_TAMPERED_PREVIOUS_INNO_DATA:-0}"
-VERIFY_PREVIOUS_INNO_REGISTRY_DELETE_FAILURE="${VERIFY_PREVIOUS_INNO_REGISTRY_DELETE_FAILURE:-0}"
-VERIFY_SAFE_REINSTALL="${VERIFY_SAFE_REINSTALL:-0}"
-VERIFY_TASK_CREATION_FAILURE="${VERIFY_TASK_CREATION_FAILURE:-0}"
-VERIFY_TASK_RUN_FAILURE="${VERIFY_TASK_RUN_FAILURE:-0}"
-
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=scripts/vm_common.sh
-source "$REPO_ROOT/scripts/vm_common.sh"
-
-vm_resolve_vbox_manage
-vm_init_ssh_hosts
-
-ARTIFACT_DIR="$REPO_ROOT/.local/artifacts"
-LOG_DIR="$REPO_ROOT/.local/logs"
-mkdir -p "$ARTIFACT_DIR" "$LOG_DIR"
-
-REMOTE_TMP_WIN="C:\\Users\\$SSH_USER\\AppData\\Local\\Temp"
-REMOTE_INSTALLER_WIN="$REMOTE_TMP_WIN\\azookey-setup-under-test.exe"
-REMOTE_PS_WIN="$REMOTE_TMP_WIN\\azookey-install-under-test.ps1"
-REMOTE_INSTALL_LOG_WIN="$REMOTE_TMP_WIN\\azookey-install-under-test.log"
-REMOTE_UNINSTALL_LOG_WIN="$REMOTE_TMP_WIN\\azookey-uninstall-under-test.log"
-REMOTE_PREVIOUS_INSTALLER_WIN="$REMOTE_TMP_WIN\\azookey-previous-inno-setup.exe"
-
-REMOTE_INSTALLER_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-setup-under-test.exe"
-REMOTE_PS_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-install-under-test.ps1"
-REMOTE_INSTALL_LOG_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-install-under-test.log"
-REMOTE_UNINSTALL_LOG_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-uninstall-under-test.log"
-REMOTE_PREVIOUS_INSTALLER_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-previous-inno-setup.exe"
-
-SESSION_KNOWN_HOSTS="$(mktemp /tmp/vm-stage-known-hosts.XXXXXX)"
-TMP_REMOTE_PS=""
-
-vm_init_ssh_opts "$SESSION_KNOWN_HOSTS"
-
-log() {
-  printf '[vm-stage] %s\n' "$*"
-}
-
-ssh_run() {
-  ssh "${SSH_OPTS[@]}" "$SSH_USER@$ACTIVE_HOST" "$@"
-}
-
-scp_to_vm() {
-  scp "${SCP_OPTS[@]}" "$1" "$SSH_USER@$ACTIVE_HOST:$2"
-}
-
-scp_from_vm() {
-  scp "${SCP_OPTS[@]}" "$SSH_USER@$ACTIVE_HOST:$1" "$2"
-}
-
-shutdown_vm_after_install() {
-  if ! is_vm_running; then
-    log "VM '$VM_NAME' はすでに停止しています"
-    return 0
-  fi
-
-  log "インストール完了後のため VM を停止します: $VM_NAME"
-  vbox controlvm "$VM_NAME" acpipowerbutton >/dev/null || true
-  if wait_for_vm_poweroff; then
-    log "VM を停止しました: $VM_NAME"
-    return 0
-  fi
-
-  log "通常停止がタイムアウトしました。VM の状態を保持します: $VM_NAME"
-  return 1
-}
-
-cleanup() {
-  set +e
-  rm -f "${TMP_REMOTE_PS:-}" "$SESSION_KNOWN_HOSTS"
-}
-
-find_installer() {
-  local arg="${1:-latest}"
-  if [[ "$arg" != "latest" ]]; then
-    if [[ ! -f "$arg" ]]; then
-      log "指定インストーラーが見つかりません: $arg"
-      exit 1
-    fi
-    realpath "$arg"
-    return 0
-  fi
-
-  local latest
-  latest="$(ls -t "$ARTIFACT_DIR"/azookey-setup-*.exe 2>/dev/null | head -n 1 || true)"
-  if [[ -z "$latest" ]]; then
-    log "インストーラーが見つかりません。先にビルドを実行してください。"
-    exit 1
-  fi
-  realpath "$latest"
-}
-
-ensure_preconditions() {
-  require_env VM_NAME
-  require_env SSH_USER
-  require_env SSH_PORT
-  require_env SSH_KEY
-
-  if [[ ! -x "$VBOX_MANAGE" ]]; then
-    log "VBoxManage が見つかりません。VBOX_MANAGE を設定してください: ${VBOX_MANAGE:-<unset>}"
-    exit 1
-  fi
-  if [[ ! -f "$SSH_KEY" ]]; then
-    log "SSH 秘密鍵が見つかりません: $SSH_KEY"
-    exit 1
-  fi
-  if [[ "$RESTORE_BEFORE_STAGE" != "0" && "$RESTORE_BEFORE_STAGE" != "1" ]]; then
-    log "RESTORE_BEFORE_STAGE は 0 または 1 を指定してください"
-    exit 1
-  fi
-  if [[ "$DISCARD_SAVED_STATE_BEFORE_STAGE" != "0" && "$DISCARD_SAVED_STATE_BEFORE_STAGE" != "1" ]]; then
-    log "DISCARD_SAVED_STATE_BEFORE_STAGE は 0 または 1 を指定してください"
-    exit 1
-  fi
-  if [[ "$DISCARD_SAVED_STATE_BEFORE_STAGE" == "1" && "$RESTORE_BEFORE_STAGE" != "1" ]]; then
-    log "DISCARD_SAVED_STATE_BEFORE_STAGE は RESTORE_BEFORE_STAGE=1 と併用してください"
-    exit 1
-  fi
-  if [[ "$VM_DISPOSABLE" != "0" && "$VM_DISPOSABLE" != "1" ]]; then
-    log "VM_DISPOSABLE は 0 または 1 を指定してください"
-    exit 1
-  fi
-  if [[ "$RESTORE_BEFORE_STAGE" == "1" ]]; then
-    require_env SNAPSHOT_NAME
-    if ! snapshot_exists; then
-      log "スナップショットが見つかりません: $SNAPSHOT_NAME"
-      exit 1
-    fi
-  fi
-
-  local fixture
-  local value
-  local -a destructive_fixtures=(
-    UNINSTALL_AFTER_INSTALL
-    VERIFY_LEGACY_NSIS_MIGRATION
-    VERIFY_MISSING_LEGACY_NSIS_UNINSTALLER
-    VERIFY_LOCKED_FILE_UPGRADE
-    VERIFY_PREVIOUS_INNO_MIGRATION
-    VERIFY_LOCKED_PREVIOUS_INNO_MIGRATION
-    VERIFY_MISSING_PREVIOUS_INNO_UNINSTALLER
-    VERIFY_TAMPERED_PREVIOUS_INNO_UNINSTALLER
-    VERIFY_TAMPERED_PREVIOUS_INNO_DATA
-    VERIFY_PREVIOUS_INNO_REGISTRY_DELETE_FAILURE
-    VERIFY_SAFE_REINSTALL
-    VERIFY_TASK_CREATION_FAILURE
-    VERIFY_TASK_RUN_FAILURE
-  )
-  for fixture in "${destructive_fixtures[@]}"; do
-    value="${!fixture:-0}"
-    case "${value,,}" in
-      1|true|yes|on)
-        if [[ "$RESTORE_BEFORE_STAGE" != "1" && "$VM_DISPOSABLE" != "1" ]]; then
-          log "$fixture は破壊的な fixture です。RESTORE_BEFORE_STAGE=1 または VM_DISPOSABLE=1 を明示してください"
-          exit 1
-        fi
-        ;;
-    esac
-  done
-  if { [[ "${VERIFY_PREVIOUS_INNO_MIGRATION,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_LOCKED_PREVIOUS_INNO_MIGRATION,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_MISSING_PREVIOUS_INNO_UNINSTALLER,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_TAMPERED_PREVIOUS_INNO_UNINSTALLER,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_TAMPERED_PREVIOUS_INNO_DATA,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_PREVIOUS_INNO_REGISTRY_DELETE_FAILURE,,}" =~ ^(1|true|yes|on)$ ]]; } && [[ ! -f "$PREVIOUS_INNO_INSTALLER" ]]; then
-    log "旧 Inno installer が見つかりません。PREVIOUS_INNO_INSTALLER を設定してください: ${PREVIOUS_INNO_INSTALLER:-<unset>}"
-    exit 1
-  fi
-}
-
-prepare_vm() {
-  if [[ "$RESTORE_BEFORE_STAGE" == "1" ]]; then
-    if is_vm_running; then
-      log "スナップショット復元のため VM を通常停止します"
-      vbox controlvm "$VM_NAME" acpipowerbutton >/dev/null || true
-      if ! wait_for_vm_poweroff; then
-        log "VM が通常停止しないため復元せず中止します"
-        return 1
-      fi
-    fi
-    log "スナップショットへ復元します: $SNAPSHOT_NAME"
-    vbox snapshot "$VM_NAME" restore "$SNAPSHOT_NAME" >/dev/null
-    if [[ "$DISCARD_SAVED_STATE_BEFORE_STAGE" == "1" ]]; then
-      vbox discardstate "$VM_NAME" >/dev/null
-    fi
-  fi
-
-  if ! is_vm_running; then
-    log "VM を起動または保存状態から再開します: $VM_NAME"
-    vbox startvm "$VM_NAME" --type headless >/dev/null
-  else
-    log "VM は既に起動済みです: $VM_NAME"
-  fi
-
-  if ! wait_for_ssh; then
-    log "VM への SSH 接続に失敗しました。SSH_HOST/SSH_PORT/SSH_USER を確認してください。"
-    exit 1
-  fi
-}
-
-create_install_ps1() {
-  local ps1="$1"
-  cat > "$ps1" <<'PS1'
 param(
   [Parameter(Mandatory = $true)][string]$InstallerPath,
   [Parameter(Mandatory = $true)][string]$InstallLogPath,
@@ -246,6 +20,23 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# The controller watches SSH output for stalls. Only actual log growth counts
+# as progress; a hung installer must not be kept alive by a heartbeat.
+function Wait-InstallerExit($Process, $LogPath, $Seconds) {
+  $null = $Process.Handle
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $length = 0
+  while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
+    if ($Process.WaitForExit(10000)) { return $true }
+    $log = Get-Item -LiteralPath $LogPath -ErrorAction SilentlyContinue
+    if ($log -and $log.Length -gt $length) {
+      $length = $log.Length
+      [Console]::Error.WriteLine("installer log bytes: $length")
+    }
+  }
+  return $false
+}
 
 if (!(Test-Path $InstallerPath)) {
   throw "Installer not found: $InstallerPath"
@@ -443,7 +234,7 @@ function Install-PreviousInnoVersion {
     "/RESTARTEXITCODE=3010",
     "/LOG=$previousLogPath"
   ) -PassThru
-  if (-not $previousProc.WaitForExit($TimeoutSec * 1000)) {
+  if (-not (Wait-InstallerExit $previousProc $previousLogPath $TimeoutSec)) {
     Stop-ProcessTree -RootPid $previousProc.Id
     throw "Previous Inno installer timed out."
   }
@@ -1062,7 +853,7 @@ function Invoke-LockedFileUpgradeVerification {
 
     Write-Host "reinstalling with locked file: $lockedDllPath"
     $upgradeProc = Start-Process -FilePath $InstallerPath -ArgumentList $upgradeArgs -PassThru
-    if (-not $upgradeProc.WaitForExit($InstallerTimeoutSec * 1000)) {
+    if (-not (Wait-InstallerExit $upgradeProc $upgradeLogPath $InstallerTimeoutSec)) {
       Stop-ProcessTree -RootPid $upgradeProc.Id
       throw "Locked-file upgrade installer timed out."
     }
@@ -1163,7 +954,7 @@ if ($VerifyPreviousInnoRegistryDeleteFailure) {
 Write-Host "installing: $InstallerPath"
 Write-Host "timeout(sec): $InstallerTimeoutSec"
 $proc = Start-Process -FilePath $InstallerPath -ArgumentList $args -PassThru
-if (-not $proc.WaitForExit($InstallerTimeoutSec * 1000)) {
+if (-not (Wait-InstallerExit $proc $InstallLogPath $InstallerTimeoutSec)) {
   if ($null -ne $previousInnoLock) {
     Stop-ExclusiveFileLock -Lock $previousInnoLock
   }
@@ -1366,7 +1157,7 @@ if ($VerifySafeReinstall) {
     "/RESTARTEXITCODE=3010",
     "/LOG=$reinstallLogPath"
   ) -PassThru
-  if (-not $reinstallProc.WaitForExit($InstallerTimeoutSec * 1000)) {
+  if (-not (Wait-InstallerExit $reinstallProc $reinstallLogPath $InstallerTimeoutSec)) {
     Stop-ProcessTree -RootPid $reinstallProc.Id
     throw "Safe-layout reinstall timed out."
   }
@@ -1412,7 +1203,7 @@ if ($UninstallAfterInstall) {
 
   Write-Host "uninstalling: $uninstallerPath"
   $uninstallProc = Start-Process -FilePath $uninstallerPath -ArgumentList $uninstallArgs -PassThru
-  if (-not $uninstallProc.WaitForExit($InstallerTimeoutSec * 1000)) {
+  if (-not (Wait-InstallerExit $uninstallProc $UninstallLogPath $InstallerTimeoutSec)) {
     Stop-ProcessTree -RootPid $uninstallProc.Id
     throw "Uninstaller timed out."
   }
@@ -1439,146 +1230,3 @@ if ($UninstallAfterInstall) {
   Assert-InstallPayloadRemovedAfterUninstall -InstallLocation $installLocation
   Write-Host "uninstall complete. entries found: 0"
 }
-PS1
-}
-
-main() {
-  local installer
-  installer="$(find_installer "${1:-latest}")"
-
-  ensure_preconditions
-  prepare_vm
-
-  TMP_REMOTE_PS="$(mktemp /tmp/azookey-install-under-test.XXXXXX.ps1)"
-  create_install_ps1 "$TMP_REMOTE_PS"
-
-  log "インストーラーを VM に転送します: $(basename "$installer")"
-  scp_to_vm "$installer" "$REMOTE_INSTALLER_SCP"
-  if [[ "${VERIFY_PREVIOUS_INNO_MIGRATION,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_LOCKED_PREVIOUS_INNO_MIGRATION,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_MISSING_PREVIOUS_INNO_UNINSTALLER,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_TAMPERED_PREVIOUS_INNO_UNINSTALLER,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_TAMPERED_PREVIOUS_INNO_DATA,,}" =~ ^(1|true|yes|on)$ ]] || [[ "${VERIFY_PREVIOUS_INNO_REGISTRY_DELETE_FAILURE,,}" =~ ^(1|true|yes|on)$ ]]; then
-    log "旧 Inno installer を VM に転送します: $(basename "$PREVIOUS_INNO_INSTALLER")"
-    scp_to_vm "$PREVIOUS_INNO_INSTALLER" "$REMOTE_PREVIOUS_INSTALLER_SCP"
-  fi
-  scp_to_vm "$TMP_REMOTE_PS" "$REMOTE_PS_SCP"
-
-  log "VM でインストーラーを実行します（サイレント）"
-  local install_rc=0
-  local uninstall_switch=""
-  local legacy_nsis_switch=""
-  local missing_legacy_nsis_uninstaller_switch=""
-  local locked_file_upgrade_switch=""
-  local previous_inno_migration_switch=""
-  local locked_previous_inno_migration_switch=""
-  local missing_previous_inno_uninstaller_switch=""
-  local tampered_previous_inno_uninstaller_switch=""
-  local tampered_previous_inno_data_switch=""
-  local previous_inno_registry_delete_failure_switch=""
-  local safe_reinstall_switch=""
-  local task_creation_failure_switch=""
-  local task_run_failure_switch=""
-  case "${UNINSTALL_AFTER_INSTALL,,}" in
-    1|true|yes|on)
-      uninstall_switch="-UninstallAfterInstall"
-      ;;
-  esac
-  case "${VERIFY_LEGACY_NSIS_MIGRATION,,}" in
-    1|true|yes|on)
-      legacy_nsis_switch="-VerifyLegacyNsisMigration"
-      ;;
-  esac
-  case "${VERIFY_MISSING_LEGACY_NSIS_UNINSTALLER,,}" in
-    1|true|yes|on)
-      missing_legacy_nsis_uninstaller_switch="-VerifyMissingLegacyNsisUninstaller"
-      ;;
-  esac
-  case "${VERIFY_LOCKED_FILE_UPGRADE,,}" in
-    1|true|yes|on)
-      locked_file_upgrade_switch="-VerifyLockedFileUpgrade"
-      ;;
-  esac
-  case "${VERIFY_PREVIOUS_INNO_MIGRATION,,}" in
-    1|true|yes|on)
-      previous_inno_migration_switch="-VerifyPreviousInnoMigration -PreviousInnoInstallerPath \"$REMOTE_PREVIOUS_INSTALLER_WIN\""
-      ;;
-  esac
-  case "${VERIFY_LOCKED_PREVIOUS_INNO_MIGRATION,,}" in
-    1|true|yes|on)
-      locked_previous_inno_migration_switch="-VerifyLockedPreviousInnoMigration -PreviousInnoInstallerPath \"$REMOTE_PREVIOUS_INSTALLER_WIN\""
-      ;;
-  esac
-  case "${VERIFY_MISSING_PREVIOUS_INNO_UNINSTALLER,,}" in
-    1|true|yes|on)
-      missing_previous_inno_uninstaller_switch="-VerifyMissingPreviousInnoUninstaller -PreviousInnoInstallerPath \"$REMOTE_PREVIOUS_INSTALLER_WIN\""
-      ;;
-  esac
-  case "${VERIFY_TAMPERED_PREVIOUS_INNO_UNINSTALLER,,}" in
-    1|true|yes|on)
-      tampered_previous_inno_uninstaller_switch="-VerifyTamperedPreviousInnoUninstaller -PreviousInnoInstallerPath \"$REMOTE_PREVIOUS_INSTALLER_WIN\""
-      ;;
-  esac
-  case "${VERIFY_TAMPERED_PREVIOUS_INNO_DATA,,}" in
-    1|true|yes|on)
-      tampered_previous_inno_data_switch="-VerifyTamperedPreviousInnoData -PreviousInnoInstallerPath \"$REMOTE_PREVIOUS_INSTALLER_WIN\""
-      ;;
-  esac
-  case "${VERIFY_PREVIOUS_INNO_REGISTRY_DELETE_FAILURE,,}" in
-    1|true|yes|on)
-      previous_inno_registry_delete_failure_switch="-VerifyPreviousInnoRegistryDeleteFailure -PreviousInnoInstallerPath \"$REMOTE_PREVIOUS_INSTALLER_WIN\""
-      ;;
-  esac
-  case "${VERIFY_SAFE_REINSTALL,,}" in
-    1|true|yes|on)
-      safe_reinstall_switch="-VerifySafeReinstall"
-      ;;
-  esac
-  case "${VERIFY_TASK_CREATION_FAILURE,,}" in
-    1|true|yes|on)
-      task_creation_failure_switch="-VerifyTaskCreationFailure"
-      ;;
-  esac
-  case "${VERIFY_TASK_RUN_FAILURE,,}" in
-    1|true|yes|on)
-      task_run_failure_switch="-VerifyTaskRunFailure"
-      ;;
-  esac
-  ssh_run "powershell -NoProfile -ExecutionPolicy Bypass -File \"$REMOTE_PS_WIN\" -InstallerPath \"$REMOTE_INSTALLER_WIN\" -InstallLogPath \"$REMOTE_INSTALL_LOG_WIN\" -UninstallLogPath \"$REMOTE_UNINSTALL_LOG_WIN\" -InstallerTimeoutSec $INSTALL_TIMEOUT_SEC $legacy_nsis_switch $missing_legacy_nsis_uninstaller_switch $locked_file_upgrade_switch $previous_inno_migration_switch $locked_previous_inno_migration_switch $missing_previous_inno_uninstaller_switch $tampered_previous_inno_uninstaller_switch $tampered_previous_inno_data_switch $previous_inno_registry_delete_failure_switch $safe_reinstall_switch $task_creation_failure_switch $task_run_failure_switch $uninstall_switch" || install_rc=$?
-  if [[ "$install_rc" -ne 0 ]]; then
-    log "インストーラー実行が失敗しました。ログ回収と VM 後処理を継続します: exit=$install_rc"
-  fi
-
-  local ts local_log
-  ts="$(date +%Y%m%d-%H%M%S)"
-  local_log="$LOG_DIR/vm-install-$ts.log"
-  if scp_from_vm "$REMOTE_INSTALL_LOG_SCP" "$local_log" >/dev/null 2>&1; then
-    log "インストールログを回収しました: $local_log"
-  else
-    log "インストールログの回収に失敗しました（処理は継続）"
-  fi
-
-  if [[ -n "$uninstall_switch" ]]; then
-    local local_uninstall_log
-    local_uninstall_log="$LOG_DIR/vm-uninstall-$ts.log"
-    if scp_from_vm "$REMOTE_UNINSTALL_LOG_SCP" "$local_uninstall_log" >/dev/null 2>&1; then
-      log "アンインストールログを回収しました: $local_uninstall_log"
-    else
-      log "アンインストールログの回収に失敗しました（処理は継続）"
-    fi
-  fi
-
-  case "${SHUTDOWN_AFTER_INSTALL,,}" in
-    0|false|no|off)
-      log "完了: VM '$VM_NAME' は起動したままです。手動検証を開始してください。"
-      ;;
-    *)
-      shutdown_vm_after_install
-      log "完了: VM '$VM_NAME' は停止済みです。手動検証で残す場合は SHUTDOWN_AFTER_INSTALL=0 を指定してください。"
-      ;;
-  esac
-
-  if [[ "$install_rc" -ne 0 ]]; then
-    log "インストーラー実行失敗として終了します: exit=$install_rc"
-    return "$install_rc"
-  fi
-}
-
-trap cleanup EXIT
-main "$@"

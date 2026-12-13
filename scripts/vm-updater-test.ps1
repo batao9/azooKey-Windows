@@ -1,114 +1,3 @@
-#!/usr/bin/env bash
-# Legacy Windows VM updater download/hash/install smoke-test script.
-# Standard VM lifecycle workflows should enter via `python3 scripts/vm.py`.
-# Shared VirtualBox/SSH helpers live in `scripts/vm_common.sh`.
-
-set -euo pipefail
-
-VM_NAME="${VM_NAME:-}"
-SNAPSHOT_NAME="${SNAPSHOT_NAME:-}"
-SSH_USER="${SSH_USER:-}"
-SSH_PORT="${SSH_PORT:-}"
-SSH_KEY="${SSH_KEY:-}"
-VBOX_MANAGE="${VBOX_MANAGE:-}"
-PSEUDO_RELEASE_PORT="${PSEUDO_RELEASE_PORT:-$((18000 + RANDOM % 1000))}"
-SHUTDOWN_AFTER_TEST="${SHUTDOWN_AFTER_TEST:-1}"
-UPDATER_TIMEOUT_SEC="${UPDATER_TIMEOUT_SEC:-1200}"
-UPDATER_BASE_INSTALLER="${UPDATER_BASE_INSTALLER:-}"
-
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=scripts/vm_common.sh
-source "$REPO_ROOT/scripts/vm_common.sh"
-
-vm_resolve_vbox_manage
-
-ARTIFACT_DIR="$REPO_ROOT/.local/artifacts"
-LOG_DIR="$REPO_ROOT/.local/logs"
-PSEUDO_ROOT="$REPO_ROOT/.local/updater-release"
-mkdir -p "$ARTIFACT_DIR" "$LOG_DIR" "$PSEUDO_ROOT"
-
-vm_init_ssh_hosts
-
-TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
-LOG_FILE="$LOG_DIR/vm-updater-$TIMESTAMP.log"
-REMOTE_TMP_WIN="C:\\Users\\$SSH_USER\\AppData\\Local\\Temp"
-REMOTE_PS_WIN="$REMOTE_TMP_WIN\\azookey-updater-smoke.ps1"
-REMOTE_PS_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-updater-smoke.ps1"
-REMOTE_TARGET_INSTALLER_WIN="$REMOTE_TMP_WIN\\azookey-updater-target.exe"
-REMOTE_TARGET_INSTALLER_SCP="/C:/Users/$SSH_USER/AppData/Local/Temp/azookey-updater-target.exe"
-TMP_REMOTE_PS=""
-
-vm_init_ssh_opts "" 8
-
-exec > >(tee "$LOG_FILE") 2>&1
-
-log() {
-  printf '[vm-updater] %s\n' "$*"
-}
-
-ssh_run() {
-  ssh "${SSH_OPTS[@]}" "$SSH_USER@$ACTIVE_HOST" "$@"
-}
-
-scp_to_vm() {
-  scp "${SCP_OPTS[@]}" "$1" "$SSH_USER@$ACTIVE_HOST:$2"
-}
-
-shutdown_vm() {
-  if [[ "$SHUTDOWN_AFTER_TEST" != "1" ]] || ! is_vm_running; then
-    return 0
-  fi
-  log "VM を停止します: $VM_NAME"
-  vbox controlvm "$VM_NAME" acpipowerbutton >/dev/null || true
-  if ! wait_for_vm_poweroff; then
-    vbox controlvm "$VM_NAME" poweroff >/dev/null || true
-  fi
-}
-
-cleanup() {
-  local rc=$?
-  set +e
-  rm -f "${TMP_REMOTE_PS:-}"
-  shutdown_vm
-  trap - EXIT
-  exit "$rc"
-}
-
-find_installer() {
-  local arg="${1:-latest}"
-  if [[ "$arg" != "latest" ]]; then
-    realpath "$arg"
-    return 0
-  fi
-
-  local latest
-  latest="$(ls -t "$ARTIFACT_DIR"/azookey-setup-*.exe 2>/dev/null | head -n 1 || true)"
-  if [[ -z "$latest" ]]; then
-    log "インストーラーが見つかりません。先に VM build を実行してください。"
-    exit 1
-  fi
-  realpath "$latest"
-}
-
-ensure_preconditions() {
-  require_env VM_NAME
-  require_env SNAPSHOT_NAME
-  require_env SSH_USER
-  require_env SSH_PORT
-  require_env SSH_KEY
-  if [[ ! -x "$VBOX_MANAGE" ]]; then
-    log "VBoxManage が見つかりません。VBOX_MANAGE を設定してください: ${VBOX_MANAGE:-<unset>}"
-    exit 1
-  fi
-  if [[ ! -f "$SSH_KEY" ]]; then
-    log "SSH 秘密鍵が見つかりません: $SSH_KEY"
-    exit 1
-  fi
-}
-
-create_smoke_ps1() {
-  local ps1="$1"
-  cat > "$ps1" <<'PS1'
 param(
   [Parameter(Mandatory = $true)][string]$LocalInstallerPath,
   [Parameter(Mandatory = $true)][int]$PseudoReleasePort,
@@ -420,10 +309,17 @@ function Invoke-ProductionFrontendUpdater {
     # below is the authoritative completion signal.
     Write-Host "production updater launcher exited: exit=$frontendExitCode stderr=$stderr"
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    $resultEnvelopeJson = $null
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  $resultEnvelopeJson = $null
+    $logLength = 0
     while (($null -eq $resultEnvelopeJson) -and ((Get-Date) -lt $deadline)) {
       $resultEnvelopeJson = Get-OptionalRegistryValue -Path $resultRegistryPath -Name $resultRegistryName
+      $log = Get-Item -Path "$installLocation\.azookey-updater-staging\azookey-update-install-*.log" -ErrorAction SilentlyContinue |
+          Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+      if ($log -and $log.Length -gt $logLength) {
+        $logLength = $log.Length
+        [Console]::Error.WriteLine("updater install log bytes: $logLength")
+      }
       Start-Sleep -Seconds 1
     }
     if ($null -eq $resultEnvelopeJson) {
@@ -551,46 +447,3 @@ try {
   Stop-Job -Job $pseudo.Job -ErrorAction SilentlyContinue
   Remove-Job -Job $pseudo.Job -Force -ErrorAction SilentlyContinue
 }
-PS1
-}
-
-main() {
-  if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [installer-path|latest]"
-    exit 1
-  fi
-
-  local installer
-  installer="$(find_installer "${1:-latest}")"
-  local base_installer="$installer"
-  local payload_change_switch=""
-  if [[ -n "$UPDATER_BASE_INSTALLER" ]]; then
-    base_installer="$(find_installer "$UPDATER_BASE_INSTALLER")"
-    if ! cmp -s "$base_installer" "$installer"; then
-      payload_change_switch="-RequirePayloadChange"
-    fi
-  fi
-  ensure_preconditions
-  trap cleanup EXIT
-
-  log "疑似 release は VM 内 localhost に準備します: $(basename "$installer")"
-
-  log "検証用 VM にベースインストーラーを事前インストールします: $(basename "$base_installer")"
-  SHUTDOWN_AFTER_INSTALL=0 "$REPO_ROOT/scripts/vm_stage_for_manual_test.sh" "$base_installer"
-  if ! wait_for_ssh; then
-    log "VM への SSH 接続に失敗しました"
-    exit 1
-  fi
-
-  TMP_REMOTE_PS="$(mktemp /tmp/azookey-updater-smoke.XXXXXX.ps1)"
-  create_smoke_ps1 "$TMP_REMOTE_PS"
-  scp_to_vm "$TMP_REMOTE_PS" "$REMOTE_PS_SCP"
-  scp_to_vm "$installer" "$REMOTE_TARGET_INSTALLER_SCP"
-
-  local remote_work_dir="$REMOTE_TMP_WIN\\azookey-updater-smoke-$TIMESTAMP"
-  log "VM 上で official latest download/hash と疑似 release install を検証します"
-  ssh_run "powershell -NoProfile -ExecutionPolicy Bypass -File \"$REMOTE_PS_WIN\" -LocalInstallerPath \"$REMOTE_TARGET_INSTALLER_WIN\" -PseudoReleasePort $PSEUDO_RELEASE_PORT -WorkDir \"$remote_work_dir\" -UpdaterTimeoutSec $UPDATER_TIMEOUT_SEC $payload_change_switch"
-  log "updater smoke が完了しました"
-}
-
-main "$@"
