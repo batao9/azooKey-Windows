@@ -31,16 +31,29 @@ pub async fn gpu_model_status() -> Result<(bool, bool, String), String> {
 }
 
 #[tauri::command]
-pub fn delete_gpu_model() -> Result<(), String> {
-    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if active.is_some() {
-        return Err("busy".into());
+pub async fn delete_gpu_model() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _guard = ActiveGuard::acquire()?.0;
+        std::fs::remove_file(user_model().ok_or("APPDATA")?).map_err(|e| e.to_string())?;
+        if let Err(error) = clear_stale_gpu_restart() {
+            eprintln!("Failed to clear stale GPU restart marker: {error}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+impl ActiveGuard {
+    fn acquire() -> Result<(Self, watch::Receiver<()>), String> {
+        let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err("busy".into());
+        }
+        let (tx, rx) = watch::channel(());
+        *slot = Some(tx);
+        Ok((Self, rx))
     }
-    std::fs::remove_file(user_model().ok_or("APPDATA")?).map_err(|e| e.to_string())?;
-    if let Err(error) = clear_stale_gpu_restart() {
-        eprintln!("Failed to clear stale GPU restart marker: {error}");
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -52,15 +65,7 @@ pub fn cancel_gpu_model() {
 
 #[tauri::command]
 pub async fn download_gpu_model(progress: Channel<u64>) -> Result<(), String> {
-    let (tx, mut rx) = watch::channel(());
-    {
-        let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return Err("busy".into());
-        }
-        *slot = Some(tx);
-    }
-    let _guard = ActiveGuard;
+    let (_guard, mut rx) = ActiveGuard::acquire()?;
     tokio::select! {
         biased;
         _ = rx.changed() => Err("cancelled".into()),
@@ -110,10 +115,14 @@ fn clear_stale_gpu_restart() -> anyhow::Result<()> {
 }
 
 fn clear_stale_gpu_restart_in(install: &std::path::Path) -> anyhow::Result<()> {
+    // Both GPU backends use the same model. Never hash it under the config lock.
+    if runtime(install, "cuda").0 != "cpu" {
+        return Ok(());
+    }
     let _guard = super::ConfigWriteGuard::acquire()?;
     let config = shared::AppConfig::read()?;
     if matches!(config.zenzai.backend.as_str(), "cuda" | "vulkan")
-        && runtime(install, &config.zenzai.backend).0 != config.zenzai.backend
+        && !user_model().is_some_and(|path| path.exists())
     {
         let marker = super::PendingZenzaiRestart::path(&config.zenzai.backend)?;
         if marker.exists() {

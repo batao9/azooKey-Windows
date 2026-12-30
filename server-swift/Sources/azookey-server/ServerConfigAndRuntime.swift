@@ -501,11 +501,12 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
     serverState.config["enable"] = false
     serverState.config["profile"] = ""
+    let modelRejected = (serverState.config["runtimeModelRejected"] as? Bool) == true
     // The launcher binds the runtime DLL directory for this process. Ordinary
     // settings reloads must not switch it, including after a failed restart.
     if startingUp {
         let env = ProcessInfo.processInfo.environment
-        serverState.config["backend"] = env["AZOOKEY_RUNTIME_BACKEND"] ?? "cpu"
+        serverState.config["backend"] = modelRejected ? "cpu" : (env["AZOOKEY_RUNTIME_BACKEND"] ?? "cpu")
         selectZenzaiModel(verifiedModel: env["AZOOKEY_RUNTIME_MODEL"].map { URL(fileURLWithPath: $0) })
     }
     serverState.config["experimentalTypoCorrection"] = false
@@ -521,7 +522,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
         if let zenzai = settings.zenzai {
             if let enableValue = zenzai.enable {
-                serverState.config["enable"] = enableValue
+                serverState.config["enable"] = enableValue && !modelRejected
             }
 
             if let profileValue = zenzai.profile {
@@ -651,6 +652,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     invalidateCachedEnvironment()
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog("INFO", "Initialize: start path=\(path) use_zenzai=\(use_zenzai)")
+    serverState.config["runtimeModelRejected"] = !use_zenzai
     serverState.execURL = URL(filePath: path)
     serverState.converterDictionaryURL = serverState.execURL.appendingPathComponent("Dictionary")
     serverState.converterBaseDictionaryURL = serverState.converterDictionaryURL

@@ -353,6 +353,16 @@ func englishDictionaryMissingResourceFailsWithoutCrash() {
             try #require(applyLoadedConfig(at: settings, startingUp: true))
             #expect(config["backend"] as? String == "cpu")
             #expect(try String(contentsOf: settings, encoding: .utf8).contains("vulkan"))
+
+            // The server rechecked the GPU file after DLL selection and rejected it.
+            // A settings reload cannot enable HC4 on the already-bound GPU runtime.
+            config["runtimeModelRejected"] = true
+            try Data(#"{"zenzai":{"backend":"vulkan","enable":true}}"#.utf8).write(to: settings)
+            for startup in [true, false] {
+                try #require(applyLoadedConfig(at: settings, startingUp: startup))
+                #expect(!currentRuntimeZenzaiEnabled())
+                #expect(engineRuntimeGpuLayerCount == 0)
+            }
         }
     }
 }

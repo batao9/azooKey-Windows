@@ -12,17 +12,49 @@ pub fn user_model() -> Option<PathBuf> {
 }
 
 pub fn verified(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+    open_verified(path).is_some()
+}
+
+// llama reopens the model by name, including when recreating a converter.
+// Keep the verified handle in the server for as long as that path can be used.
+fn open_read_only(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    options.open(path)
+}
+
+pub fn open_verified(path: &Path) -> Option<std::fs::File> {
+    let mut file = open_read_only(path).ok()?;
     if !file
         .metadata()
         .is_ok_and(|m| m.is_file() && m.len() == GPU_BYTES)
     {
-        return false;
+        return None;
     }
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == GPU_SHA256
+    std::io::copy(&mut file, &mut hash).ok()?;
+    (format!("{:x}", hash.finalize()) == GPU_SHA256).then_some(file)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn model_handle_allows_readers_but_denies_writes_and_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(GPU_MODEL);
+    std::fs::write(&path, b"original").unwrap();
+    let guard = open_read_only(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert!(std::fs::write(&path, b"replacement").is_err());
+    assert!(std::fs::rename(&path, dir.path().join("old")).is_err());
+    assert!(std::fs::remove_file(&path).is_err());
+    drop(guard);
+    std::fs::remove_file(path).unwrap();
 }
 
 // Resolve once per server spawn so the DLL search path and Swift model stay paired.
