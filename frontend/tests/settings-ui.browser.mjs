@@ -312,7 +312,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         assert.ok(await backend.isDisabled());
         await restarting.evaluate((button) => button.click());
         await page.evaluate(() => { window.settingsTest.holdRestart = false; });
-        const savedButPending = page.getByText("設定は保存しましたが、変換サーバーへの適用を確認できませんでした。もう一度「適用を再試行」を押してください。", { exact: true });
+        const savedButPending = page.getByText("変換サーバーの再起動待ちです。「適用を再試行」を押してください。", { exact: true });
         await savedButPending.waitFor();
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
@@ -387,6 +387,14 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await conversion.click();
         await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
         assert.equal(await savedButPending.count(), 0, "applying the downloaded model clears the pending restart");
+        await page.getByRole("button", { name: "ユーザーモデルを削除" }).click();
+        await modelDownload.click();
+        await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
+        await input.click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        await conversion.click();
+        await savedButPending.waitFor();
+        assert.equal(await savedButPending.evaluate(node => node.getAttribute("role")), "status");
         await chooseBackend("CPU");
         await applyBackend.click();
         await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();

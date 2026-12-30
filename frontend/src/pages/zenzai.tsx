@@ -222,7 +222,7 @@ export const Zenzai = () => {
                         </Button>
                     </SettingsRow>
                     {backendApplyState === "applied" && <p className="settings-description px-4 pb-3" role="status">設定を保存し、変換サーバーを再起動しました。</p>}
-                    {showPendingRestart && !isApplyingBackend && <p className="px-4 pb-3 text-xs text-destructive" role="alert">設定は保存しましたが、変換サーバーへの適用を確認できませんでした。もう一度「適用を再試行」を押してください。</p>}
+                    {showPendingRestart && !isApplyingBackend && <p className="settings-description px-4 pb-3" role="status">変換サーバーの再起動待ちです。「適用を再試行」を押してください。</p>}
                     {backendApplyState === "error" && (!showPendingRestart || backendDirty) && <p className="px-4 pb-3 text-xs text-destructive" role="alert">バックエンドを適用できませんでした。もう一度「保存して適用」を押してください。</p>}
                     <SettingsRow label="変換プロファイル" description="名前・専門分野などを変換に反映します。" htmlFor="zenzai-profile">
                         <div className="w-full space-y-2">
