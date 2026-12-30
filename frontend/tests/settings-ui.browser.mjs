@@ -332,6 +332,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         const modelDownload = page.getByRole("button", { name: "ダウンロード", exact: true });
         await modelDownload.click();
         await page.locator('progress[value="42"]').waitFor();
+        assert.ok(await page.locator("#zenzai-enable").isDisabled());
         assert.ok(await applyBackend.isDisabled());
         await page.getByRole("button", { name: "中止", exact: true }).click();
         await page.getByText("ダウンロードを中止しました。").waitFor();
@@ -377,6 +378,15 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await conversion.click();
         await modelDownload.waitFor();
         assert.equal(await savedButPending.count(), 0, "deleting model must not leave a stuck pending restart alert");
+        await modelDownload.click();
+        await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
+        await applyBackend.click();
+        await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
+        await input.click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        await conversion.click();
+        await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
+        assert.equal(await savedButPending.count(), 0, "applying the downloaded model clears the pending restart");
         await chooseBackend("CPU");
         await applyBackend.click();
         await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();

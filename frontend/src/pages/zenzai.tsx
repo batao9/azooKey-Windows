@@ -31,6 +31,11 @@ export const Zenzai = () => {
     const [modelError, setModelError] = useState("");
     const [modelChanged, setModelChanged] = useState(false);
     const downloadingRef = useRef(false);
+    const cancelled = useRef(false);
+    const cancelDownload = () => {
+        cancelled.current = true;
+        void invoke("cancel_gpu_model").catch(() => {});
+    };
     const refreshModel = () => invoke<[boolean, boolean, string]>("gpu_model_status").then((status) => {
         setModel(status);
         return status;
@@ -41,7 +46,7 @@ export const Zenzai = () => {
     useEffect(() => () => {
         if (downloadingRef.current) {
             downloadingRef.current = false;
-            void invoke("cancel_gpu_model").catch(() => {});
+            cancelDownload();
         }
     }, []);
     const changeModel = async (remove: boolean) => {
@@ -51,15 +56,20 @@ export const Zenzai = () => {
             setDeleting(true);
         } else {
             downloadingRef.current = true;
+            cancelled.current = false;
             setProgress(0);
-            if (channel) channel.onmessage = setProgress;
+            if (channel) channel.onmessage = (percent) => {
+                // Registration can finish after the first cancellation request.
+                if (cancelled.current && percent === 0) cancelDownload();
+                if (!cancelled.current) setProgress(percent);
+            };
         }
         try {
             if (remove) {
                 await invoke("delete_gpu_model");
                 const updated = await refreshModel();
                 setModelChanged(updated[0]);
-                if (!updated[0]) setBackendRestartPending(false);
+                if (!updated[0] && savedBackend !== "cpu") setBackendRestartPending(false);
             } else {
                 await invoke("download_gpu_model", { progress: channel });
                 setModelChanged(true);
@@ -179,7 +189,7 @@ export const Zenzai = () => {
                 {loadState === "error" && <Button variant="outline" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>再試行</Button>}
             </div> : <>
                 <SettingsRow label="Zenzaiを使う" description="AIモデルを使って変換精度を高めます。" htmlFor="zenzai-enable">
-                    <Switch id="zenzai-enable" checked={value.enable} disabled={isApplyingBackend} onCheckedChange={(enable) => void handleZenzaiChange(enable)} />
+                    <Switch id="zenzai-enable" checked={value.enable} disabled={isApplyingBackend || progress !== null || deleting} onCheckedChange={(enable) => void handleZenzaiChange(enable)} />
                 </SettingsRow>
                 {value.enable && <div className="settings-subgroup">
                     <SettingsRow label="バックエンド" htmlFor="zenzai-backend">
@@ -200,7 +210,7 @@ export const Zenzai = () => {
                         <p>Zenz v3.2-small（70.45 MiB・CC BY-SA 4.0）は右文脈に対応します。未取得時は CPU、AVX 非対応時は標準変換を使います。</p>
                         {model && <p className="break-all">{model[0] ? "検証済み" : "保存先"}：{model[2]}</p>}
                         {progress !== null ? <><progress value={progress} max={100} /> {progress}%
-                            <Button variant="outline" onClick={() => void invoke("cancel_gpu_model")}>中止</Button></> :
+                            <Button variant="outline" onClick={cancelDownload}>中止</Button></> :
                             <>{model && !model[0] && <Button disabled={isApplyingBackend || deleting} onClick={() => void changeModel(false)}>ダウンロード</Button>}
                             {model?.[1] && <Button disabled={isApplyingBackend || deleting} onClick={() => void changeModel(true)}>ユーザーモデルを削除</Button>}</>}
                         <p>取得後は「保存して適用」を押してください。削除は次のサーバー起動時に反映されます。</p>

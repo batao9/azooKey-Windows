@@ -6,7 +6,13 @@ use tauri::ipc::Channel;
 use tokio::sync::watch;
 
 const URL: &str = "https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/resolve/c67e03e07d215c869f591b274c1631170d3e11fe/ggml-model-Q5_K_M.gguf";
-static ACTIVE: Mutex<Option<watch::Sender<()>>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Running,
+    Cancelled,
+    Publishing,
+}
+static ACTIVE: Mutex<Option<watch::Sender<Phase>>> = Mutex::new(None);
 
 struct ActiveGuard;
 
@@ -45,35 +51,49 @@ pub async fn delete_gpu_model() -> Result<(), String> {
 }
 
 impl ActiveGuard {
-    fn acquire() -> Result<(Self, watch::Receiver<()>), String> {
+    fn acquire() -> Result<(Self, watch::Sender<Phase>), String> {
         let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             return Err("busy".into());
         }
-        let (tx, rx) = watch::channel(());
-        *slot = Some(tx);
-        Ok((Self, rx))
+        let (tx, _) = watch::channel(Phase::Running);
+        *slot = Some(tx.clone());
+        Ok((Self, tx))
     }
 }
 
 #[tauri::command]
 pub fn cancel_gpu_model() {
     if let Some(sender) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let _ = sender.send(());
+        transition(sender, Phase::Cancelled);
     }
 }
 
 #[tauri::command]
 pub async fn download_gpu_model(progress: Channel<u64>) -> Result<(), String> {
-    let (_guard, mut rx) = ActiveGuard::acquire()?;
+    let (_guard, tx) = ActiveGuard::acquire()?;
+    let mut rx = tx.subscribe();
+    progress.send(0).map_err(|_| "cancelled")?;
     tokio::select! {
         biased;
-        _ = rx.changed() => Err("cancelled".into()),
-        result = download(progress) => result.map_err(|_| "download".to_string()),
+        _ = rx.wait_for(|phase| *phase == Phase::Cancelled) => Err("cancelled".into()),
+        result = download(progress, &tx) => result.map_err(|_| {
+            if *tx.borrow() == Phase::Cancelled { "cancelled" } else { "download" }.to_string()
+        }),
     }
 }
 
-async fn download(progress: Channel<u64>) -> anyhow::Result<()> {
+fn transition(tx: &watch::Sender<Phase>, next: Phase) -> bool {
+    tx.send_if_modified(|phase| {
+        if *phase != Phase::Running {
+            return false;
+        }
+        *phase = next;
+        true
+    })
+}
+
+async fn download(progress: Channel<u64>, tx: &watch::Sender<Phase>) -> anyhow::Result<()> {
     let path = user_model().ok_or_else(|| anyhow::anyhow!("APPDATA"))?;
     let response = reqwest::Client::builder()
         .https_only(true)
@@ -83,13 +103,9 @@ async fn download(progress: Channel<u64>) -> anyhow::Result<()> {
         .get(URL)
         .send()
         .await?;
-    save_model(
-        response,
-        &path,
-        BYTES,
-        GPU_SHA256,
-        |p| Ok(progress.send(p)?),
-    )
+    save_model(response, &path, BYTES, GPU_SHA256, tx, |p| {
+        Ok(progress.send(p)?)
+    })
     .await?;
     // Keep Apply available across navigation for upgrades currently using CPU.
     if let Err(error) = mark_gpu_restart() {
@@ -137,6 +153,7 @@ async fn save_model(
     path: &std::path::Path,
     bytes: u64,
     expected: &str,
+    tx: &watch::Sender<Phase>,
     progress: impl Fn(u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut response = response.error_for_status()?;
@@ -158,6 +175,7 @@ async fn save_model(
     }
     anyhow::ensure!(count == bytes && format!("{:x}", digest.finalize()) == expected);
     file.as_file().sync_all()?;
+    anyhow::ensure!(transition(tx, Phase::Publishing));
     file.persist(path)?;
     Ok(())
 }
@@ -207,13 +225,17 @@ mod tests {
                     .get(url)
                     .send()
                     .await?;
+                let (tx, _) = watch::channel(Phase::Running);
                 save_model(
                     response,
                     &path,
                     if case == "oversized" { 2 } else { 3 },
                     &hash,
+                    &tx,
                     |p| {
-                        anyhow::ensure!(case != "cancelled");
+                        if case == "cancelled" {
+                            assert!(transition(&tx, Phase::Cancelled));
+                        }
                         assert!(p <= 100);
                         Ok(())
                     },
