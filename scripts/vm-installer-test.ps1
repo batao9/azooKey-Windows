@@ -377,7 +377,6 @@ function Assert-RequiredInstallFiles {
     "llama_cpu_avx2\ggml-base.dll",
     "llama_cpu_avx2\ggml-cpu.dll",
     "llama_cpu_avx2\ggml-rpc.dll",
-    "llama_cpu_avx2\llava_shared.dll",
     "llama_cuda",
     "llama_vulkan"
   )

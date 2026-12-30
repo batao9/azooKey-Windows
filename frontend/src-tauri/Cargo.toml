@@ -29,7 +29,7 @@ tauri-plugin-fs = "2"
 ipc-transport = { workspace = true, features = ["settings-restart"] }
 shared = { workspace = true }
 tonic = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
 tower = { workspace = true }
 hyper-util = { workspace = true }
 reqwest = { version = "0.12.12", features = ["json"] }

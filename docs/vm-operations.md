@@ -36,7 +36,7 @@ SWIFT_TEST_REAL_ZENZAI=1 python3 scripts/vm.py --profile build test <branch> ski
 python3 scripts/vm.py --profile manual stage .local/artifacts/<exact-installer>.exe
 ```
 
-`SWIFT_TEST_REAL_ZENZAI=1` はbuild profileのcacheにある実配布モデル `zenz.gguf` を使う任意のSwiftテストを有効にする。モデルのSHA256をログへ記録し、モデル読み込み失敗による通常KKCへのfallbackを成功と扱わない。モデルがなければ明示的に失敗する。既定ではモデルを必要としないテストだけを実行する。
+`SWIFT_TEST_REAL_ZENZAI=1` は実配布モデルを使う Swift テストを有効にする。build profile の cache に `zenz-v3.5-xsmall-Q8_0.gguf` がなければ固定版を取得し、SHA-256 を検証して `zenz.gguf` として使用する。通常 KKC への fallback を成功と扱わない。既定ではモデルを必要としないテストだけを実行する。
 
 `stage` / `install` は同じ入口。隣の `<installer>.build-info.json` または `build-info.json` が必須。`latest` という曖昧な成果物識別子ではなく、ビルド結果の具体的なファイルを渡す。SHA256で転送物を検証し、インストール後の version / channel / revision / installerGeneration を照合する。このidentityは検証時の版であり、終了後に復元したベースの版とは区別する。
 ファイル・metadata・identity・SHA256のローカル事前検査は、VMのクリーン開始より先に行う。不正な成果物では、開いているセッションを復元・破棄しない。

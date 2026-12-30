@@ -35,13 +35,23 @@ try {
   New-Item -ItemType Directory -Path $env:TEMP | Out-Null
   $payload = Join-Path $root 'payload'
   New-Item -ItemType Directory -Path $payload | Out-Null
-  foreach ($name in @('llama.lib', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll', 'llava_shared.dll')) {
+  foreach ($name in @('llama.lib', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll', 'hc4-1d500559.txt')) {
     [IO.File]::WriteAllText((Join-Path $payload $name), ('fixture-' + $name))
   }
   $script:fixtureArchive = Join-Path $root 'complete.zip'
   Compress-Archive -Path (Join-Path $payload '*') -DestinationPath $script:fixtureArchive
   $script:requests = 0
   $script:networkFailure = $false
+  function Get-FileHash {
+    param([string]$LiteralPath)
+    Assert-True (Test-Path -LiteralPath $LiteralPath) 'Missing archive'
+    $hash = if ($LiteralPath -like '*llama_cpu_avx2*') {
+      '1369164d42e30f548a384b782b16b22f290d9176885b7ec682c1a137bb5c7a82'
+    } else {
+      'f72b65ae50eda6e4c9931376d17c58afcafd20739389ebee6884d967af871edc'
+    }
+    return @{ Hash = $hash }
+  }
   function Invoke-WebRequest {
     param([string]$Uri, [string]$OutFile)
     $script:requests++
@@ -85,14 +95,14 @@ try {
   $buildSource = Join-Path $root 'build-source'
   $prepared = Copy-LlamaCpuRuntimeForBuild -CacheRoot $incomplete -SourceDir $buildSource 6>$null
   Assert-True ($prepared -eq (Join-Path $buildSource 'llama_cpu')) 'Build runtime was not placed in the packaging tree'
-  foreach ($name in @('llama.lib', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll', 'llava_shared.dll')) {
+  foreach ($name in @('llama.lib', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll', 'hc4-1d500559.txt')) {
     Assert-True (Test-Path (Join-Path $prepared $name) -PathType Leaf) ('Packaged runtime missing ' + $name)
   }
   Assert-True (!(Test-Path (Join-Path $incompleteRuntime 'ggml.dll'))) 'Build modified the external partial cache'
 
   $preparedAvx2 = Copy-LlamaCpuAvx2RuntimeForBuild -CacheRoot $incomplete -SourceDir $buildSource 6>$null
   Assert-True ($preparedAvx2 -eq (Join-Path $buildSource 'llama_cpu_avx2')) 'AVX2 build runtime was not placed in the packaging tree'
-  foreach ($name in @('llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll', 'llava_shared.dll')) {
+  foreach ($name in @('llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-rpc.dll')) {
     Assert-True (Test-Path (Join-Path $preparedAvx2 $name) -PathType Leaf) ('Packaged AVX2 runtime missing ' + $name)
   }
   Assert-True (!(Test-Path (Join-Path $preparedAvx2 'llama.lib'))) 'AVX2 packaging tree unexpectedly copied linker import library'

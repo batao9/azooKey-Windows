@@ -1,0 +1,273 @@
+use sha2::{Digest, Sha256};
+use shared::zenzai::{runtime, user_model, GPU_BYTES as BYTES, GPU_SHA256};
+use std::io::Write;
+use std::sync::Mutex;
+use tauri::ipc::Channel;
+use tokio::sync::watch;
+
+const URL: &str = "https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/resolve/c67e03e07d215c869f591b274c1631170d3e11fe/ggml-model-Q5_K_M.gguf";
+static ACTIVE: Mutex<Option<watch::Sender<()>>> = Mutex::new(None);
+
+struct ActiveGuard;
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[tauri::command]
+pub async fn gpu_model_status() -> Result<(bool, bool, String), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let user = user_model().ok_or("APPDATA")?;
+        let exe = std::env::current_exe().map_err(|_| "exe")?;
+        let (backend, path) = runtime(exe.parent().ok_or("install")?, "cuda");
+        let ready = backend == "cuda";
+        let display = if ready { &path } else { &user };
+        Ok((ready, user.is_file(), display.display().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn delete_gpu_model() -> Result<(), String> {
+    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if active.is_some() {
+        return Err("busy".into());
+    }
+    std::fs::remove_file(user_model().ok_or("APPDATA")?).map_err(|e| e.to_string())?;
+    if let Err(error) = clear_stale_gpu_restart() {
+        eprintln!("Failed to clear stale GPU restart marker: {error}");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_gpu_model() {
+    if let Some(sender) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = sender.send(());
+    }
+}
+
+#[tauri::command]
+pub async fn download_gpu_model(progress: Channel<u64>) -> Result<(), String> {
+    let (tx, mut rx) = watch::channel(());
+    {
+        let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err("busy".into());
+        }
+        *slot = Some(tx);
+    }
+    let _guard = ActiveGuard;
+    tokio::select! {
+        biased;
+        _ = rx.changed() => Err("cancelled".into()),
+        result = download(progress) => result.map_err(|_| "download".to_string()),
+    }
+}
+
+async fn download(progress: Channel<u64>) -> anyhow::Result<()> {
+    let path = user_model().ok_or_else(|| anyhow::anyhow!("APPDATA"))?;
+    let response = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?
+        .get(URL)
+        .send()
+        .await?;
+    save_model(
+        response,
+        &path,
+        BYTES,
+        GPU_SHA256,
+        |p| Ok(progress.send(p)?),
+    )
+    .await?;
+    // Keep Apply available across navigation for upgrades currently using CPU.
+    if let Err(error) = mark_gpu_restart() {
+        eprintln!("Failed to mark GPU model for restart: {error}");
+    }
+    Ok(())
+}
+
+fn mark_gpu_restart() -> anyhow::Result<()> {
+    let _guard = super::ConfigWriteGuard::acquire()?;
+    let config = shared::AppConfig::read()?;
+    if matches!(config.zenzai.backend.as_str(), "cuda" | "vulkan") {
+        let marker = super::PendingZenzaiRestart::path(&config.zenzai.backend)?;
+        super::PendingZenzaiRestart::write(&marker)?;
+    }
+    Ok(())
+}
+
+fn clear_stale_gpu_restart() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let install = exe.parent().ok_or_else(|| anyhow::anyhow!("install"))?;
+    clear_stale_gpu_restart_in(install)
+}
+
+fn clear_stale_gpu_restart_in(install: &std::path::Path) -> anyhow::Result<()> {
+    let _guard = super::ConfigWriteGuard::acquire()?;
+    let config = shared::AppConfig::read()?;
+    if matches!(config.zenzai.backend.as_str(), "cuda" | "vulkan")
+        && runtime(install, &config.zenzai.backend).0 != config.zenzai.backend
+    {
+        let marker = super::PendingZenzaiRestart::path(&config.zenzai.backend)?;
+        if marker.exists() {
+            std::fs::remove_file(&marker)?;
+        }
+    }
+    Ok(())
+}
+
+async fn save_model(
+    response: reqwest::Response,
+    path: &std::path::Path,
+    bytes: u64,
+    expected: &str,
+    progress: impl Fn(u64) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut response = response.error_for_status()?;
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut digest = Sha256::new();
+    let mut count = 0;
+    let mut percent = 0;
+    while let Some(chunk) = response.chunk().await? {
+        count += chunk.len() as u64;
+        anyhow::ensure!(count <= bytes);
+        digest.update(&chunk);
+        file.write_all(&chunk)?;
+        if count * 100 / bytes > percent {
+            percent = count * 100 / bytes;
+            progress(percent)?;
+        }
+    }
+    anyhow::ensure!(count == bytes && format!("{:x}", digest.finalize()) == expected);
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn only_verified_complete_downloads_replace_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let hash = format!("{:x}", Sha256::digest(b"new"));
+        for case in [
+            "offline",
+            "interrupted",
+            "bad hash",
+            "oversized",
+            "cancelled",
+            "valid",
+        ] {
+            std::fs::write(&path, b"old").unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                stream.read(&mut request).await.unwrap();
+                if case == "offline" {
+                    return;
+                }
+                let length = if case == "interrupted" { 4 } else { 3 };
+                let body = if case == "bad hash" { "bad" } else { "new" };
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let result = async {
+                let response = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()?
+                    .get(url)
+                    .send()
+                    .await?;
+                save_model(
+                    response,
+                    &path,
+                    if case == "oversized" { 2 } else { 3 },
+                    &hash,
+                    |p| {
+                        anyhow::ensure!(case != "cancelled");
+                        assert!(p <= 100);
+                        Ok(())
+                    },
+                )
+                .await
+            }
+            .await;
+            server.await.unwrap();
+            assert_eq!(result.is_ok(), case == "valid", "{case}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                if case == "valid" { b"new" } else { b"old" }
+            );
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn clearing_stale_gpu_restart_removes_marker_when_no_verified_model_remains() {
+        let _lock = crate::test_env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("APPDATA");
+        unsafe {
+            std::env::set_var("APPDATA", temp.path());
+        }
+        let _restore = scopeguard_restore_appdata(previous);
+
+        let mut config = shared::AppConfig::default();
+        config.zenzai.backend = "vulkan".into();
+        config.write().unwrap();
+
+        mark_gpu_restart().unwrap();
+        let marker = crate::PendingZenzaiRestart::path("vulkan").unwrap();
+        assert!(marker.exists());
+
+        clear_stale_gpu_restart_in(temp.path()).unwrap();
+        assert!(!marker.exists());
+    }
+
+    fn scopeguard_restore_appdata(previous: Option<std::ffi::OsString>) -> impl Drop {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("APPDATA", value),
+                        None => std::env::remove_var("APPDATA"),
+                    }
+                }
+            }
+        }
+        Restore(previous)
+    }
+
+    #[test]
+    fn active_guard_releases_slot_on_drop() {
+        let _lock = crate::test_env_lock();
+        let (tx, _rx) = watch::channel(());
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        {
+            let _guard = ActiveGuard;
+            assert!(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        }
+        assert!(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+}

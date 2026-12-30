@@ -68,6 +68,8 @@ Source: "./Azookey Startup.xml"; DestDir: "{app}"; DestName: ".azookey-startup-t
 Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MySettingsAppName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [InstallDelete]
+Type: files; Name: "{app}\llama_cpu\llava_shared.dll"
+Type: files; Name: "{app}\llama_cpu_avx2\llava_shared.dll"
 ; Immutable generated indexes are replaced as a set. In particular, remove
 ; old case-insensitive ASCII filenames before installing escaped identifiers.
 ; User settings and learning data live outside these payload directories.
@@ -87,6 +89,7 @@ Root: HKLM32; Subkey: "{#MyLegacyNsisUninstallKey}"; Flags: deletekey
 Root: HKLM64; Subkey: "{#MyLegacyNsisUninstallKey}"; Flags: deletekey
 
 [UninstallDelete]
+; Keep user-downloaded models under {userappdata}\Azookey\models with settings.
 Type: files; Name: "{app}\*.dll"
 Type: files; Name: "{app}\*.exe"
 Type: files; Name: "{app}\*.vbs"

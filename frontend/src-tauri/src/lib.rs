@@ -1,3 +1,4 @@
+mod gpu_model;
 mod ipc;
 mod jev_api;
 mod server_process;
@@ -638,6 +639,10 @@ pub fn run() {
             start_update,
             take_update_install_result,
             restart_server,
+            gpu_model::gpu_model_status,
+            gpu_model::download_gpu_model,
+            gpu_model::cancel_gpu_model,
+            gpu_model::delete_gpu_model,
             reset_learning_history
         ])
         .run(tauri::generate_context!())

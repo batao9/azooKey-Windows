@@ -38,7 +38,15 @@ import Testing
             inferenceLimit: 1, requestRichCandidates: true, personalizationMode: nil,
             versionDependentMode: .v3(.init(profile: "", leftSideContext: "川の"))))
         try Data().write(to: directory.appendingPathComponent("zenz-v3.2-small.gguf"))
-        selectZenzaiModel()
+        let model = directory.appendingPathComponent("zenz-v3.2-small.gguf")
+        selectZenzaiModel(verifiedModel: model)
+        #expect(currentZenzaiModelURL().lastPathComponent == "zenz.gguf")
+        config["backend"] = "cuda"
+        selectZenzaiModel(verifiedModel: directory.appendingPathComponent("zenz.gguf"))
+        configureEngineRuntime()
+        #expect(engineRuntimeGpuLayerCount == 0)
+        config["backend"] = "vulkan"
+        selectZenzaiModel(verifiedModel: model)
         let v32 = getOptions(context: "川の", zenzaiEnabled: true)
         #expect(v32.zenzaiMode == .on(weight: directory.appendingPathComponent("zenz-v3.2-small.gguf"),
             inferenceLimit: 1, requestRichCandidates: true, personalizationMode: nil,

@@ -39,6 +39,38 @@ function installMock() {
                 case "get_config":
                     if (state.failLoad) throw new Error("mock load failure");
                     return structuredClone(config);
+                case "gpu_model_status":
+                    return [!state.missingModel, !!state.userModel, "zenz-v3.2-small.gguf"];
+                case "download_gpu_model":
+                    if (state.activeDownload) throw "busy";
+                    if (state.offline) throw "download";
+                    if (state.holdDownload) {
+                        state.activeDownload = true;
+                        state.callbacks[args.progress.id]({ id: 0, message: 42 });
+                        return new Promise((_, reject) => {
+                            state.cancel = () => {
+                                state.activeDownload = false;
+                                reject("cancelled");
+                            };
+                        });
+                    }
+                    state.missingModel = false;
+                    state.userModel = true;
+                    if (config.zenzai.backend === "cuda" || config.zenzai.backend === "vulkan") {
+                        state.backendRestartPending = true;
+                    }
+                    return;
+                case "cancel_gpu_model":
+                    state.downloadCancels = (state.downloadCancels || 0) + 1;
+                    state.cancel?.();
+                    return;
+                case "delete_gpu_model":
+                    if (state.activeDownload) throw "busy";
+                    if (state.failDelete) throw "in use";
+                    state.missingModel = true;
+                    state.userModel = false;
+                    state.backendRestartPending = false;
+                    return;
                 case "get_zenzai_settings":
                     if (state.failLoad) throw new Error("mock load failure");
                     return { zenzai: structuredClone(config.zenzai), backend_restart_pending: state.backendRestartPending };
@@ -246,13 +278,13 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await applyBackend.waitFor();
         assert.ok(await applyBackend.isDisabled(), "already-saved backend must not restart the server");
         await applyBackend.evaluate((button) => button.click());
-        await chooseBackend("CPU (非推奨)");
+        await chooseBackend("CPU");
         await chooseBackend("Vulkan");
         assert.ok(await applyBackend.isDisabled(), "reverting to the saved backend must clear the draft");
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
         await conversion.click();
-        await chooseBackend("CPU (非推奨)");
+        await chooseBackend("CPU");
         assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "vulkan", "selecting must not save or affect the running server");
         assert.deepEqual(await page.evaluate(() => window.settingsTest.restartBackends), []);
         await emitClose();
@@ -271,7 +303,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await conversion.click();
         await backend.getByText("Vulkan", { exact: true }).waitFor();
         assert.ok(await applyBackend.isDisabled());
-        await chooseBackend("CPU (非推奨)");
+        await chooseBackend("CPU");
         await page.evaluate(() => { window.settingsTest.holdRestart = true; window.settingsTest.failRestart = true; });
         await applyBackend.click();
         const restarting = page.getByRole("button", { name: "再起動中…", exact: true });
@@ -295,6 +327,59 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await applyBackend.evaluate((button) => button.click());
         assert.deepEqual(await page.evaluate(() => window.settingsTest.restartBackends), ["cpu", "cpu"]);
         assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "cpu");
+        await page.evaluate(() => Object.assign(window.settingsTest, { missingModel: true, holdDownload: true }));
+        await chooseBackend("Vulkan");
+        const modelDownload = page.getByRole("button", { name: "ダウンロード", exact: true });
+        await modelDownload.click();
+        await page.locator('progress[value="42"]').waitFor();
+        assert.ok(await applyBackend.isDisabled());
+        await page.getByRole("button", { name: "中止", exact: true }).click();
+        await page.getByText("ダウンロードを中止しました。").waitFor();
+        await page.evaluate(() => Object.assign(window.settingsTest, { holdDownload: false, offline: true }));
+        await modelDownload.click();
+        await page.getByText(/モデルを変更できませんでした/).waitFor();
+        assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "cpu");
+        await page.evaluate(() => { window.settingsTest.offline = false; });
+        await modelDownload.click();
+        await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
+        assert.ok(await applyBackend.isEnabled());
+        await page.evaluate(() => { window.settingsTest.failDelete = true; });
+        await page.getByRole("button", { name: "ユーザーモデルを削除" }).click();
+        await page.getByText(/モデルを削除できませんでした。使用中の場合は先に CPU/).waitFor();
+        await page.evaluate(() => { window.settingsTest.failDelete = false; });
+        await page.getByRole("button", { name: "ユーザーモデルを削除" }).click();
+        await modelDownload.waitFor();
+        assert.ok(await applyBackend.isDisabled());
+        await page.evaluate(() => Object.assign(window.settingsTest, { holdDownload: true }));
+        await modelDownload.click();
+        await page.locator('progress[value="42"]').waitFor();
+        await input.click();
+        await page.getByRole("button", { name: "破棄して移動", exact: true }).click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => window.settingsTest.activeDownload), false, "leaving during download must cancel it");
+        await conversion.click();
+        await page.evaluate(() => Object.assign(window.settingsTest, { holdDownload: false }));
+        await chooseBackend("Vulkan");
+        await modelDownload.click();
+        await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
+        await applyBackend.click();
+        await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
+        await page.evaluate(() => Object.assign(window.settingsTest, { missingModel: true, userModel: false, backendRestartPending: false }));
+        await input.click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        await conversion.click();
+        await modelDownload.click();
+        await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
+        await page.getByRole("button", { name: "ユーザーモデルを削除" }).click();
+        await modelDownload.waitFor();
+        await input.click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        await conversion.click();
+        await modelDownload.waitFor();
+        assert.equal(await savedButPending.count(), 0, "deleting model must not leave a stuck pending restart alert");
+        await chooseBackend("CPU");
+        await applyBackend.click();
+        await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
         await page.getByLabel("変換プロファイル", { exact: true }).fill("latest profile");
         await page.getByRole("link", { name: /azooKeyについて/ }).click();
         await page.waitForFunction(() => window.settingsTest.config.zenzai.profile === "latest profile");

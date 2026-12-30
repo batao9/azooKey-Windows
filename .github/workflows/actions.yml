@@ -21,12 +21,14 @@ permissions:
 env:
   SWIFT_VERSION: swift-6.1.2-release
   SWIFT_BUILD: 6.1.2-RELEASE
-  LLAMA_RELEASE_VERSION: b4846
-  LLAMA_CPU_URL: https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-avx-x64.zip
-  LLAMA_CPU_AVX2_URL: https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-avx2-x64.zip
+  LLAMA_RELEASE_VERSION: hc4-1d500559
+  LLAMA_AVX_SHA256: f72b65ae50eda6e4c9931376d17c58afcafd20739389ebee6884d967af871edc
+  LLAMA_AVX2_SHA256: 1369164d42e30f548a384b782b16b22f290d9176885b7ec682c1a137bb5c7a82
+  LLAMA_CPU_URL: https://github.com/batao9/llama.cpp/releases/download/hc4-1d500559/llama-hc4-win-avx-x64.zip
+  LLAMA_CPU_AVX2_URL: https://github.com/batao9/llama.cpp/releases/download/hc4-1d500559/llama-hc4-win-avx2-x64.zip
   LLAMA_CUDA_URL: https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-cuda-cu12.4-x64.zip
   LLAMA_VULKAN_URL: https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-vulkan-x64.zip
-  ZENZ_MODEL_URL: https://huggingface.co/Miwa-Keita/zenz-v3-small-gguf/resolve/main/ggml-model-Q5_K_M.gguf
+  ZENZ_MODEL_URL: https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf/resolve/3f1dd14ab8e172e9be09ed02b9772678b9b5705a/ggml-model-Q8_0.gguf
 
 jobs:
   vm-tools-tests:
@@ -182,6 +184,7 @@ jobs:
       run: |
         $archive = Join-Path $env:RUNNER_TEMP "llama-cpu.zip"
         Invoke-WebRequest -Uri "${{ env.LLAMA_CPU_URL }}" -OutFile $archive
+        if ((Get-FileHash $archive).Hash -ne $env:LLAMA_AVX_SHA256) { throw "Invalid AVX archive" }
         Expand-Archive -Path $archive -DestinationPath llama_cpu -Force
 
     - name: Add Swift test runtimes to PATH
@@ -336,9 +339,7 @@ jobs:
           llama_cuda
           llama_vulkan
           zenz.gguf
-        key: ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-zenz-v3-small-q5km-${{ hashFiles('.github/workflows/actions.yml') }}
-        restore-keys: |
-          ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-zenz-v3-small-q5km-
+        key: ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-zenz-v35-xsmall-q8-${{ hashFiles('.github/workflows/actions.yml') }}
 
     - name: Download prebuilt llama and zenz model
       if: steps.cache-llama-zenz.outputs.cache-hit != 'true'
@@ -347,17 +348,19 @@ jobs:
         function Download-Extract {
           param (
             [string]$url,
-            [string]$destFolder
+            [string]$destFolder,
+            [string]$expectedHash
           )
           $tempZip = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName() + ".zip")
           Invoke-WebRequest -Uri $url -OutFile $tempZip
+          if ($expectedHash -and (Get-FileHash $tempZip).Hash -ne $expectedHash) { throw "Invalid $destFolder archive" }
           New-Item -Path $destFolder -ItemType Directory -Force
           Expand-Archive -Path $tempZip -DestinationPath $destFolder -Force
           Remove-Item $tempZip
         }
 
-        Download-Extract -url "${{ env.LLAMA_CPU_URL }}" -destFolder "llama_cpu"
-        Download-Extract -url "${{ env.LLAMA_CPU_AVX2_URL }}" -destFolder "llama_cpu_avx2"
+        Download-Extract -url "${{ env.LLAMA_CPU_URL }}" -destFolder "llama_cpu" -expectedHash $env:LLAMA_AVX_SHA256
+        Download-Extract -url "${{ env.LLAMA_CPU_AVX2_URL }}" -destFolder "llama_cpu_avx2" -expectedHash $env:LLAMA_AVX2_SHA256
         Download-Extract -url "${{ env.LLAMA_CUDA_URL }}" -destFolder "llama_cuda"
         Download-Extract -url "${{ env.LLAMA_VULKAN_URL }}" -destFolder "llama_vulkan"
         Invoke-WebRequest -Uri "${{ env.ZENZ_MODEL_URL }}" -OutFile "zenz.gguf"

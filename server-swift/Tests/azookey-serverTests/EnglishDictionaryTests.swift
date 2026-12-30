@@ -126,6 +126,7 @@ private func englishOptions() -> ConvertRequestOptions {
         defer { config = saved; configureEngineRuntime() }
         config["enable"] = true
         config["backend"] = "cuda"
+        selectZenzaiModel(verifiedModel: execURL.appendingPathComponent("zenz-v3.2-small.gguf"))
         _ = getOptions(zenzaiEnabled: true)
         #expect(engineRuntimeGpuLayerCount == Int32.max)
         // Short/normal-KKC input must not change the process-global setting a
@@ -319,7 +320,7 @@ func englishDictionaryMissingResourceFailsWithoutCrash() {
     }
 }
 
-@Test func zenzaiBackendIsReadAtStartupButNotOnSettingsReload() async throws {
+@Test func missingGpuModelKeepsCpuAcrossReloadAndRestart() async throws {
     try await MainActor.run {
         try withDictionarySettingsServer {
             let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -350,7 +351,8 @@ func englishDictionaryMissingResourceFailsWithoutCrash() {
             #expect(composingText == preedit)
 
             try #require(applyLoadedConfig(at: settings, startingUp: true))
-            #expect(config["backend"] as? String == "vulkan")
+            #expect(config["backend"] as? String == "cpu")
+            #expect(try String(contentsOf: settings, encoding: .utf8).contains("vulkan"))
         }
     }
 }
