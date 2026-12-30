@@ -81,6 +81,9 @@ function installMock() {
                     state.writes++;
                     while (state.holdSave) await new Promise((resolve) => setTimeout(resolve, 20));
                     if (state.failSave) throw new Error("mock save failure");
+                    if (config.zenzai.backend !== "cpu" && config.zenzai.enable !== args.newConfig.zenzai.enable) {
+                        state.backendRestartPending = true;
+                    }
                     Object.assign(config, structuredClone(args.newConfig));
                     return { saved: true, server_applied: true, changed: true, config: structuredClone(config) };
                 case "check_for_updates":
@@ -393,8 +396,18 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         const restarts = await page.evaluate(() => window.settingsTest.restartBackends.length);
         await page.locator("#zenzai-enable").click();
         await page.waitForFunction(() => !window.settingsTest.config.zenzai.enable);
+        await page.waitForFunction(n => window.settingsTest.restartBackends.length === n + 1, restarts);
+        await page.evaluate(() => { window.settingsTest.failRestart = true; });
         await page.locator("#zenzai-enable").click();
         await page.waitForFunction(n => window.settingsTest.restartBackends.length === n + 2, restarts);
+        await savedButPending.waitFor();
+        await input.click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        await conversion.click();
+        await savedButPending.waitFor();
+        await page.evaluate(() => { window.settingsTest.failRestart = false; });
+        await retryBackend.click();
+        await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "vulkan");
         await page.getByRole("button", { name: "ユーザーモデルを削除" }).click();
         await modelDownload.click();

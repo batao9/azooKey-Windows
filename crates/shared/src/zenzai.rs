@@ -44,7 +44,14 @@ pub fn pin_directories(path: &Path, create: bool) -> Option<Vec<std::fs::File>> 
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    if !path.is_absolute() {
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
         return None;
     }
     // Open from the root down without following junctions. Deny directory
@@ -74,10 +81,46 @@ pub fn pin_directories(path: &Path, create: bool) -> Option<Vec<std::fs::File>> 
     Some(handles)
 }
 
+#[cfg(windows)]
+fn final_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED},
+    };
+    let mut buf = vec![0u16; 32768];
+    // The borrowed file stays open and the API receives the slice's capacity.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED)
+    } as usize;
+    (len > 0 && len < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+}
+
+#[cfg(windows)]
+fn matches_pinned_path(dirs: &[std::fs::File], file: &std::fs::File, path: &Path) -> Option<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let mut child = final_path(file)?;
+    if child.file_name()? != path.file_name()? {
+        return None;
+    }
+    for dir in dirs.iter().rev() {
+        if dir.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || child.parent()? != final_path(dir)?
+        {
+            return None;
+        }
+        child.pop();
+    }
+    Some(())
+}
+
 pub fn open_verified(path: &Path) -> Option<VerifiedModel> {
     #[cfg(windows)]
     let directories = pin_directories(path, false)?;
     let mut file = open_read_only(path).ok()?;
+    #[cfg(windows)]
+    matches_pinned_path(&directories, &file, path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -113,6 +156,11 @@ fn model_handle_allows_readers_but_denies_writes_and_replacement() {
     drop(directories);
     std::fs::write(&path, b"original").unwrap();
     let guard = open_read_only(&path).unwrap();
+    let parents = pin_directories(&path, false).unwrap();
+    assert!(matches_pinned_path(&parents, &guard, &path).is_some());
+    let other = dir.path().join(GPU_MODEL);
+    std::fs::write(&other, b"other").unwrap();
+    assert!(matches_pinned_path(&parents, &open_read_only(&other).unwrap(), &path).is_none());
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     assert!(std::fs::write(&path, b"replacement").is_err());
     assert!(std::fs::rename(&path, dir.path().join("old")).is_err());

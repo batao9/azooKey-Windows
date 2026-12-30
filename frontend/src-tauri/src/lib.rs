@@ -299,6 +299,15 @@ fn update_config_impl(
     let new_config = merge_config_update(current_config.clone(), base_config, new_config)?;
     let changed = current_config != new_config;
     if changed {
+        let backend = &new_config.zenzai.backend;
+        if current_config.zenzai.enable != new_config.zenzai.enable
+            && matches!(backend.as_str(), "cuda" | "vulkan")
+        {
+            // Even with an unchanged backend, enabling GPU needs new DLLs.
+            // Record the retry before saving, under the same cross-process lock.
+            let path = PendingZenzaiRestart::path(backend).map_err(|e| e.to_string())?;
+            PendingZenzaiRestart::write(&path).map_err(|e| e.to_string())?;
+        }
         new_config.write().map_err(|error| error.to_string())?;
     }
     *state.settings.lock().unwrap() = new_config.clone();

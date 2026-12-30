@@ -153,8 +153,8 @@ export const Zenzai = () => {
                 setBackendRestartPending(false);
                 setModelChanged(false);
             } catch {
-                setModelChanged(true);
-                toast.error("変換サーバーを再起動できませんでした。設定を再度適用してください。");
+                setBackendRestartPending(true);
+                toast.error("変換サーバーを再起動できませんでした。Zenzai のオン・オフを切り替え直してください。");
             }
         }
         setBackendApplyState("idle");
