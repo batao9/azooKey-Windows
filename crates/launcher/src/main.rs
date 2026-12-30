@@ -130,7 +130,7 @@ fn restart_delay_after_server_exit(
 fn start_server_process(install_dir: &Path, cpu_backend_supported: bool) -> anyhow::Result<Child> {
     let config = load_config();
     let cpu_avx2_supported = zenzai_cpu_avx2_supported();
-    let (backend, model) = shared::zenzai::runtime(install_dir, &config.zenzai.backend);
+    let (backend, model) = shared::zenzai::server_runtime(install_dir, &config);
     let resolved_backend_dir = zenzai_backend_dir(install_dir, backend, cpu_avx2_supported);
 
     if config.zenzai.enable && config.zenzai.backend == "cpu" && !cpu_backend_supported {

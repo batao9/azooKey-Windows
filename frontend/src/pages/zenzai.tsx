@@ -30,22 +30,27 @@ export const Zenzai = () => {
     const [deleting, setDeleting] = useState(false);
     const [modelError, setModelError] = useState("");
     const [modelChanged, setModelChanged] = useState(false);
-    const downloadingRef = useRef(false);
+    const downloadingRef = useRef<string | null>(null);
     const cancelled = useRef(false);
     const cancelDownload = () => {
         cancelled.current = true;
-        void invoke("cancel_gpu_model").catch(() => {});
+        const id = downloadingRef.current;
+        if (id) void invoke("cancel_gpu_model", { id }).catch(() => {});
     };
-    const refreshModel = () => invoke<[boolean, boolean, string]>("gpu_model_status").then((status) => {
-        setModel(status);
+    const modelRequest = useRef(0);
+    const refreshModel = async () => {
+        const request = ++modelRequest.current;
+        const status = await invoke<[boolean, boolean, string]>("gpu_model_status");
+        if (request === modelRequest.current) setModel(status);
         return status;
-    });
+    };
     useEffect(() => {
-        if (gpu) void refreshModel().catch(() => setModelError("モデルの保存先を確認できません。"));
-    }, [gpu]);
+        setModel(undefined);
+        if (gpu && value.enable) void refreshModel().catch(() => setModelError("モデルの保存先を確認できません。"));
+        return () => { modelRequest.current++; };
+    }, [gpu, value.enable]);
     useEffect(() => () => {
         if (downloadingRef.current) {
-            downloadingRef.current = false;
             cancelDownload();
         }
     }, []);
@@ -55,7 +60,7 @@ export const Zenzai = () => {
         if (remove) {
             setDeleting(true);
         } else {
-            downloadingRef.current = true;
+            downloadingRef.current = crypto.getRandomValues(new Uint32Array(4)).join("-");
             cancelled.current = false;
             setProgress(0);
             if (channel) channel.onmessage = (percent) => {
@@ -71,7 +76,7 @@ export const Zenzai = () => {
                 setModelChanged(updated[0]);
                 if (!updated[0] && savedBackend !== "cpu") setBackendRestartPending(false);
             } else {
-                await invoke("download_gpu_model", { progress: channel });
+                await invoke("download_gpu_model", { id: downloadingRef.current, progress: channel });
                 setModelChanged(true);
                 await refreshModel();
             }
@@ -87,7 +92,7 @@ export const Zenzai = () => {
             if (remove) {
                 setDeleting(false);
             } else {
-                downloadingRef.current = false;
+                downloadingRef.current = null;
                 // Tauri delivers channel messages independently of the command result.
                 if (channel) channel.onmessage = () => {};
                 setProgress(null);
@@ -139,8 +144,20 @@ export const Zenzai = () => {
     }, [profileSaver, loadAttempt]);
 
     const handleZenzaiChange = async (enable: boolean) => {
+        setBackendApplyState("applying");
         const data = await saveConfigWithToast((config) => { config.zenzai.enable = enable; });
         if (data) setValue((previous) => ({ ...previous, enable: data.zenzai.enable }));
+        if (data && data.zenzai.backend !== "cpu") {
+            try {
+                await restartConversionServer();
+                setBackendRestartPending(false);
+                setModelChanged(false);
+            } catch {
+                setModelChanged(true);
+                toast.error("変換サーバーを再起動できませんでした。設定を再度適用してください。");
+            }
+        }
+        setBackendApplyState("idle");
     };
     const handleProfileChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
         const profile = event.target.value;

@@ -42,6 +42,8 @@ function installMock() {
                 case "gpu_model_status":
                     return [!state.missingModel, !!state.userModel, "zenz-v3.2-small.gguf"];
                 case "download_gpu_model":
+                    if (!args.id) throw "missing download id";
+                    state.downloadId = args.id;
                     if (state.activeDownload) throw "busy";
                     if (state.offline) throw "download";
                     if (state.holdDownload) {
@@ -61,6 +63,7 @@ function installMock() {
                     }
                     return;
                 case "cancel_gpu_model":
+                    if (args.id !== state.downloadId) return;
                     state.downloadCancels = (state.downloadCancels || 0) + 1;
                     state.cancel?.();
                     return;
@@ -387,6 +390,12 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await conversion.click();
         await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();
         assert.equal(await savedButPending.count(), 0, "applying the downloaded model clears the pending restart");
+        const restarts = await page.evaluate(() => window.settingsTest.restartBackends.length);
+        await page.locator("#zenzai-enable").click();
+        await page.waitForFunction(() => !window.settingsTest.config.zenzai.enable);
+        await page.locator("#zenzai-enable").click();
+        await page.waitForFunction(n => window.settingsTest.restartBackends.length === n + 2, restarts);
+        assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "vulkan");
         await page.getByRole("button", { name: "ユーザーモデルを削除" }).click();
         await modelDownload.click();
         await page.getByText(/検証済み：zenz-v3.2-small.gguf/).waitFor();

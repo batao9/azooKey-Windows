@@ -13,7 +13,8 @@ use std::{
     time::Instant,
 };
 
-static GPU_MODEL: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+static GPU_MODEL: std::sync::OnceLock<Option<shared::zenzai::VerifiedModel>> =
+    std::sync::OnceLock::new();
 static HAS_ACTIVE_COMPOSITION: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct RawComposingText {

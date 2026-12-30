@@ -179,7 +179,7 @@ fn start_server(server_path: &Path, config: &AppConfig) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .context("Server executable directory not found")?;
-    let (backend, model) = shared::zenzai::runtime(install_dir, &config.zenzai.backend);
+    let (backend, model) = shared::zenzai::server_runtime(install_dir, config);
     let backend_path = install_dir.join(shared::zenzai_backend_dir(
         install_dir,
         backend,

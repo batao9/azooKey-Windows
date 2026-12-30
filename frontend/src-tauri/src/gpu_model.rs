@@ -12,7 +12,11 @@ enum Phase {
     Cancelled,
     Publishing,
 }
-static ACTIVE: Mutex<Option<watch::Sender<Phase>>> = Mutex::new(None);
+struct Active {
+    id: Option<String>,
+    tx: watch::Sender<Phase>,
+}
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
 struct ActiveGuard;
 
@@ -39,7 +43,7 @@ pub async fn gpu_model_status() -> Result<(bool, bool, String), String> {
 #[tauri::command]
 pub async fn delete_gpu_model() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let _guard = ActiveGuard::acquire()?.0;
+        let _guard = ActiveGuard::acquire(None)?.0;
         std::fs::remove_file(user_model().ok_or("APPDATA")?).map_err(|e| e.to_string())?;
         if let Err(error) = clear_stale_gpu_restart() {
             eprintln!("Failed to clear stale GPU restart marker: {error}");
@@ -51,27 +55,29 @@ pub async fn delete_gpu_model() -> Result<(), String> {
 }
 
 impl ActiveGuard {
-    fn acquire() -> Result<(Self, watch::Sender<Phase>), String> {
+    fn acquire(id: Option<String>) -> Result<(Self, watch::Sender<Phase>), String> {
         let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             return Err("busy".into());
         }
         let (tx, _) = watch::channel(Phase::Running);
-        *slot = Some(tx.clone());
+        *slot = Some(Active { id, tx: tx.clone() });
         Ok((Self, tx))
     }
 }
 
 #[tauri::command]
-pub fn cancel_gpu_model() {
-    if let Some(sender) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        transition(sender, Phase::Cancelled);
+pub fn cancel_gpu_model(id: String) {
+    if let Some(active) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if active.id.as_deref() == Some(id.as_str()) {
+            transition(&active.tx, Phase::Cancelled);
+        }
     }
 }
 
 #[tauri::command]
-pub async fn download_gpu_model(progress: Channel<u64>) -> Result<(), String> {
-    let (_guard, tx) = ActiveGuard::acquire()?;
+pub async fn download_gpu_model(id: String, progress: Channel<u64>) -> Result<(), String> {
+    let (_guard, tx) = ActiveGuard::acquire(Some(id))?;
     let mut rx = tx.subscribe();
     progress.send(0).map_err(|_| "cancelled")?;
     tokio::select! {
@@ -293,11 +299,18 @@ mod tests {
     #[test]
     fn active_guard_releases_slot_on_drop() {
         let _lock = crate::test_env_lock();
-        let (tx, _rx) = watch::channel(());
-        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         {
-            let _guard = ActiveGuard;
-            assert!(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+            let (_guard, tx) = ActiveGuard::acquire(Some("old".into())).unwrap();
+            assert!(ActiveGuard::acquire(None).is_err());
+            cancel_gpu_model("old".into());
+            assert!(*tx.borrow() == Phase::Cancelled);
+        }
+        {
+            let (_guard, tx) = ActiveGuard::acquire(Some("new".into())).unwrap();
+            cancel_gpu_model("old".into());
+            assert!(transition(&tx, Phase::Publishing));
+            cancel_gpu_model("new".into());
+            assert!(*tx.borrow() == Phase::Publishing);
         }
         assert!(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
