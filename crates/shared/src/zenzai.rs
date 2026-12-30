@@ -38,7 +38,7 @@ pub struct VerifiedModel {
 }
 
 #[cfg(windows)]
-fn pin_directories(path: &Path) -> Option<Vec<std::fs::File>> {
+pub fn pin_directories(path: &Path, create: bool) -> Option<Vec<std::fs::File>> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -52,12 +52,19 @@ fn pin_directories(path: &Path) -> Option<Vec<std::fs::File>> {
     let parents: Vec<_> = path.parent()?.ancestors().collect();
     let mut handles = Vec::new();
     for parent in parents.into_iter().rev().skip(1) {
-        let dir = std::fs::OpenOptions::new()
+        let mut options = std::fs::OpenOptions::new();
+        options
             .access_mode((FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY).0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(parent)
-            .ok()?;
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
+        let dir = match options.open(parent) {
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+                // Only create one component beneath the already pinned parent.
+                std::fs::create_dir(parent).ok()?;
+                options.open(parent).ok()?
+            }
+            result => result.ok()?,
+        };
         let metadata = dir.metadata().ok()?;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return None;
@@ -69,7 +76,7 @@ fn pin_directories(path: &Path) -> Option<Vec<std::fs::File>> {
 
 pub fn open_verified(path: &Path) -> Option<VerifiedModel> {
     #[cfg(windows)]
-    let directories = pin_directories(path)?;
+    let directories = pin_directories(path, false)?;
     let mut file = open_read_only(path).ok()?;
     #[cfg(windows)]
     {
@@ -101,7 +108,7 @@ fn model_handle_allows_readers_but_denies_writes_and_replacement() {
     let parent = dir.path().join("models");
     std::fs::create_dir(&parent).unwrap();
     let path = parent.join(GPU_MODEL);
-    let directories = pin_directories(&path).unwrap();
+    let directories = pin_directories(&path, false).unwrap();
     assert!(std::fs::rename(&parent, dir.path().join("moved")).is_err());
     drop(directories);
     std::fs::write(&path, b"original").unwrap();

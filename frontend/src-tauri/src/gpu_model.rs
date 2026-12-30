@@ -34,7 +34,9 @@ pub async fn gpu_model_status() -> Result<(bool, bool, String), String> {
         let (backend, path) = runtime(exe.parent().ok_or("install")?, "cuda");
         let ready = backend == "cuda";
         let display = if ready { &path } else { &user };
-        Ok((ready, user.is_file(), display.display().to_string()))
+        let exists = shared::zenzai::pin_directories(&user, false)
+            .is_some_and(|_parents| user.symlink_metadata().is_ok_and(|m| m.is_file()));
+        Ok((ready, exists, display.display().to_string()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -44,7 +46,7 @@ pub async fn gpu_model_status() -> Result<(bool, bool, String), String> {
 pub async fn delete_gpu_model() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
         let _guard = ActiveGuard::acquire(None)?.0;
-        std::fs::remove_file(user_model().ok_or("APPDATA")?).map_err(|e| e.to_string())?;
+        remove_model(&user_model().ok_or("APPDATA")?).map_err(|e| e.to_string())?;
         if let Err(error) = clear_stale_gpu_restart() {
             eprintln!("Failed to clear stale GPU restart marker: {error}");
         }
@@ -52,6 +54,14 @@ pub async fn delete_gpu_model() -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn remove_model(path: &std::path::Path) -> anyhow::Result<()> {
+    let _parents = shared::zenzai::pin_directories(path, false)
+        .ok_or_else(|| anyhow::anyhow!("unsafe model directory"))?;
+    anyhow::ensure!(path.symlink_metadata()?.is_file());
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 impl ActiveGuard {
@@ -164,7 +174,8 @@ async fn save_model(
 ) -> anyhow::Result<()> {
     let mut response = response.error_for_status()?;
     let dir = path.parent().unwrap();
-    std::fs::create_dir_all(dir)?;
+    let _parents = shared::zenzai::pin_directories(path, true)
+        .ok_or_else(|| anyhow::anyhow!("unsafe model directory"))?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let mut digest = Sha256::new();
     let mut count = 0;
@@ -191,6 +202,26 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(windows)]
+    #[test]
+    fn junction_cannot_redirect_model_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("outside");
+        std::fs::create_dir(&target).unwrap();
+        let original = target.join("model.gguf");
+        std::fs::write(&original, b"original").unwrap();
+        assert!(std::process::Command::new("cmd.exe")
+            .current_dir(root.path())
+            .args(["/d", "/c", "mklink", "/J", "models", "outside"])
+            .status()
+            .unwrap()
+            .success());
+        let path = root.path().join("models").join("model.gguf");
+        assert!(remove_model(&path).is_err());
+        assert!(shared::zenzai::pin_directories(&path, true).is_none());
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
+    }
+
     #[tokio::test]
     async fn only_verified_complete_downloads_replace_the_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -210,7 +241,12 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                stream.read(&mut request).await.unwrap();
+                let mut used = 0;
+                while !request[..used].windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = stream.read(&mut request[used..]).await.unwrap();
+                    assert!(n > 0, "incomplete request headers");
+                    used += n;
+                }
                 if case == "offline" {
                     return;
                 }
