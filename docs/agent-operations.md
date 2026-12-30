@@ -10,7 +10,7 @@ Skills are automatically discoverable, but discovery alone never authorizes exte
 
 ## Delegation
 
-Use `gpt-6-luna` with `xhigh` reasoning as the minimum delegated model/reasoning level. The project reviewer may use `gpt-6.1-sol`, also at `xhigh`. Scope each request to one outcome, pass the relevant paths and evidence, state edit/side-effect limits, and give enough context for the selected harness.
+Model and reasoning-effort selection for main and delegated agents is configured in the user's harness rather than pinned by repository policy. Scope each request to one outcome, pass the relevant paths and evidence, state edit/side-effect limits, and give enough context for the selected harness.
 
 Codex and OpenCode support continuing a delegated session when the harness returns a real agent/session ID; retain that ID and use it for a related follow-up rather than starting over. Pi's shipped subagent extension launches each worker as a new `pi --mode json -p --no-session` process. It has no prior worker session to resume: every invocation and retry must include the complete task, constraints, needed context, and expected result. Do not assume identical tool names, permissions, or resume semantics across harnesses.
 
