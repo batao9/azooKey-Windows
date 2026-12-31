@@ -1,6 +1,7 @@
 use std::{
     cell::{Ref, RefCell, RefMut},
     ffi::c_void,
+    rc::Rc,
 };
 
 use windows::{
@@ -44,7 +45,7 @@ use super::text_service::TextService;
 #[derive(Debug)]
 pub struct TextServiceFactory {
     text_service: RefCell<TextService>,
-    langbar_sinks: RefCell<LangBarSinkState>,
+    langbar_sinks: Rc<RefCell<LangBarSinkState>>,
 }
 
 impl IClassFactory_Impl for TextServiceFactory_Impl {
@@ -106,7 +107,7 @@ impl TextServiceFactory {
     pub fn create<I: Interface>() -> Result<I> {
         let factory = Self {
             text_service: RefCell::new(TextService::default()),
-            langbar_sinks: RefCell::new(LangBarSinkState::default()),
+            langbar_sinks: Rc::new(RefCell::new(LangBarSinkState::default())),
         };
 
         let this = ITfTextInputProcessor::from(factory);
@@ -122,6 +123,10 @@ impl TextServiceFactory {
 
     pub fn borrow(&self) -> Result<Ref<'_, TextService>> {
         Ok(self.text_service.try_borrow()?)
+    }
+
+    pub(super) fn langbar_sinks_rc(&self) -> Rc<RefCell<LangBarSinkState>> {
+        Rc::clone(&self.langbar_sinks)
     }
 
     pub(super) fn borrow_langbar_sinks_mut(&self) -> Result<RefMut<'_, LangBarSinkState>> {

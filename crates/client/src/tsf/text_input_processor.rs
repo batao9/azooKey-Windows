@@ -114,11 +114,9 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
         let langbar_item = text_service.this::<ITfLangBarItemButton>()?;
         drop(text_service);
 
-        // Refresh cached update badge state before registering the language bar
-        // item so initial GetIcon/GetTooltipString reflect it without extra OnUpdate.
-        self.set_initial_notified_update_version(
-            super::language_bar::refresh_and_read_update_badge_version(false),
-        );
+        // Initialize the TSF-thread update notifier and seed state from the in-memory
+        // cache without doing any synchronous registry I/O on Activate.
+        self.initialize_langbar_update_notifier();
 
         // initialize langbar outside any TextService borrow because AddItem may
         // synchronously reenter ITfSource::AdviseSink / GetIcon / GetTooltipString.
@@ -128,6 +126,8 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
                 .cast::<ITfLangBarItemMgr>()?
                 .AddItem(&langbar_item)?;
         };
+        // Schedule off-thread registry refresh if the cache is empty or expired.
+        self.sync_update_badge_from_cache_and_schedule_refresh();
         if let Err(error) = super::candidate_ui::initialize(thread_mgr) {
             tracing::warn!(?error, "Native candidate UI initialization failed");
         }
