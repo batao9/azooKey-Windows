@@ -14,8 +14,9 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SettingsRow, SettingsSection } from "@/components/settings-section";
-import { DefaultImeSection } from "@/components/default-ime-section";
+import { DefaultImeBanner, DefaultImeSystemSection, useDefaultIme } from "@/components/default-ime-section";
 import { DebugSettings } from "@/components/debug-settings";
+import { ReadingHeightPreview } from "@/components/reading-height-preview";
 import { RomajiEditor, normalizeRomajiRows, type RomajiRow } from "@/components/romaji-editor";
 import { Zenzai } from "@/pages/zenzai";
 import { getConfigAfterPendingUpdates, saveConfigWithToast } from "@/lib/config";
@@ -122,7 +123,8 @@ const normalizeWidthGroups = (value?: Partial<CharacterWidthGroups> & Record<str
     return next;
 };
 
-export const General = ({ page }: { page: "input" | "conversion" | "keys" | "advanced" }) => {
+export const General = ({ page }: { page: "general" | "input" | "conversion" | "keys" | "advanced" }) => {
+    const defaultIme = useDefaultIme(page === "general");
     const [shortcutValue, setShortcutValue] = useState({
         ctrlSpaceToggle: true, altBackquoteToggle: true, eisuToggle: false,
         reconversionKey: "win_slash" as ReconversionKey,
@@ -292,8 +294,80 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
 
     return (
         <div className="settings-content">
+            {page === "general" && <>
+                <DefaultImeBanner ime={defaultIme} />
+                <Zenzai />
+                <SettingsSection title="候補と読みの表示">
+                    <SettingsRow label="Space / Tab まで候補を非表示" htmlFor="candidate-delay">
+                        <Switch id="candidate-delay" checked={generalValue.show_candidate_window_after_space} onCheckedChange={(value) => void updateGeneralConfig("show_candidate_window_after_space", value)} />
+                    </SettingsRow>
+                    <SettingsRow label="ライブ変換中の読みを表示" htmlFor="live-reading">
+                        <Switch id="live-reading" checked={generalValue.show_live_conversion_reading} onCheckedChange={(value) => void updateGeneralConfig("show_live_conversion_reading", value)} />
+                    </SettingsRow>
+                    {generalValue.show_live_conversion_reading && <div className="settings-subgroup">
+                        <SettingsRow label="読み表示の高さ" description="スライダーを動かしながら実際の表示位置を確認できます。" htmlFor="reading-height">
+                            <div data-reading-height-control="" className="w-full space-y-2.5">
+                                <ReadingHeightPreview value={generalValue.live_conversion_reading_vertical_adjustment} />
+                                <div className="flex items-center gap-2 text-xs">
+                                    <span className="text-muted-foreground">下</span>
+                                    <input id="reading-height" type="range" min={LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN} max={LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX} step={1}
+                                        value={generalValue.live_conversion_reading_vertical_adjustment} className="min-w-0 w-full accent-primary"
+                                        aria-valuetext={`${generalValue.live_conversion_reading_vertical_adjustment}px`}
+                                        onChange={(event) => {
+                                            const nextValue = clampLiveConversionReadingVerticalAdjustment(event.currentTarget.value);
+                                            setGeneralValue((current) => ({ ...current, live_conversion_reading_vertical_adjustment: nextValue }));
+                                        }}
+                                        onPointerUp={(event) => updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber)}
+                                        onKeyUp={(event) => {
+                                            if (["ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp", "End", "Home", "PageDown", "PageUp"].includes(event.key)) {
+                                                updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber);
+                                            }
+                                        }}
+                                        onBlur={(event) => updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber)} />
+                                    <span className="text-muted-foreground">上</span>
+                                    <span className="w-11 shrink-0 text-right font-medium tabular-nums">
+                                        {generalValue.live_conversion_reading_vertical_adjustment > 0 ? "+" : ""}
+                                        {generalValue.live_conversion_reading_vertical_adjustment}px
+                                    </span>
+                                    {generalValue.live_conversion_reading_vertical_adjustment !== DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment && (
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="ghost"
+                                            className="h-6 px-2 text-xs"
+                                            onClick={() => {
+                                                const defaultValue = DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment;
+                                                setGeneralValue((current) => ({ ...current, live_conversion_reading_vertical_adjustment: defaultValue }));
+                                                updateLiveConversionReadingVerticalAdjustment(defaultValue);
+                                            }}
+                                        >
+                                            既定に戻す
+                                        </Button>
+                                    )}
+                                </div>
+                            </div>
+                        </SettingsRow>
+                    </div>}
+                </SettingsSection>
+                <SettingsSection title="確定">
+                    <SettingsRow label="記号入力で変換を確定" htmlFor="punctuation-commit">
+                        <Switch id="punctuation-commit" checked={generalValue.punctuation_commit} onCheckedChange={(value) => void updateGeneralConfig("punctuation_commit", value)} />
+                    </SettingsRow>
+                    {generalValue.punctuation_commit && <div className="settings-subgroup">
+                        {([
+                            ["punctuation_commit_punctuation", "句読点"],
+                            ["punctuation_commit_exclamation", "！"],
+                            ["punctuation_commit_question", "？"],
+                        ] as const).map(([key, label]) => (
+                            <SettingsRow key={key} label={label} htmlFor={key}>
+                                <Switch id={key} checked={generalValue[key]} onCheckedChange={(value) => void updateGeneralConfig(key, value)} />
+                            </SettingsRow>
+                        ))}
+                    </div>}
+                </SettingsSection>
+                <DefaultImeSystemSection ime={defaultIme} />
+            </>}
             {page === "input" && <>
-                <DefaultImeSection />
                 <SettingsSection title="文字の入力">
                     {([
                         {
@@ -341,7 +415,6 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
                 </SettingsSection>
             </>}
             {page === "conversion" && <>
-                <Zenzai />
                 <SettingsSection title="組み込み辞書">
                     <SettingsRow label="英単語辞書" htmlFor="english-dictionary">
                         <Switch id="english-dictionary" disabled={dictionarySaving} checked={generalValue.english_dictionary} onCheckedChange={(value) => void updateDictionaryConfig("english_dictionary", value)} />
@@ -349,55 +422,6 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
                     <SettingsRow label="カタカナ英語辞書" htmlFor="katakana-english-dictionary">
                         <Switch id="katakana-english-dictionary" disabled={dictionarySaving} checked={generalValue.katakana_english_dictionary} onCheckedChange={(value) => void updateDictionaryConfig("katakana_english_dictionary", value)} />
                     </SettingsRow>
-                </SettingsSection>
-                <SettingsSection title="確定">
-                    <SettingsRow label="記号入力で変換を確定" htmlFor="punctuation-commit">
-                        <Switch id="punctuation-commit" checked={generalValue.punctuation_commit} onCheckedChange={(value) => void updateGeneralConfig("punctuation_commit", value)} />
-                    </SettingsRow>
-                    {generalValue.punctuation_commit && <div className="settings-subgroup">
-                        {([
-                            ["punctuation_commit_punctuation", "句読点"],
-                            ["punctuation_commit_exclamation", "！"],
-                            ["punctuation_commit_question", "？"],
-                        ] as const).map(([key, label]) => (
-                            <SettingsRow key={key} label={label} htmlFor={key}>
-                                <Switch id={key} checked={generalValue[key]} onCheckedChange={(value) => void updateGeneralConfig(key, value)} />
-                            </SettingsRow>
-                        ))}
-                    </div>}
-                </SettingsSection>
-                <SettingsSection title="候補と読みの表示">
-                    <SettingsRow label="Space / Tab まで候補を非表示" htmlFor="candidate-delay">
-                        <Switch id="candidate-delay" checked={generalValue.show_candidate_window_after_space} onCheckedChange={(value) => void updateGeneralConfig("show_candidate_window_after_space", value)} />
-                    </SettingsRow>
-                    <SettingsRow label="ライブ変換中の読みを表示" htmlFor="live-reading">
-                        <Switch id="live-reading" checked={generalValue.show_live_conversion_reading} onCheckedChange={(value) => void updateGeneralConfig("show_live_conversion_reading", value)} />
-                    </SettingsRow>
-                    {generalValue.show_live_conversion_reading && <div className="settings-subgroup">
-                        <SettingsRow label="読み表示の高さ" htmlFor="reading-height">
-                            <div className="w-full space-y-1">
-                                <div className="flex items-center gap-2 text-xs">
-                                    <span>下</span>
-                                    <input id="reading-height" type="range" min={LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN} max={LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX} step={1}
-                                        value={generalValue.live_conversion_reading_vertical_adjustment} className="min-w-0 w-full accent-primary"
-                                        aria-valuetext={`${generalValue.live_conversion_reading_vertical_adjustment}px`}
-                                        onChange={(event) => {
-                                            const nextValue = clampLiveConversionReadingVerticalAdjustment(event.currentTarget.value);
-                                            setGeneralValue((current) => ({ ...current, live_conversion_reading_vertical_adjustment: nextValue }));
-                                        }}
-                                        onPointerUp={(event) => updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber)}
-                                        onKeyUp={(event) => {
-                                            if (["ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp", "End", "Home", "PageDown", "PageUp"].includes(event.key)) {
-                                                updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber);
-                                            }
-                                        }}
-                                        onBlur={(event) => updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber)} />
-                                    <span>上</span>
-                                </div>
-                                <p className="text-right text-xs tabular-nums">{generalValue.live_conversion_reading_vertical_adjustment > 0 ? "+" : ""}{generalValue.live_conversion_reading_vertical_adjustment}px</p>
-                            </div>
-                        </SettingsRow>
-                    </div>}
                 </SettingsSection>
                 <SettingsSection title="変換学習">
                     <SettingsRow label="学習と履歴の使用" htmlFor="learning-mode">

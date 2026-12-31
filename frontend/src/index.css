@@ -170,7 +170,8 @@
   border-top: 1px solid var(--border);
 }
 .settings-row:has(textarea),
-.settings-row:has(input[type="password"]) {
+.settings-row:has(input[type="password"]),
+.settings-row:has([data-reading-height-control]) {
   grid-template-columns: minmax(0, 1fr);
 }
 .settings-actions {
@@ -191,7 +192,8 @@
     margin-left: auto;
   }
 }
-.settings-row:has([role="switch"]) {
+.settings-row:has([role="switch"]),
+.settings-row:has([data-default-ime-actions]) {
   grid-template-columns: minmax(0, 1fr) auto;
 }
 

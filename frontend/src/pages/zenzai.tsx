@@ -299,7 +299,7 @@ export const Zenzai = () => {
                     </SettingsRow>
                     {capabilityError && <p className="px-4 pb-3 text-xs text-destructive" role="alert">バックエンドの対応状況を取得できませんでした。</p>}
 
-                    <div className="border-t border-border px-4 py-3.5 space-y-2.5">
+                    <div className="border-y border-border px-4 py-3.5 space-y-3">
                         <p className="text-sm font-medium">モデル</p>
                         <div className="grid gap-2" role="radiogroup" aria-label="モデル">
                             <div
@@ -432,15 +432,20 @@ export const Zenzai = () => {
                             </div>
                         </div>
                         {modelError && <p className="text-xs text-destructive" role="alert">{modelError}</p>}
-                    </div>
 
-                    <div className="flex flex-wrap items-center justify-end gap-3 border-t border-border px-4 py-3">
-                        {backendApplyState === "applied" && <p className="settings-description mr-auto" role="status">設定を保存し、変換サーバーを再起動しました。</p>}
-                        {showPendingRestart && !isApplyingBackend && <p className="settings-description mr-auto" role="status">変換サーバーの再起動待ちです。「適用を再試行」を押してください。</p>}
-                        {backendApplyState === "error" && (!showPendingRestart || selectionDirty) && <p className="mr-auto text-xs text-destructive" role="alert">設定を適用できませんでした。もう一度「保存して適用」を押してください。</p>}
-                        <Button variant={canApplySelection ? "default" : "outline"} onClick={() => void applySelection()} disabled={!canApplySelection}>
-                            {isApplyingBackend ? "再起動中…" : showPendingRestart ? "適用を再試行" : "保存して適用"}
-                        </Button>
+                        <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+                            {backendApplyState === "applied" && <p className="settings-description mr-auto" role="status">設定を保存し、変換サーバーを再起動しました。</p>}
+                            {showPendingRestart && !isApplyingBackend && <p className="settings-description mr-auto" role="status">変換サーバーの再起動待ちです。「適用を再試行」を押してください。</p>}
+                            {backendApplyState === "error" && (!showPendingRestart || selectionDirty) && <p className="mr-auto text-xs text-destructive" role="alert">設定を適用できませんでした。もう一度「保存して適用」を押してください。</p>}
+                            {backendApplyState === "idle" && !showPendingRestart && (
+                                <p className="settings-description mr-auto">
+                                    {selectionDirty ? "バックエンド・モデルの変更を反映するには適用してください。" : "バックエンド・モデルの変更後に適用します。"}
+                                </p>
+                            )}
+                            <Button variant={canApplySelection ? "default" : "outline"} onClick={() => void applySelection()} disabled={!canApplySelection}>
+                                {isApplyingBackend ? "再起動中…" : showPendingRestart ? "適用を再試行" : "保存して適用"}
+                            </Button>
+                        </div>
                     </div>
 
                     <SettingsRow label="変換プロファイル" description="名前・専門分野などを変換に反映します。" htmlFor="zenzai-profile">
