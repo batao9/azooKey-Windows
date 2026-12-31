@@ -42,8 +42,13 @@ export const getConfigAfterPendingUpdates = async (): Promise<AppConfig> =>
 export const getZenzaiSettingsAfterPendingUpdates = (): Promise<ZenzaiSettings> =>
     enqueueConfigUpdate(() => invoke<ZenzaiSettings>("get_zenzai_settings"));
 
-export const restartConversionServer = (zenzaiBackend?: string): Promise<boolean> =>
-    enqueueConfigUpdate(() => invoke<boolean>("restart_server", { zenzaiBackend }));
+export const restartConversionServer = (
+    zenzaiBackend?: string,
+    zenzaiModel?: string,
+): Promise<boolean> =>
+    enqueueConfigUpdate(() =>
+        invoke<boolean>("restart_server", { zenzaiBackend, zenzaiModel }),
+    );
 
 export const showConfigStartupNoticeOnce = async () => {
     try {

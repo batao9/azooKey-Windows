@@ -266,6 +266,8 @@ pub struct ZenzaiConfig {
     pub enable: bool,
     pub profile: String,
     pub backend: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -418,6 +420,7 @@ impl Default for AppConfig {
                 enable: false,
                 profile: "".to_string(),
                 backend: "cpu".to_string(),
+                model: crate::zenzai::MODEL_V35_XSMALL.to_string(),
             },
             shortcuts: ShortcutConfig::default(),
             general: GeneralConfig::default(),

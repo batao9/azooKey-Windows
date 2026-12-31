@@ -171,7 +171,7 @@ struct HybridSupplementConversionTests {
                 config = [
                     "enable": true,
                     "backend": "cpu",
-                    "gpuModelURL": modelURL,
+                    "customModelURL": modelURL,
                     "rightContextSupported": modelURL.lastPathComponent == "zenz-v3.2-small.gguf",
                     "profile": "",
                     "context": "",

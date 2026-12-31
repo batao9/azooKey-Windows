@@ -1,5 +1,7 @@
 use sha2::{Digest, Sha256};
-use shared::zenzai::{runtime, user_model, GPU_BYTES as BYTES, GPU_SHA256};
+use shared::zenzai::{
+    runtime, user_model, uses_v32_model, GPU_BYTES as BYTES, GPU_SHA256, MODEL_V32_SMALL,
+};
 use std::io::Write;
 use std::sync::Mutex;
 use tauri::ipc::Channel;
@@ -31,7 +33,7 @@ pub async fn gpu_model_status() -> Result<(bool, bool, String), String> {
     tauri::async_runtime::spawn_blocking(|| {
         let user = user_model().ok_or("APPDATA")?;
         let exe = std::env::current_exe().map_err(|_| "exe")?;
-        let (backend, path) = runtime(exe.parent().ok_or("install")?, "cuda");
+        let (backend, path) = runtime(exe.parent().ok_or("install")?, "cuda", MODEL_V32_SMALL);
         let ready = backend == "cuda";
         let display = if ready { &path } else { &user };
         let exists = shared::zenzai::pin_directories(&user, false)
@@ -133,9 +135,14 @@ async fn download(progress: Channel<u64>, tx: &watch::Sender<Phase>) -> anyhow::
 fn mark_gpu_restart() -> anyhow::Result<()> {
     let _guard = super::ConfigWriteGuard::acquire()?;
     let config = shared::AppConfig::read()?;
-    if matches!(config.zenzai.backend.as_str(), "cuda" | "vulkan") {
-        let marker = super::PendingZenzaiRestart::path(&config.zenzai.backend)?;
-        super::PendingZenzaiRestart::write(&marker)?;
+    if uses_v32_model(&config) {
+        let marker =
+            super::PendingZenzaiRestart::path(&config.zenzai.backend, &config.zenzai.model)?;
+        // Preserve an existing config/enable restart marker so deleting the
+        // downloaded file later cannot clear an unrelated retry.
+        if super::PendingZenzaiRestart::read(&marker).is_none_or(|m| m.is_download_only()) {
+            super::PendingZenzaiRestart::write_download(&marker)?;
+        }
     }
     Ok(())
 }
@@ -147,17 +154,16 @@ fn clear_stale_gpu_restart() -> anyhow::Result<()> {
 }
 
 fn clear_stale_gpu_restart_in(install: &std::path::Path) -> anyhow::Result<()> {
-    // Both GPU backends use the same model. Never hash it under the config lock.
-    if runtime(install, "cuda").0 != "cpu" {
+    // Check model availability outside the config lock (never hash under lock).
+    if runtime(install, "cuda", MODEL_V32_SMALL).0 != "cpu" {
         return Ok(());
     }
     let _guard = super::ConfigWriteGuard::acquire()?;
     let config = shared::AppConfig::read()?;
-    if matches!(config.zenzai.backend.as_str(), "cuda" | "vulkan")
-        && !user_model().is_some_and(|path| path.exists())
-    {
-        let marker = super::PendingZenzaiRestart::path(&config.zenzai.backend)?;
-        if marker.exists() {
+    if uses_v32_model(&config) && !user_model().is_some_and(|path| path.exists()) {
+        let marker =
+            super::PendingZenzaiRestart::path(&config.zenzai.backend, &config.zenzai.model)?;
+        if super::PendingZenzaiRestart::read(&marker).is_some_and(|m| m.is_download_only()) {
             std::fs::remove_file(&marker)?;
         }
     }
@@ -296,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_stale_gpu_restart_removes_marker_when_no_verified_model_remains() {
+    fn clearing_stale_gpu_restart_removes_download_marker_but_preserves_config_marker() {
         let _lock = crate::test_env_lock();
         let temp = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("APPDATA");
@@ -305,16 +311,26 @@ mod tests {
         }
         let _restore = scopeguard_restore_appdata(previous);
 
-        let mut config = shared::AppConfig::default();
-        config.zenzai.backend = "vulkan".into();
-        config.write().unwrap();
+        for (backend, model) in [("vulkan", MODEL_V32_SMALL), ("cpu", MODEL_V32_SMALL)] {
+            let mut config = shared::AppConfig::default();
+            config.zenzai.backend = backend.into();
+            config.zenzai.model = model.into();
+            config.write().unwrap();
 
-        mark_gpu_restart().unwrap();
-        let marker = crate::PendingZenzaiRestart::path("vulkan").unwrap();
-        assert!(marker.exists());
+            // Download-originated marker is cleared when no verified model remains.
+            mark_gpu_restart().unwrap();
+            let marker = crate::PendingZenzaiRestart::path(backend, model).unwrap();
+            assert!(marker.exists());
+            clear_stale_gpu_restart_in(temp.path()).unwrap();
+            assert!(!marker.exists());
 
-        clear_stale_gpu_restart_in(temp.path()).unwrap();
-        assert!(!marker.exists());
+            // Config/enable-originated marker must NOT be cleared by model deletion.
+            crate::PendingZenzaiRestart::write(&marker).unwrap();
+            mark_gpu_restart().unwrap();
+            clear_stale_gpu_restart_in(temp.path()).unwrap();
+            assert!(marker.exists());
+            std::fs::remove_file(&marker).unwrap();
+        }
     }
 
     fn scopeguard_restore_appdata(previous: Option<std::ffi::OsString>) -> impl Drop {

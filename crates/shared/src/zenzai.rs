@@ -1,9 +1,33 @@
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+pub const MODEL_V35_XSMALL: &str = "v3.5-xsmall";
+pub const MODEL_V32_SMALL: &str = "v3.2-small";
+pub const BUNDLED_MODEL: &str = "zenz.gguf";
 pub const GPU_MODEL: &str = "zenz-v3.2-small.gguf";
 pub const GPU_BYTES: u64 = 73_871_936;
 pub const GPU_SHA256: &str = "29c223d4c23327b80fd13ebb5ab2555057a46317997d5da391584ffbef0db673";
+
+pub fn is_valid_model(model: &str) -> bool {
+    matches!(model, MODEL_V35_XSMALL | MODEL_V32_SMALL)
+}
+
+pub fn effective_model(backend: &str, model: &str) -> &'static str {
+    if matches!(
+        backend.trim().to_ascii_lowercase().as_str(),
+        "cuda" | "vulkan"
+    ) || model.trim().eq_ignore_ascii_case(MODEL_V32_SMALL)
+    {
+        MODEL_V32_SMALL
+    } else {
+        MODEL_V35_XSMALL
+    }
+}
+
+pub fn uses_v32_model(config: &crate::AppConfig) -> bool {
+    effective_model(&config.zenzai.backend, &config.zenzai.model) == MODEL_V32_SMALL
+}
 
 pub fn user_model() -> Option<PathBuf> {
     let root = PathBuf::from(std::env::var_os("APPDATA")?);
@@ -169,85 +193,191 @@ fn model_handle_allows_readers_but_denies_writes_and_replacement() {
     std::fs::remove_file(path).unwrap();
 }
 
-// Resolve once per server spawn so the DLL search path and Swift model stay paired.
-pub fn runtime(install: &Path, requested: &str) -> (&'static str, PathBuf) {
-    resolve(install, requested, user_model(), verified)
+/// Validates the runtime backend/model pair passed from the launcher to the server.
+/// Rejects unexpected filenames and verifies/pins `zenz-v3.2-small.gguf` on both CPU and GPU.
+pub fn validate_server_runtime_env<T>(
+    backend: &str,
+    model_env: Option<&Path>,
+    open: impl FnOnce(&Path) -> Option<T>,
+) -> (bool, Option<T>) {
+    let backend = backend.trim().to_ascii_lowercase();
+    let is_cpu = matches!(backend.as_str(), "" | "cpu");
+    let is_gpu = matches!(backend.as_str(), "cuda" | "vulkan");
+    if !is_cpu && !is_gpu {
+        return (false, None);
+    }
+    let Some(model) = model_env else {
+        return (is_cpu, None);
+    };
+    if model.file_name() == Some(OsStr::new(BUNDLED_MODEL)) {
+        return (is_cpu, None);
+    }
+    if model.file_name() == Some(OsStr::new(GPU_MODEL)) {
+        return match open(model) {
+            Some(verified) => (true, Some(verified)),
+            None => (false, None),
+        };
+    }
+    (false, None)
 }
 
-pub fn server_runtime(install: &Path, config: &crate::AppConfig) -> (&'static str, PathBuf) {
-    runtime(
+// Resolve once per server spawn so the DLL search path and Swift model stay paired.
+pub fn runtime(
+    install: &Path,
+    requested_backend: &str,
+    requested_model: &str,
+) -> (&'static str, PathBuf) {
+    resolve(
         install,
-        if config.zenzai.enable {
-            &config.zenzai.backend
-        } else {
-            "cpu"
-        },
+        requested_backend,
+        requested_model,
+        user_model(),
+        verified,
     )
 }
 
+pub fn server_runtime(install: &Path, config: &crate::AppConfig) -> (&'static str, PathBuf) {
+    if !config.zenzai.enable {
+        return ("cpu", install.join(BUNDLED_MODEL));
+    }
+    runtime(install, &config.zenzai.backend, &config.zenzai.model)
+}
+
 #[test]
-fn disabled_gpu_uses_cpu_runtime_without_changing_saved_backend() {
-    let mut config = crate::AppConfig::default();
-    config.zenzai.backend = "vulkan".into();
-    config.zenzai.enable = false;
+fn disabled_gpu_or_v32_uses_bundled_cpu_runtime_without_changing_saved_config() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(
-        server_runtime(dir.path(), &config),
-        runtime(dir.path(), "cpu")
-    );
-    assert_eq!(config.zenzai.backend, "vulkan");
+    for (backend, model) in [("vulkan", MODEL_V32_SMALL), ("cpu", MODEL_V32_SMALL)] {
+        let mut config = crate::AppConfig::default();
+        config.zenzai.backend = backend.into();
+        config.zenzai.model = model.into();
+        config.zenzai.enable = false;
+        assert_eq!(
+            server_runtime(dir.path(), &config),
+            ("cpu", dir.path().join(BUNDLED_MODEL))
+        );
+        assert_eq!(config.zenzai.backend, backend);
+        assert_eq!(config.zenzai.model, model);
+    }
 }
 
 fn resolve(
     install: &Path,
-    requested: &str,
+    requested_backend: &str,
+    requested_model: &str,
     user: Option<PathBuf>,
     valid: impl Fn(&Path) -> bool,
 ) -> (&'static str, PathBuf) {
-    if matches!(requested, "cuda" | "vulkan") {
+    if effective_model(requested_backend, requested_model) == MODEL_V32_SMALL {
         if let Some(model) = user
             .into_iter()
             .chain([install.join(GPU_MODEL)])
             .find(|p| valid(p))
         {
-            return (
-                if requested == "cuda" {
-                    "cuda"
-                } else {
-                    "vulkan"
-                },
-                model,
-            );
+            let backend = match requested_backend.trim().to_ascii_lowercase().as_str() {
+                "cuda" => "cuda",
+                "vulkan" => "vulkan",
+                _ => "cpu",
+            };
+            return (backend, model);
         }
     }
-    ("cpu", install.join("zenz.gguf"))
+    ("cpu", install.join(BUNDLED_MODEL))
 }
 
 #[test]
-fn runtime_selection_prefers_user_then_legacy_then_cpu() {
+fn runtime_selection_prefers_user_then_legacy_then_bundled_cpu() {
     let root = Path::new("install");
     let user = Path::new("user").join(GPU_MODEL);
     let legacy = root.join(GPU_MODEL);
-    let cpu = ("cpu", root.join("zenz.gguf"));
+    let cpu_bundled = ("cpu", root.join(BUNDLED_MODEL));
     for backend in ["cuda", "vulkan"] {
-        assert_eq!(
-            resolve(root, backend, Some(user.clone()), |_| true),
-            (backend, user.clone())
-        );
-        assert_eq!(
-            resolve(root, backend, Some(user.clone()), |p| p == legacy),
-            (backend, legacy.clone())
-        );
-        assert_eq!(resolve(root, backend, None, |_| false), cpu);
+        for model in ["", MODEL_V35_XSMALL, MODEL_V32_SMALL] {
+            assert_eq!(
+                resolve(root, backend, model, Some(user.clone()), |_| true),
+                (backend, user.clone())
+            );
+            assert_eq!(
+                resolve(root, backend, model, Some(user.clone()), |p| p == legacy),
+                (backend, legacy.clone())
+            );
+            assert_eq!(resolve(root, backend, model, None, |_| false), cpu_bundled);
+        }
     }
+    // CPU + v3.2-small resolves verified v3.2-small on CPU and falls back when missing.
+    assert_eq!(
+        resolve(root, "cpu", MODEL_V32_SMALL, Some(user.clone()), |_| true),
+        ("cpu", user.clone())
+    );
+    assert_eq!(
+        resolve(root, "cpu", MODEL_V32_SMALL, Some(user.clone()), |p| p
+            == legacy),
+        ("cpu", legacy.clone())
+    );
+    assert_eq!(
+        resolve(root, "cpu", MODEL_V32_SMALL, Some(user.clone()), |_| false),
+        cpu_bundled
+    );
+    // CPU + v3.5-xsmall (or empty) never touches user v3.2-small.
     for backend in ["cpu", "unknown"] {
-        assert_eq!(
-            resolve(root, backend, Some(user.clone()), |_| panic!(
-                "unexpected IO"
-            )),
-            cpu
-        );
+        for model in ["", MODEL_V35_XSMALL] {
+            assert_eq!(
+                resolve(root, backend, model, Some(user.clone()), |_| panic!(
+                    "unexpected IO"
+                )),
+                cpu_bundled
+            );
+        }
     }
+}
+
+#[test]
+fn server_runtime_env_validation_pins_v32_on_cpu_and_rejects_unexpected_files() {
+    let v32 = Path::new("user").join(GPU_MODEL);
+    let bundled = Path::new("install").join(BUNDLED_MODEL);
+    let unexpected = Path::new("user").join("tampered.gguf");
+
+    // CPU + v3.2-small pins verified model and rejects failed verification.
+    assert_eq!(
+        validate_server_runtime_env("cpu", Some(&v32), |_| Some(1)),
+        (true, Some(1))
+    );
+    assert_eq!(
+        validate_server_runtime_env("cpu", Some(&v32), |_| Option::<i32>::None),
+        (false, None)
+    );
+    // GPU + v3.2-small pins verified model and rejects bundled or unexpected files.
+    assert_eq!(
+        validate_server_runtime_env("cuda", Some(&v32), |_| Some(2)),
+        (true, Some(2))
+    );
+    assert_eq!(
+        validate_server_runtime_env("cuda", Some(&bundled), |_| Some(2)),
+        (false, None)
+    );
+    assert_eq!(
+        validate_server_runtime_env("vulkan", None, |_| Some(2)),
+        (false, None)
+    );
+    // CPU + bundled zenz.gguf or unset model succeeds without pinning user file.
+    assert_eq!(
+        validate_server_runtime_env("cpu", Some(&bundled), |_| -> Option<i32> {
+            panic!("unexpected open")
+        }),
+        (true, None)
+    );
+    assert_eq!(
+        validate_server_runtime_env("", None, |_| -> Option<i32> { panic!("unexpected open") }),
+        (true, None)
+    );
+    // Unexpected filenames and unknown backends are rejected.
+    assert_eq!(
+        validate_server_runtime_env("cpu", Some(&unexpected), |_| Some(3)),
+        (false, None)
+    );
+    assert_eq!(
+        validate_server_runtime_env("unknown", Some(&v32), |_| Some(3)),
+        (false, None)
+    );
 }
 
 #[test]
@@ -264,5 +394,12 @@ fn renamed_or_truncated_model_is_rejected() {
     let path = dir.path().join(GPU_MODEL);
     std::fs::write(&path, b"GGUF").unwrap();
     assert!(!verified(&path));
-    assert_eq!(runtime(dir.path(), "cpu").1, dir.path().join("zenz.gguf"));
+    assert_eq!(
+        runtime(dir.path(), "cpu", MODEL_V35_XSMALL).1,
+        dir.path().join(BUNDLED_MODEL)
+    );
+    assert_eq!(
+        runtime(dir.path(), "cpu", MODEL_V32_SMALL).1,
+        dir.path().join(BUNDLED_MODEL)
+    );
 }

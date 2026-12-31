@@ -39,15 +39,30 @@ import Testing
             versionDependentMode: .v3(.init(profile: "", leftSideContext: "川の"))))
         try Data().write(to: directory.appendingPathComponent("zenz-v3.2-small.gguf"))
         let model = directory.appendingPathComponent("zenz-v3.2-small.gguf")
+        // CPU + verified v3.2-small enables right context while keeping GPU layers at 0.
+        config["enable"] = true
+        config["backend"] = "cpu"
         selectZenzaiModel(verifiedModel: model)
+        #expect(currentZenzaiModelURL().lastPathComponent == "zenz-v3.2-small.gguf")
+        let cpuV32 = getOptions(context: "川の", zenzaiEnabled: true)
+        #expect(engineRuntimeGpuLayerCount == 0)
+        #expect(cpuV32.zenzaiMode == .on(weight: model,
+            inferenceLimit: 1, requestRichCandidates: true, personalizationMode: nil,
+            versionDependentMode: .v3(.init(profile: "", leftSideContext: "川の", rightSideContext: "を渡る"))))
+        #expect(!effectiveZenzaiRuntimeEnabled(isConfigured: true, backend: "cpu", cpuBackendSupported: false))
+        // Unexpected filename falls back to bundled zenz.gguf without right context.
+        selectZenzaiModel(verifiedModel: directory.appendingPathComponent("other.gguf"))
         #expect(currentZenzaiModelURL().lastPathComponent == "zenz.gguf")
+        #expect(config["rightContextSupported"] as? Bool == false)
         config["backend"] = "cuda"
         selectZenzaiModel(verifiedModel: directory.appendingPathComponent("zenz.gguf"))
         configureEngineRuntime()
         #expect(engineRuntimeGpuLayerCount == 0)
+        #expect(config["backend"] as? String == "cpu")
         config["backend"] = "vulkan"
         selectZenzaiModel(verifiedModel: model)
         let v32 = getOptions(context: "川の", zenzaiEnabled: true)
+        #expect(engineRuntimeGpuLayerCount == Int32.max)
         #expect(v32.zenzaiMode == .on(weight: directory.appendingPathComponent("zenz-v3.2-small.gguf"),
             inferenceLimit: 1, requestRichCandidates: true, personalizationMode: nil,
             versionDependentMode: .v3(.init(profile: "", leftSideContext: "川の", rightSideContext: "を渡る"))))

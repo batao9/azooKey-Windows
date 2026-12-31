@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-static GPU_MODEL: std::sync::OnceLock<Option<shared::zenzai::VerifiedModel>> =
+static VERIFIED_MODEL: std::sync::OnceLock<Option<shared::zenzai::VerifiedModel>> =
     std::sync::OnceLock::new();
 static HAS_ACTIVE_COMPOSITION: AtomicBool = AtomicBool::new(false);
 
@@ -235,16 +235,19 @@ fn ffi_text_result(scope: &str, result: *mut c_char) -> Result<String, String> {
 
 pub(crate) fn initialize(path: &str) -> Result<(), String> {
     let path = cstring_from_input("Initialize.path", path)?;
-    // The launcher has already selected the DLLs. If the GPU file changed
-    // since then, use standard conversion until a fresh server can reselect.
+    // The launcher has already selected the DLLs and model path. Revalidate
+    // and retain the verified handle for v3.2-small on both CPU and GPU so
+    // the file cannot be swapped before llama opens it.
     let backend = std::env::var("AZOOKEY_RUNTIME_BACKEND").unwrap_or_default();
-    let use_zenzai = matches!(backend.as_str(), "" | "cpu")
-        || GPU_MODEL
-            .get_or_init(|| {
-                let model = std::path::PathBuf::from(std::env::var_os("AZOOKEY_RUNTIME_MODEL")?);
-                shared::zenzai::open_verified(&model)
-            })
-            .is_some();
+    let model_env = std::env::var_os("AZOOKEY_RUNTIME_MODEL").map(std::path::PathBuf::from);
+    let (use_zenzai, verified) = shared::zenzai::validate_server_runtime_env(
+        &backend,
+        model_env.as_deref(),
+        shared::zenzai::open_verified,
+    );
+    if let Some(verified) = verified {
+        let _ = VERIFIED_MODEL.set(Some(verified));
+    }
     unsafe {
         Initialize(path.as_ptr(), use_zenzai);
         if GetConfigApplyStatus() != 1 {

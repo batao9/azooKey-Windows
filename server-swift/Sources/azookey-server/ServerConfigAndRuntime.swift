@@ -92,7 +92,7 @@ private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> 
         zenzaiEnabled: currentRuntimeZenzaiEnabled(),
         backend: serverState.config["backend"] as? String
     )
-    let layers: Int32 = shouldOffloadToGpu && serverState.config["gpuModelURL"] is URL ? Int32.max : 0
+    let layers: Int32 = shouldOffloadToGpu && serverState.config["customModelURL"] is URL ? Int32.max : 0
     if serverState.hasConfiguredEngineRuntimeGpuLayerCount && serverState.engineRuntimeGpuLayerCount == layers {
         return
     }
@@ -177,6 +177,7 @@ private struct ZenzaiSettings: Decodable {
     let enable: Bool?
     let profile: String?
     let backend: String?
+    let model: String?
 }
 
 private struct UserDictionarySettings: Decodable {
@@ -357,15 +358,18 @@ func effectiveZenzaiRuntimeEnabled(
 }
 
 @MainActor func currentZenzaiModelURL() -> URL {
-    (serverState.config["gpuModelURL"] as? URL) ?? serverState.execURL.appendingPathComponent("zenz.gguf")
+    (serverState.config["customModelURL"] as? URL) ?? serverState.execURL.appendingPathComponent("zenz.gguf")
 }
 
 @MainActor func selectZenzaiModel(verifiedModel: URL? = nil) {
     let backend = normalizedZenzaiBackend(serverState.config["backend"] as? String)
-    let gpu = (backend == "cuda" || backend == "vulkan") && verifiedModel?.lastPathComponent == "zenz-v3.2-small.gguf"
-    serverState.config["gpuModelURL"] = gpu ? verifiedModel : nil
-    serverState.config["rightContextSupported"] = gpu
-    if !gpu { serverState.config["backend"] = "cpu" }
+    let isV32 = verifiedModel?.lastPathComponent == "zenz-v3.2-small.gguf"
+    let isGpuBackend = backend == "cuda" || backend == "vulkan"
+    serverState.config["customModelURL"] = isV32 ? verifiedModel : nil
+    serverState.config["rightContextSupported"] = isV32
+    if !isV32 || !isGpuBackend {
+        serverState.config["backend"] = "cpu"
+    }
 }
 
 struct ZenzaiDiagnosticSnapshot {
@@ -507,7 +511,8 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     if startingUp {
         let env = ProcessInfo.processInfo.environment
         serverState.config["backend"] = modelRejected ? "cpu" : (env["AZOOKEY_RUNTIME_BACKEND"] ?? "cpu")
-        selectZenzaiModel(verifiedModel: env["AZOOKEY_RUNTIME_MODEL"].map { URL(fileURLWithPath: $0) })
+        let startupModel = modelRejected ? nil : env["AZOOKEY_RUNTIME_MODEL"].map { URL(fileURLWithPath: $0) }
+        selectZenzaiModel(verifiedModel: startupModel)
     }
     serverState.config["experimentalTypoCorrection"] = false
     serverState.config["experimentalMixedInput"] = false
