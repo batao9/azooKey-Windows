@@ -1,3 +1,4 @@
+mod gpu_model;
 mod ipc;
 mod jev_api;
 mod server_process;
@@ -161,7 +162,8 @@ fn get_zenzai_settings(state: tauri::State<AppState>) -> ZenzaiSettings {
 fn get_zenzai_settings_impl(state: &AppState) -> ZenzaiSettings {
     let _update_guard = state.config_update_lock.lock().unwrap();
     let zenzai = read_latest_config(state).zenzai;
-    let backend_restart_pending = PendingZenzaiRestart::for_backend(&zenzai.backend).is_some();
+    let backend_restart_pending =
+        PendingZenzaiRestart::for_selection(&zenzai.backend, &zenzai.model).is_some();
     ZenzaiSettings {
         zenzai,
         backend_restart_pending,
@@ -298,6 +300,17 @@ fn update_config_impl(
     let new_config = merge_config_update(current_config.clone(), base_config, new_config)?;
     let changed = current_config != new_config;
     if changed {
+        if current_config.zenzai.enable != new_config.zenzai.enable
+            && shared::zenzai::uses_v32_model(&new_config)
+        {
+            // Enabling or disabling a v3.2-small setup (GPU or CPU) needs a
+            // server restart to select DLLs and acquire or release the pinned handle.
+            // Record the retry before saving, under the same cross-process lock.
+            let path =
+                PendingZenzaiRestart::path(&new_config.zenzai.backend, &new_config.zenzai.model)
+                    .map_err(|e| e.to_string())?;
+            PendingZenzaiRestart::write(&path).map_err(|e| e.to_string())?;
+        }
         new_config.write().map_err(|error| error.to_string())?;
     }
     *state.settings.lock().unwrap() = new_config.clone();
@@ -377,10 +390,15 @@ fn reset_learning_history_impl(state: &AppState) -> ResetLearningHistoryResponse
 async fn restart_server(
     app: tauri::AppHandle,
     zenzai_backend: Option<String>,
+    zenzai_model: Option<String>,
 ) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        restart_server_impl(&app.state::<AppState>(), zenzai_backend.as_deref())
-            .map_err(|error| format!("{error:#}"))
+        restart_server_impl(
+            &app.state::<AppState>(),
+            zenzai_backend.as_deref(),
+            zenzai_model.as_deref(),
+        )
+        .map_err(|error| format!("{error:#}"))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -389,21 +407,29 @@ async fn restart_server(
 fn restart_server_impl(
     state: &AppState,
     zenzai_backend: Option<&str>,
+    zenzai_model: Option<&str>,
 ) -> Result<bool, anyhow::Error> {
-    restart_server_impl_with(state, zenzai_backend, server_process::restart_server)
+    restart_server_impl_with(
+        state,
+        zenzai_backend,
+        zenzai_model,
+        server_process::restart_server,
+    )
 }
 
-// Settings may close after the backend is saved but before the new server is
+// Settings may close after the backend/model is saved but before the new server is
 // available. Keep this retry state outside settings.json (which the server reads).
 #[derive(Debug, PartialEq, Eq)]
 struct PendingZenzaiRestart(String);
 
 impl PendingZenzaiRestart {
-    fn path(backend: &str) -> anyhow::Result<PathBuf> {
-        let name = match backend {
-            "cpu" => "zenzai-restart-cpu",
-            "cuda" => "zenzai-restart-cuda",
-            "vulkan" => "zenzai-restart-vulkan",
+    fn path(backend: &str, model: &str) -> anyhow::Result<PathBuf> {
+        let effective = shared::zenzai::effective_model(backend, model);
+        let name = match (backend, effective) {
+            ("cpu", shared::zenzai::MODEL_V35_XSMALL) => "zenzai-restart-cpu",
+            ("cpu", shared::zenzai::MODEL_V32_SMALL) => "zenzai-restart-cpu-v3.2-small",
+            ("cuda", _) => "zenzai-restart-cuda",
+            ("vulkan", _) => "zenzai-restart-vulkan",
             _ => anyhow::bail!("Invalid Zenzai backend"),
         };
         Ok(AppConfig::settings_path()?.with_file_name(name))
@@ -413,25 +439,36 @@ impl PendingZenzaiRestart {
         std::fs::read_to_string(path).ok().map(Self)
     }
 
-    fn for_backend(backend: &str) -> Option<(PathBuf, Self)> {
-        let path = Self::path(backend).ok()?;
+    fn for_selection(backend: &str, model: &str) -> Option<(PathBuf, Self)> {
+        let path = Self::path(backend, model).ok()?;
         let attempt = Self::read(&path)?;
         Some((path, attempt))
     }
 
+    fn is_download_only(&self) -> bool {
+        self.0.starts_with("download:")
+    }
+
     fn write(path: &std::path::Path) -> anyhow::Result<Self> {
+        Self::write_with_reason(path, "config")
+    }
+
+    fn write_download(path: &std::path::Path) -> anyhow::Result<Self> {
+        Self::write_with_reason(path, "download")
+    }
+
+    fn write_with_reason(path: &std::path::Path, reason: &str) -> anyhow::Result<Self> {
         use std::io::Write as _;
 
         let directory = path.parent().context("Missing settings directory")?;
         std::fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        let pending = Self(
-            file.path()
-                .file_name()
-                .context("Missing restart marker filename")?
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let token = file
+            .path()
+            .file_name()
+            .context("Missing restart marker filename")?
+            .to_string_lossy();
+        let pending = Self(format!("{reason}:{token}"));
         file.write_all(pending.0.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(path)?;
@@ -452,42 +489,65 @@ impl PendingZenzaiRestart {
 fn restart_server_impl_with(
     state: &AppState,
     zenzai_backend: Option<&str>,
+    zenzai_model: Option<&str>,
     restart_process: impl FnOnce(&AppConfig) -> Result<(), anyhow::Error>,
 ) -> Result<bool, anyhow::Error> {
     if zenzai_backend.is_some_and(|backend| !matches!(backend, "cpu" | "cuda" | "vulkan")) {
         anyhow::bail!("Invalid Zenzai backend");
+    }
+    if zenzai_model.is_some_and(|model| !shared::zenzai::is_valid_model(model)) {
+        anyhow::bail!("Invalid Zenzai model");
     }
     let _update_guard = state.config_update_lock.lock().unwrap();
     let (config, pending_restart) = {
         let _cross_process_guard = ConfigWriteGuard::acquire()?;
         let mut config = match AppConfig::read() {
             Ok(config) => config,
-            Err(error) if zenzai_backend.is_none() => {
+            Err(error) if zenzai_backend.is_none() && zenzai_model.is_none() => {
                 eprintln!("Failed to refresh settings before server restart: {error}");
                 state.settings.lock().unwrap().clone()
             }
-            Err(error) => return Err(error).context("Failed to read settings for backend change"),
+            Err(error) => return Err(error).context("Failed to read settings for Zenzai change"),
         };
-        let mut pending = PendingZenzaiRestart::for_backend(&config.zenzai.backend);
-        if let Some(backend) = zenzai_backend {
-            let changed = backend != config.zenzai.backend;
+        let mut pending =
+            PendingZenzaiRestart::for_selection(&config.zenzai.backend, &config.zenzai.model);
+        if zenzai_backend.is_some() || zenzai_model.is_some() {
+            let next_backend = zenzai_backend.unwrap_or(&config.zenzai.backend).to_owned();
+            if !matches!(next_backend.as_str(), "cpu" | "cuda" | "vulkan") {
+                anyhow::bail!("Invalid Zenzai backend");
+            }
+            if matches!(next_backend.as_str(), "cuda" | "vulkan")
+                && zenzai_model == Some(shared::zenzai::MODEL_V35_XSMALL)
+            {
+                anyhow::bail!("Zenz v3.5-xsmall is CPU-only");
+            }
+            let next_model = shared::zenzai::effective_model(
+                &next_backend,
+                zenzai_model.unwrap_or(&config.zenzai.model),
+            )
+            .to_owned();
+            let changed =
+                next_backend != config.zenzai.backend || next_model != config.zenzai.model;
             if !changed && pending.is_none() {
                 return Ok(false);
             }
-            let path = PendingZenzaiRestart::path(backend)?;
-            // Keep the prior backend's marker until its replacement is saved.
+            let path = PendingZenzaiRestart::path(&next_backend, &next_model)?;
+            // Keep the prior selection's marker until its replacement is saved.
             // If Settings closes mid-save, only the saved value's marker is used.
             let attempt =
-                PendingZenzaiRestart::write(&path).context("Failed to save Zenzai backend")?;
+                PendingZenzaiRestart::write(&path).context("Failed to save Zenzai settings")?;
             if changed {
-                // The launcher selects the runtime DLL directory on process start.
-                config.zenzai.backend = backend.to_owned();
+                // The launcher selects the runtime DLL directory and model on process start.
+                config.zenzai.backend = next_backend;
+                config.zenzai.model = next_model;
                 if let Err(error) = config.write() {
                     let _ = std::fs::remove_file(&path);
-                    return Err(error).context("Failed to save Zenzai backend");
+                    return Err(error).context("Failed to save Zenzai settings");
                 }
                 if let Some((old_path, _)) = pending {
-                    let _ = std::fs::remove_file(old_path);
+                    if old_path != path {
+                        let _ = std::fs::remove_file(old_path);
+                    }
                 }
                 *state.server_config_dirty.lock().unwrap() = true;
             }
@@ -638,6 +698,10 @@ pub fn run() {
             start_update,
             take_update_install_result,
             restart_server,
+            gpu_model::gpu_model_status,
+            gpu_model::download_gpu_model,
+            gpu_model::cancel_gpu_model,
+            gpu_model::delete_gpu_model,
             reset_learning_history
         ])
         .run(tauri::generate_context!())
@@ -866,8 +930,8 @@ mod tests {
         let state = test_state();
         *state.ipc.lock().unwrap() = Some(ipc::IPCService::new_for_test());
 
-        let error =
-            restart_server_impl(&state, None).expect_err("missing server exe should fail restart");
+        let error = restart_server_impl(&state, None, None)
+            .expect_err("missing server exe should fail restart");
 
         assert!(error.to_string().contains("Server executable not found"));
         assert!(state.ipc.lock().unwrap().is_some());
@@ -880,7 +944,7 @@ mod tests {
         let _appdata = AppDataGuard::set(temp.path());
         let state = test_state();
 
-        let error = restart_server_impl_with(&state, None, |_| {
+        let error = restart_server_impl_with(&state, None, None, |_| {
             let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
             let waiter = std::thread::spawn(move || {
                 let _guard = ConfigWriteGuard::acquire().unwrap();
@@ -899,20 +963,115 @@ mod tests {
     }
 
     #[test]
-    fn selecting_unchanged_backend_skips_restart() {
+    fn selecting_unchanged_backend_and_model_skips_restart() {
         let temp = tempfile::tempdir().unwrap();
         let _appdata = AppDataGuard::set(temp.path());
         let state = test_state();
         let current = AppConfig::default();
         current.write().unwrap();
 
-        let restarted = restart_server_impl_with(&state, Some(&current.zenzai.backend), |_| {
-            panic!("an unchanged backend must not restart the server");
-        })
+        let restarted = restart_server_impl_with(
+            &state,
+            Some(&current.zenzai.backend),
+            Some(&current.zenzai.model),
+            |_| {
+                panic!("an unchanged backend and model must not restart the server");
+            },
+        )
         .unwrap();
 
         assert!(!restarted);
         assert!(!get_zenzai_settings_impl(&state).backend_restart_pending);
+    }
+
+    #[test]
+    fn changing_zenzai_model_on_cpu_persists_and_keeps_retry_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let mut current = AppConfig::default();
+        current.zenzai.backend = "cpu".into();
+        current.zenzai.model = shared::zenzai::MODEL_V35_XSMALL.into();
+        current.write().unwrap();
+
+        for _ in 0..2 {
+            let state = test_state();
+            let error = restart_server_impl_with(
+                &state,
+                Some("cpu"),
+                Some(shared::zenzai::MODEL_V32_SMALL),
+                |config| {
+                    let saved = AppConfig::read().unwrap();
+                    assert_eq!(&saved, config);
+                    assert_eq!(saved.zenzai.backend, "cpu");
+                    assert_eq!(saved.zenzai.model, shared::zenzai::MODEL_V32_SMALL);
+                    anyhow::bail!("injected restart failure")
+                },
+            )
+            .expect_err("report failure and preserve retry marker for CPU+v3.2");
+            assert_eq!(error.to_string(), "injected restart failure");
+            let settings = get_zenzai_settings_impl(&state);
+            assert_eq!(settings.zenzai.backend, "cpu");
+            assert_eq!(settings.zenzai.model, shared::zenzai::MODEL_V32_SMALL);
+            assert!(settings.backend_restart_pending);
+        }
+        assert!(
+            PendingZenzaiRestart::path("cpu", shared::zenzai::MODEL_V32_SMALL)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    #[test]
+    fn rejecting_cpu_only_model_on_gpu_backend_does_not_mutate_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let state = test_state();
+        AppConfig::default().write().unwrap();
+
+        let error = restart_server_impl_with(
+            &state,
+            Some("vulkan"),
+            Some(shared::zenzai::MODEL_V35_XSMALL),
+            |_| panic!("must not restart for invalid GPU+v3.5 pair"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("CPU-only"));
+        assert_eq!(AppConfig::read().unwrap().zenzai.backend, "cpu");
+    }
+
+    #[test]
+    fn profile_update_preserves_model_changed_in_another_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let state = test_state();
+        let base = AppConfig::default();
+        let mut current = base.clone();
+        current.zenzai.model = shared::zenzai::MODEL_V32_SMALL.into();
+        current.write().unwrap();
+        let mut profile_only = base.clone();
+        profile_only.zenzai.profile = "updated profile".into();
+
+        let result = update_config_impl(&state, base, profile_only).unwrap();
+        assert_eq!(result.config.zenzai.model, shared::zenzai::MODEL_V32_SMALL);
+        assert_eq!(result.config.zenzai.profile, "updated profile");
+    }
+
+    #[test]
+    fn toggling_enable_on_cpu_v32_writes_restart_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let _appdata = AppDataGuard::set(temp.path());
+        let state = test_state();
+        let mut base = AppConfig::default();
+        base.zenzai.enable = true;
+        base.zenzai.backend = "cpu".into();
+        base.zenzai.model = shared::zenzai::MODEL_V32_SMALL.into();
+        base.write().unwrap();
+
+        let mut disabled = base.clone();
+        disabled.zenzai.enable = false;
+        update_config_impl(&state, base, disabled).unwrap();
+
+        assert!(get_zenzai_settings_impl(&state).backend_restart_pending);
     }
 
     #[test]
@@ -928,10 +1087,11 @@ mod tests {
             // Reopening Settings creates fresh AppState; the saved backend must
             // still be retryable even when it already matches settings.json.
             let state = test_state();
-            let error = restart_server_impl_with(&state, Some("vulkan"), |config| {
+            let error = restart_server_impl_with(&state, Some("vulkan"), None, |config| {
                 let saved = AppConfig::read().unwrap();
                 assert_eq!(&saved, config);
                 assert_eq!(saved.zenzai.backend, "vulkan");
+                assert_eq!(saved.zenzai.model, shared::zenzai::MODEL_V32_SMALL);
                 assert_eq!(saved.zenzai.profile, "latest profile");
                 anyhow::bail!("injected restart failure")
             })
@@ -939,6 +1099,7 @@ mod tests {
             assert_eq!(error.to_string(), "injected restart failure");
             let settings = get_zenzai_settings_impl(&state);
             assert_eq!(settings.zenzai.backend, "vulkan");
+            assert_eq!(settings.zenzai.model, shared::zenzai::MODEL_V32_SMALL);
             assert!(settings.backend_restart_pending);
         }
     }
@@ -947,7 +1108,7 @@ mod tests {
     fn completing_old_restart_does_not_clear_new_attempt() {
         let temp = tempfile::tempdir().unwrap();
         let _appdata = AppDataGuard::set(temp.path());
-        let path = PendingZenzaiRestart::path("vulkan").unwrap();
+        let path = PendingZenzaiRestart::path("vulkan", shared::zenzai::MODEL_V32_SMALL).unwrap();
         let old = PendingZenzaiRestart::write(&path).unwrap();
         let newer = PendingZenzaiRestart::write(&path).unwrap();
 
@@ -964,19 +1125,31 @@ mod tests {
         let _appdata = AppDataGuard::set(temp.path());
         let mut current = AppConfig::default();
         current.zenzai.backend = "vulkan".into();
+        current.zenzai.model = shared::zenzai::MODEL_V32_SMALL.into();
         current.write().unwrap();
-        PendingZenzaiRestart::write(&PendingZenzaiRestart::path("vulkan").unwrap()).unwrap();
+        PendingZenzaiRestart::write(
+            &PendingZenzaiRestart::path("vulkan", shared::zenzai::MODEL_V32_SMALL).unwrap(),
+        )
+        .unwrap();
         // Prepare CPU, then simulate the settings process closing before saving it.
-        PendingZenzaiRestart::write(&PendingZenzaiRestart::path("cpu").unwrap()).unwrap();
+        PendingZenzaiRestart::write(
+            &PendingZenzaiRestart::path("cpu", shared::zenzai::MODEL_V35_XSMALL).unwrap(),
+        )
+        .unwrap();
 
         let state = test_state();
         let settings = get_zenzai_settings_impl(&state);
         assert_eq!(settings.zenzai.backend, "vulkan");
         assert!(settings.backend_restart_pending);
-        let error = restart_server_impl_with(&state, Some("vulkan"), |config| {
-            assert_eq!(config.zenzai.backend, "vulkan");
-            anyhow::bail!("retry reached the restart step");
-        })
+        let error = restart_server_impl_with(
+            &state,
+            Some("vulkan"),
+            Some(shared::zenzai::MODEL_V32_SMALL),
+            |config| {
+                assert_eq!(config.zenzai.backend, "vulkan");
+                anyhow::bail!("retry reached the restart step");
+            },
+        )
         .unwrap_err();
         assert_eq!(error.to_string(), "retry reached the restart step");
     }
@@ -990,11 +1163,11 @@ mod tests {
         // but writing the default config with the new backend cannot succeed.
         fs::write(temp.path().join("Azookey"), "not a directory").unwrap();
 
-        let error = restart_server_impl_with(&state, Some("vulkan"), |_| {
+        let error = restart_server_impl_with(&state, Some("vulkan"), None, |_| {
             panic!("must not restart when the backend could not be saved");
         })
         .expect_err("settings must be saved before the restart");
-        assert_eq!(error.to_string(), "Failed to save Zenzai backend");
+        assert_eq!(error.to_string(), "Failed to save Zenzai settings");
         assert!(!*state.server_config_dirty.lock().unwrap());
         assert!(!get_zenzai_settings_impl(&state).backend_restart_pending);
     }

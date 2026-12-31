@@ -179,14 +179,17 @@ fn start_server(server_path: &Path, config: &AppConfig) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .context("Server executable directory not found")?;
+    let (backend, model) = shared::zenzai::server_runtime(install_dir, config);
     let backend_path = install_dir.join(shared::zenzai_backend_dir(
         install_dir,
-        &config.zenzai.backend,
+        backend,
         shared::zenzai_cpu_avx2_supported(),
     ));
     let path = prepend_to_path(&backend_path);
 
     Command::new(server_path)
+        .env("AZOOKEY_RUNTIME_BACKEND", backend)
+        .env("AZOOKEY_RUNTIME_MODEL", model)
         .current_dir(install_dir)
         .env("AZOOKEY_ZENZAI_CPU_SUPPORTED", zenzai_cpu_supported_env())
         .env("PATH", path)

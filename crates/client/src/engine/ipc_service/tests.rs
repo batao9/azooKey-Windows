@@ -884,11 +884,6 @@ fn response_arriving_after_cancel_cannot_complete_old_request() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime should initialize");
     let late_delivery_failed = runtime.block_on(async {
         let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-        let late_sender = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            sender.send(()).is_err()
-        });
-
         let result = await_rpc_with_deadline(
             "fault_late_response",
             Duration::from_millis(5),
@@ -899,10 +894,11 @@ fn response_arriving_after_cancel_cannot_complete_old_request() {
             },
         )
         .await;
-        assert!(result.is_err());
-        // The response receiver was part of the cancelled RPC future.
-        // A late response has no route back into client state.
-        late_sender.await.expect("late sender task should finish")
+        let error = result.expect_err("the pending RPC should hit its deadline");
+        assert!(error.downcast_ref::<IpcDeadlineExceeded>().is_some());
+        // Send only after cancellation. Two timers can both expire before a
+        // loaded runner polls the RPC again, making their order unreliable.
+        sender.send(()).is_err()
     });
 
     assert!(late_delivery_failed);

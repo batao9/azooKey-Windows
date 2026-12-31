@@ -97,7 +97,6 @@ function Assert-InstallPayload {
         "llama_cpu_avx2\ggml-base.dll",
         "llama_cpu_avx2\ggml-cpu.dll",
         "llama_cpu_avx2\ggml-rpc.dll",
-        "llama_cpu_avx2\llava_shared.dll",
         "llama_cuda",
         "llama_vulkan"
     )
@@ -109,6 +108,9 @@ function Assert-InstallPayload {
         }
     }
 
+    if ((Get-FileHash -LiteralPath (Join-Path $InstallLocation "zenz.gguf")).Hash -ne "47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b") {
+        throw "Invalid bundled Zenz v3.5-xsmall model"
+    }
     $task = Get-ScheduledTask -TaskName "Azookey Startup" -ErrorAction Stop
     $launcherPath = Join-Path $InstallLocation "launcher.exe"
     $taskExecutable = [Environment]::ExpandEnvironmentVariables($task.Actions[0].Execute).Trim('"')

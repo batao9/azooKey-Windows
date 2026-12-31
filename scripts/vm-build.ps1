@@ -27,7 +27,6 @@ $env:GITHUB_REF_NAME = $BuildBranch
 
 $LLAMA_CUDA_URL = "https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-cuda-cu12.4-x64.zip"
 $LLAMA_VULKAN_URL = "https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-vulkan-x64.zip"
-$ZENZ_MODEL_URL = "https://huggingface.co/Miwa-Keita/zenz-v3-small-gguf/resolve/main/ggml-model-Q5_K_M.gguf"
 $downloadAllAssets = $env:DOWNLOAD_ALL_ASSETS -eq "1"
 $cacheRoot = if ($CacheRootBase64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CacheRootBase64)) } else { Join-Path $env:LOCALAPPDATA 'Azookey\vm-cache' }
 
@@ -110,7 +109,6 @@ Sync-GuestClock -TimestampUtc $HostTimestampUtc
 $llamaCpuDir = Join-Path $SourceDir "llama_cpu"
 $llamaCudaDir = Join-Path $SourceDir "llama_cuda"
 $llamaVulkanDir = Join-Path $SourceDir "llama_vulkan"
-$zenzPath = Join-Path $SourceDir "zenz.gguf"
 $emojiDictDir = Join-Path $SourceDir "server-swift\\azooKey_emoji_dictionary_storage\\EmojiDictionary"
 $mainDictDir = Join-Path $SourceDir "server-swift\\azooKey_dictionary_storage\\Dictionary"
 
@@ -135,16 +133,6 @@ if ($downloadAllAssets) {
       Download-Extract -Url $LLAMA_VULKAN_URL -DestFolder $llamaVulkanDir
     }
   }
-  if (!(Test-Path $zenzPath)) {
-    $cachedZenzPath = Join-Path $cacheRoot "zenz.gguf"
-    if (Test-Path $cachedZenzPath) {
-      Copy-Item $cachedZenzPath -Destination $zenzPath -Force
-      Write-Host "reused zenz model from cache"
-    } else {
-      Write-Host "downloading zenz model"
-      Invoke-WebRequest -Uri $ZENZ_MODEL_URL -OutFile $zenzPath
-    }
-  }
 } else {
   # Fast local build mode: create minimum assets required by post_build copy steps.
   New-Item -Path $llamaCudaDir -ItemType Directory -Force | Out-Null
@@ -160,15 +148,9 @@ if ($downloadAllAssets) {
       Copy-Item (Join-Path $llamaCpuDir "llama.dll") -Destination (Join-Path $llamaVulkanDir "llama.dll") -Force
     }
   }
-  if (!(Test-Path $zenzPath)) {
-    $cachedZenzPath = Join-Path $cacheRoot "zenz.gguf"
-    if (Test-Path $cachedZenzPath) {
-      Copy-Item $cachedZenzPath -Destination $zenzPath -Force
-    } else {
-      New-Item -Path $zenzPath -ItemType File -Force | Out-Null
-    }
-  }
 }
+
+Copy-ZenzCpuModel -CacheRoot $cacheRoot -SourceDir $SourceDir | Out-Null
 
 Copy-Item (Join-Path $llamaCpuDir "llama.lib") -Destination (Join-Path $SourceDir "server-swift") -Force
 

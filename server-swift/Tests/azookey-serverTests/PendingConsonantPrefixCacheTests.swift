@@ -541,7 +541,7 @@ struct PendingConsonantPrefixCacheTests {
                 config = [
                     "enable": true,
                     "backend": "cpu",
-                    "modelFilename": modelURL.lastPathComponent,
+                    "customModelURL": modelURL,
                     "rightContextSupported": modelURL.lastPathComponent == "zenz-v3.2-small.gguf",
                     "profile": "",
                     "context": "",

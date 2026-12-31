@@ -564,3 +564,45 @@ fn missing_appdata_returns_config_error() {
 
     assert!(matches!(error, ConfigError::MissingAppData));
 }
+
+#[test]
+fn legacy_and_invalid_zenzai_model_fields_are_normalized_on_load() {
+    use super::migration::parse_config;
+    let path = Path::new("settings.json");
+
+    // Legacy CPU settings (no model field) -> v3.5-xsmall.
+    let cpu_legacy = parse_config(
+        path,
+        r#"{ "version": "0.1.3", "zenzai": { "enable": true, "profile": "", "backend": "cpu" } }"#,
+    )
+    .unwrap();
+    assert_eq!(cpu_legacy.zenzai.backend, "cpu");
+    assert_eq!(cpu_legacy.zenzai.model, crate::zenzai::MODEL_V35_XSMALL);
+
+    // Legacy GPU settings (no model field or empty) -> v3.2-small.
+    for backend in ["cuda", "vulkan"] {
+        for model_snippet in ["", r#", "model": """#, r#", "model": "v3.5-xsmall""#] {
+            let json = format!(
+                r#"{{ "version": "0.1.3", "zenzai": {{ "enable": true, "profile": "", "backend": "{backend}"{model_snippet} }} }}"#
+            );
+            let parsed = parse_config(path, &json).unwrap();
+            assert_eq!(parsed.zenzai.backend, backend);
+            assert_eq!(parsed.zenzai.model, crate::zenzai::MODEL_V32_SMALL);
+        }
+    }
+
+    // Explicit CPU + v3.2-small is preserved; empty or unknown CPU model becomes v3.5-xsmall.
+    let cpu_v32 = parse_config(
+        path,
+        r#"{ "version": "0.1.3", "zenzai": { "enable": true, "profile": "", "backend": "cpu", "model": "v3.2-small" } }"#,
+    )
+    .unwrap();
+    assert_eq!(cpu_v32.zenzai.model, crate::zenzai::MODEL_V32_SMALL);
+
+    let cpu_empty = parse_config(
+        path,
+        r#"{ "version": "0.1.3", "zenzai": { "enable": true, "profile": "", "backend": "cpu", "model": "" } }"#,
+    )
+    .unwrap();
+    assert_eq!(cpu_empty.zenzai.model, crate::zenzai::MODEL_V35_XSMALL);
+}

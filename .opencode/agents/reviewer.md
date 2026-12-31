@@ -1,9 +1,6 @@
 ---
 description: azooKey-Windows の実装方式を先に評価し、重大な correctness、security、regression、reliability、IME 性能問題を選別する読み取り専用レビューエージェント
 mode: subagent
-model: openai/gpt-6.1-sol
-options:
-  reasoningEffort: xhigh
 permission:
   edit: deny
   task: deny

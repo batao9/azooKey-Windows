@@ -87,7 +87,7 @@ cp -Recurse -Force llama_cpu build
 if (Test-Path build/llama_cpu_avx2) { Remove-Item -Recurse -Force build/llama_cpu_avx2 }
 mkdir build/llama_cpu_avx2 -Force
 cp llama_cpu_avx2/*.dll build/llama_cpu_avx2
-foreach ($dll in @("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-rpc.dll", "llava_shared.dll")) {
+foreach ($dll in @("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-rpc.dll")) {
   if (!(Test-Path "build/llama_cpu_avx2/$dll" -PathType Leaf)) { throw "AVX2 CPU runtime DLL is missing: build/llama_cpu_avx2/$dll" }
 }
 cp -Recurse -Force llama_cuda build
@@ -101,6 +101,7 @@ cp -Recurse -Force target/azookey-english-dictionary/Dictionary build
 mkdir build/Dictionary/Reverse -Force
 cp target/azookey-reverse-dictionary/reverse-v2.bin build/Dictionary/Reverse
 
+if ((Get-FileHash zenz.gguf).Hash -ne "47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b") { throw "Invalid Zenz v3.5-xsmall Q8_0" }
 cp zenz.gguf build
 
 icacls build/azookey_windows.dll /grant "*S-1-15-2-1:(RX)"

@@ -95,10 +95,7 @@ function Initialize-SwiftTestEnvironment {
   $env:Path = $script:llamaCpuRuntimeDir + ";" + $env:Path
   Write-Host "prepared llama CPU runtime and linker input"
   if ($UseZenzaiModel) {
-    $model = Join-Path $cacheRoot 'zenz.gguf'
-    if (!(Test-Path -LiteralPath $model -PathType Leaf)) {
-      throw "Real Zenzai tests require the cached zenz.gguf model"
-    }
+    $model = Copy-ZenzCpuModel -CacheRoot $cacheRoot -SourceDir $SourceDir
     $env:AZOOKEY_ZENZAI_TEST_MODEL = $model
     Write-Host "real Zenzai test model sha256=$((Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash)"
   }
@@ -455,6 +452,7 @@ if (![string]::IsNullOrWhiteSpace($SwiftTestFilter) -and $SwiftTestFilter -ne "s
     # Opt-in research only: keep distribution URLs/runtime unchanged. Every
     # measurement launches a fresh process, in forward then reverse order.
     $models = @(
+      @('v3.5-xsmall', 'zenz-v3.5-xsmall-gguf', '3f1dd14ab8e172e9be09ed02b9772678b9b5705a', '47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b'),
       @('v3-small', 'zenz-v3-small-gguf', 'd48369e21adb9f49903eb7c54be1a1d9723eb805', '501f605d088f5b988791a00ae19ed46985ed7c48144f364b2f3f1f951c9b2083'),
       @('v3.2-small', 'zenz-v3.2-small-gguf', 'c67e03e07d215c869f591b274c1631170d3e11fe', '29c223d4c23327b80fd13ebb5ab2555057a46317997d5da391584ffbef0db673'),
       @('v3.2-xsmall', 'zenz-v3.2-xsmall-gguf', '4f5423f0fad41a73b1242eb96fe5c12ae4fdca83', '00c64b3d318045a708d0cad5434faccab10f5481a49e6362864551fd0995fa58')
@@ -464,8 +462,9 @@ if (![string]::IsNullOrWhiteSpace($SwiftTestFilter) -and $SwiftTestFilter -ne "s
       foreach ($model in $models) {
         $path = Join-Path $SourceDir ($model[0] + '.gguf')
         Write-Host "preparing Zenz evaluation model $($model[0]) revision=$($model[2])"
-        if ($model[0] -eq 'v3-small' -and $savedModel) {
-          Copy-Item -LiteralPath $savedModel -Destination $path
+        if ($model[0] -eq 'v3.5-xsmall') {
+          $bundled = if ($savedModel) { $savedModel } else { Copy-ZenzCpuModel -CacheRoot $cacheRoot -SourceDir $SourceDir }
+          Copy-Item -LiteralPath $bundled -Destination $path
         } else {
           & curl.exe --fail --location --connect-timeout 15 --max-time 120 --output $path "https://huggingface.co/Miwa-Keita/$($model[1])/resolve/$($model[2])/ggml-model-Q5_K_M.gguf"
           if ($LASTEXITCODE -ne 0) { throw "Zenz model download failed: $LASTEXITCODE" }
@@ -475,7 +474,7 @@ if (![string]::IsNullOrWhiteSpace($SwiftTestFilter) -and $SwiftTestFilter -ne "s
         Write-Host "ZENZ_MODEL_ID name=$($model[0]) revision=$($model[2]) sha256=$hash bytes=$((Get-Item -LiteralPath $path).Length)"
       }
       $run = 0
-      foreach ($index in @(0, 1, 2, 2, 1, 0)) {
+      foreach ($index in @(0, 1, 2, 3, 3, 2, 1, 0)) {
         $env:AZOOKEY_ZENZAI_TEST_MODEL = Join-Path $SourceDir ($models[$index][0] + '.gguf')
         $env:AZOOKEY_ZENZ_EVALUATION_OUTPUT = Join-Path $SourceDir "zenz-evaluation-$run.json"
         Invoke-SwiftPackageTests -SwiftSourceDir $swiftSourceDir -TestFilter $SwiftTestFilter -Iterations 1

@@ -1,0 +1,12 @@
+diff --git a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
+--- a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
++++ b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
+@@ -79,2 +79,3 @@
+         var params = ctx_params
++        params.n_ctx = min(params.n_ctx, UInt32(clamping: llama_model_n_ctx_train(model)))
+         #if ZenzaiCPU
+@@ -100,3 +101,4 @@
+         llama_free(self.context)
+         var params = Self.ctx_params
++        params.n_ctx = min(params.n_ctx, UInt32(clamping: llama_model_n_ctx_train(self.model)))
+         #if ZenzaiCPU

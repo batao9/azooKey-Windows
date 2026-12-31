@@ -18,7 +18,7 @@ Push the current branch and create a review-ready PR to `master` when no matchin
 
 ## CI and review follow-up
 
-- Check `gh pr view <number> --json statusCheckRollup,mergeStateStatus,reviewDecision,reviews,comments,url`, inline comments/threads, and `gh pr checks`. Confirm serious inline findings apply to the current PR head SHA.
+- Check PR status, checks, reviews, and inline comments/threads using the active harness's PR/CI tools when available (or `gh pr view <number> --json statusCheckRollup,mergeStateStatus,reviewDecision,reviews,comments,url` and `gh pr checks` otherwise). Confirm serious inline findings apply to the current PR head SHA.
 - If a check fails, read its log, fix the root cause, run focused checks, commit and push the correction, then continue monitoring.
 - Treat blocking/high/major, `[must]`, correctness, regression, crash, data-loss, CI, and security findings as serious. Fix substantiated serious issues and add focused regression tests when useful. For installer/updater/security/privilege-boundary changes, request another read-only review when available. Do not chase nits or unsupported suggestions; explain a false positive with code evidence.
 - Before follow-up commits/pushes run `git diff --check` and relevant focused checks. Update the PR body with CI/review/VM facts when they change.

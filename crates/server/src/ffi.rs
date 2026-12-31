@@ -13,7 +13,8 @@ use std::{
     time::Instant,
 };
 
-const USE_ZENZAI: bool = true;
+static VERIFIED_MODEL: std::sync::OnceLock<Option<shared::zenzai::VerifiedModel>> =
+    std::sync::OnceLock::new();
 static HAS_ACTIVE_COMPOSITION: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct RawComposingText {
@@ -234,8 +235,21 @@ fn ffi_text_result(scope: &str, result: *mut c_char) -> Result<String, String> {
 
 pub(crate) fn initialize(path: &str) -> Result<(), String> {
     let path = cstring_from_input("Initialize.path", path)?;
+    // The launcher has already selected the DLLs and model path. Revalidate
+    // and retain the verified handle for v3.2-small on both CPU and GPU so
+    // the file cannot be swapped before llama opens it.
+    let backend = std::env::var("AZOOKEY_RUNTIME_BACKEND").unwrap_or_default();
+    let model_env = std::env::var_os("AZOOKEY_RUNTIME_MODEL").map(std::path::PathBuf::from);
+    let (use_zenzai, verified) = shared::zenzai::validate_server_runtime_env(
+        &backend,
+        model_env.as_deref(),
+        shared::zenzai::open_verified,
+    );
+    if let Some(verified) = verified {
+        let _ = VERIFIED_MODEL.set(Some(verified));
+    }
     unsafe {
-        Initialize(path.as_ptr(), USE_ZENZAI);
+        Initialize(path.as_ptr(), use_zenzai);
         if GetConfigApplyStatus() != 1 {
             return Err("Swift engine initialization failed: bundled dictionary/config preparation did not succeed".to_string());
         }

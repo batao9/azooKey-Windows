@@ -35,7 +35,6 @@ const LLAMA_CPU_AVX2_REQUIRED_DLLS: &[&str] = &[
     "ggml-base.dll",
     "ggml-cpu.dll",
     "ggml-rpc.dll",
-    "llava_shared.dll",
 ];
 
 pub fn zenzai_backend_dir(

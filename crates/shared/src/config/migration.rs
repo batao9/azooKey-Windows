@@ -201,6 +201,9 @@ pub(super) fn parse_config(config_path: &Path, config_str: &str) -> Result<AppCo
         config.version = CONFIG_VERSION.to_string();
     }
 
+    config.zenzai.model =
+        crate::zenzai::effective_model(&config.zenzai.backend, &config.zenzai.model).to_string();
+
     repair_mojibake_default_romaji_table(&mut config);
 
     Ok(config)

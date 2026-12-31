@@ -46,7 +46,7 @@ func rightContextEvaluation() async throws {
         }
         KanaKanjiConverterEngineRuntime.configure(gpuLayerCount: 0)
         converter = KanaKanjiConverter(dictionaryURL: dictionary, preloadDictionary: true)
-        config = ["enable": true, "backend": "cpu", "rightContextSupported": true, "modelFilename": model.lastPathComponent]
+        config = ["enable": true, "backend": "cpu", "rightContextSupported": true, "customModelURL": model]
         execURL = model.deletingLastPathComponent()
         currentLearningType = .nothing; currentInputStyle = .roman2kana; currentRomajiInputTable = .defaultRomanToKana
         learningCandidateCache.removeAll()

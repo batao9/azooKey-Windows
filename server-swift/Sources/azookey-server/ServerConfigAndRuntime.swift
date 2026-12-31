@@ -82,7 +82,7 @@ func normalizedZenzaiBackend(_ backend: String?) -> String {
 
 private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> Bool {
     let normalizedBackend = normalizedZenzaiBackend(backend)
-    return zenzaiEnabled && !normalizedBackend.isEmpty && normalizedBackend != "cpu"
+    return zenzaiEnabled && (normalizedBackend == "cuda" || normalizedBackend == "vulkan")
 }
 
 // Last configuration dispatched to the SDK, not a detected offload result.
@@ -92,7 +92,7 @@ private func shouldOffloadZenzaiToGpu(zenzaiEnabled: Bool, backend: String?) -> 
         zenzaiEnabled: currentRuntimeZenzaiEnabled(),
         backend: serverState.config["backend"] as? String
     )
-    let layers: Int32 = shouldOffloadToGpu ? Int32.max : 0
+    let layers: Int32 = shouldOffloadToGpu && serverState.config["customModelURL"] is URL ? Int32.max : 0
     if serverState.hasConfiguredEngineRuntimeGpuLayerCount && serverState.engineRuntimeGpuLayerCount == layers {
         return
     }
@@ -177,6 +177,7 @@ private struct ZenzaiSettings: Decodable {
     let enable: Bool?
     let profile: String?
     let backend: String?
+    let model: String?
 }
 
 private struct UserDictionarySettings: Decodable {
@@ -357,14 +358,18 @@ func effectiveZenzaiRuntimeEnabled(
 }
 
 @MainActor func currentZenzaiModelURL() -> URL {
-    serverState.execURL.appendingPathComponent((serverState.config["modelFilename"] as? String) ?? "zenz.gguf")
+    (serverState.config["customModelURL"] as? URL) ?? serverState.execURL.appendingPathComponent("zenz.gguf")
 }
 
-@MainActor func selectZenzaiModel() {
-    let filename = "zenz-v3.2-small.gguf"
-    let supported = FileManager.default.fileExists(atPath: serverState.execURL.appendingPathComponent(filename).path)
-    serverState.config["modelFilename"] = supported ? filename : "zenz.gguf"
-    serverState.config["rightContextSupported"] = supported
+@MainActor func selectZenzaiModel(verifiedModel: URL? = nil) {
+    let backend = normalizedZenzaiBackend(serverState.config["backend"] as? String)
+    let isV32 = verifiedModel?.lastPathComponent == "zenz-v3.2-small.gguf"
+    let isGpuBackend = backend == "cuda" || backend == "vulkan"
+    serverState.config["customModelURL"] = isV32 ? verifiedModel : nil
+    serverState.config["rightContextSupported"] = isV32
+    if !isV32 || !isGpuBackend {
+        serverState.config["backend"] = "cpu"
+    }
 }
 
 struct ZenzaiDiagnosticSnapshot {
@@ -500,15 +505,15 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
     serverState.config["enable"] = false
     serverState.config["profile"] = ""
+    let modelRejected = (serverState.config["runtimeModelRejected"] as? Bool) == true
     // The launcher binds the runtime DLL directory for this process. Ordinary
     // settings reloads must not switch it, including after a failed restart.
     if startingUp {
-        serverState.config["backend"] = loadedSettings?.zenzai?.backend ?? "cpu"
+        let env = ProcessInfo.processInfo.environment
+        serverState.config["backend"] = modelRejected ? "cpu" : (env["AZOOKEY_RUNTIME_BACKEND"] ?? "cpu")
+        let startupModel = modelRejected ? nil : env["AZOOKEY_RUNTIME_MODEL"].map { URL(fileURLWithPath: $0) }
+        selectZenzaiModel(verifiedModel: startupModel)
     }
-    // The explicit v3.2 asset may coexist with legacy zenz.gguf. Resolve only
-    // on config reload; no filesystem access is added to the key path. Legacy
-    // assets never receive the v3.2-only right-context tag.
-    selectZenzaiModel()
     serverState.config["experimentalTypoCorrection"] = false
     serverState.config["experimentalMixedInput"] = false
     serverState.config["englishDictionary"] = true
@@ -522,7 +527,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
 
         if let zenzai = settings.zenzai {
             if let enableValue = zenzai.enable {
-                serverState.config["enable"] = enableValue
+                serverState.config["enable"] = enableValue && !modelRejected
             }
 
             if let profileValue = zenzai.profile {
@@ -652,6 +657,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
     invalidateCachedEnvironment()
     invalidatePendingConsonantPrefixCache(bumpGeneration: true)
     serverLog("INFO", "Initialize: start path=\(path) use_zenzai=\(use_zenzai)")
+    serverState.config["runtimeModelRejected"] = !use_zenzai
     serverState.execURL = URL(filePath: path)
     serverState.converterDictionaryURL = serverState.execURL.appendingPathComponent("Dictionary")
     serverState.converterBaseDictionaryURL = serverState.converterDictionaryURL

@@ -130,7 +130,8 @@ fn restart_delay_after_server_exit(
 fn start_server_process(install_dir: &Path, cpu_backend_supported: bool) -> anyhow::Result<Child> {
     let config = load_config();
     let cpu_avx2_supported = zenzai_cpu_avx2_supported();
-    let resolved_backend_dir = backend_dir_for_install(install_dir, &config, cpu_avx2_supported);
+    let (backend, model) = shared::zenzai::server_runtime(install_dir, &config);
+    let resolved_backend_dir = zenzai_backend_dir(install_dir, backend, cpu_avx2_supported);
 
     if config.zenzai.enable && config.zenzai.backend == "cpu" && !cpu_backend_supported {
         eprintln!("[launcher] CPU backend requires AVX support. Zenzai will fall back to standard conversion.");
@@ -138,6 +139,9 @@ fn start_server_process(install_dir: &Path, cpu_backend_supported: bool) -> anyh
 
     let mut command =
         process_command_with_backend(install_dir, "azookey-server.exe", resolved_backend_dir)?;
+    command
+        .env("AZOOKEY_RUNTIME_BACKEND", backend)
+        .env("AZOOKEY_RUNTIME_MODEL", model);
     command.env(
         "AZOOKEY_ZENZAI_CPU_SUPPORTED",
         if cpu_backend_supported { "1" } else { "0" },

@@ -89,6 +89,7 @@ export interface ZenzaiConfig {
     enable: boolean;
     profile: string;
     backend: string;
+    model: string;
 }
 
 export interface ShortcutConfig {

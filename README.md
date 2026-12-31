@@ -97,7 +97,9 @@ Zenzai は文脈を利用して変換候補を生成します。設定画面で�
 | **CUDA** | NVIDIA GPU 専用です。[CUDA Toolkit 12 系](https://developer.nvidia.com/cuda-toolkit-archive) のランタイムが必要です。 |
 | **CPU** | AVX 対応 CPU が必要です。対応環境では AVX2 版を自動選択します。AVX 非対応の場合は標準変換を使用します。 |
 
-同梱モデルは Zenz v3-small です。対応する `zenz-v3.2-small.gguf` が `zenz.gguf` と同じディレクトリにある場合は、カーソルの右側の文脈も利用できます。
+CPU では同梱の [Zenz v3.5-xsmall Q8_0](https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf)（`zenz.gguf`）を使用します。CUDA / Vulkan では右文脈に対応する [Zenz v3.2-small Q5_K_M](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)（70.45 MiB）を設定画面から取得し、「保存して適用」を押してください。両モデルは Miwa-Keita 作、[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) です。
+
+GPU 設定のまま更新した場合、`%APPDATA%\Azookey\models\zenz-v3.2-small.gguf`、次にインストール先直下の同名ファイルを SHA-256 で確認します。一致しない場合は設定を保持して CPU に切り替えます。ユーザー領域のモデルはアンインストール後も残ります。設定画面で削除・再取得できます。使用中のため削除できない場合は先に CPU に切り替えてください。
 
 ### ユーザー辞書
 

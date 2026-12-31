@@ -56,6 +56,7 @@ struct HotPathDiagnosticsTests {
 
             config["enable"] = true
             config["backend"] = "cuda"
+            selectZenzaiModel(verifiedModel: execURL.appendingPathComponent("zenz-v3.2-small.gguf"))
             configureEngineRuntime()
             #expect(engineRuntimeGpuLayerCount == Int32.max)
             let afterCuda = hotPathDiagnostics.engineRuntimeConfigureCallCount

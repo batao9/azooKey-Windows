@@ -15,7 +15,9 @@ if (!existsSync(join(dir, ".git"))) {
 }
 git("-c", "core.autocrlf=false", "checkout", "--force", "--detach", revision);
 // A Windows checkout can have CRLF even though the pinned sources use LF.
-const patch = readFileSync(join(root, "ConverterSupport", "learning.patch"), "utf8");
-execFileSync("git", ["apply", "-"], { cwd: dir, input: patch.replaceAll("\r\n", "\n") });
+for (const name of ["learning.patch", "zenz-context.patch"]) {
+    const patch = readFileSync(join(root, "ConverterSupport", name), "utf8");
+    execFileSync("git", ["apply", "-"], { cwd: dir, input: patch.replaceAll("\r\n", "\n") });
+}
 copyFileSync(join(root, "ConverterSupport", "LearningWriter.swift"),
     join(dir, "Sources", "KanaKanjiConverterModule", "DictionaryManagement", "LearningWriter.swift"));
