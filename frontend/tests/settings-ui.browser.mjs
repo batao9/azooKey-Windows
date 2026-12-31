@@ -20,6 +20,19 @@ function installMock() {
     const effectiveModel = (backend, model) => (backend === "cuda" || backend === "vulkan" || model === "v3.2-small") ? "v3.2-small" : "v3.5-xsmall";
     window.settingsTest = { config, checks: 0, writes: 0, updateStarts: 0, failStart: false, holdStart: false, failCheck: false, failSave: false, failLoad: sessionStorage.getItem("failSettingsLoad") === "true", available: true, holdSave: false, jevApiKeySaved: false, keyChecks: 0, keyCheckArgs: [], holdKeyCheck: false, keyCheckError: null, links: [], callbacks: {}, listeners: {}, nextCallback: 0, destroys: 0 };
     Object.assign(window.settingsTest, { restartBackends: [], restartModels: [], holdRestart: false, failRestart: false, backendRestartPending: false, restartMarkerReason: null });
+    Object.assign(window.settingsTest, {
+        defaultImeStatus: { state: "not_default", registered: true, enabled: true, is_default: false, detail: null },
+        defaultImeStatusCalls: 0,
+        failDefaultImeStatus: false,
+        pendingDefaultImeStatusResolvers: [],
+        holdDefaultImeStatus: false,
+        setDefaultImeCalls: 0,
+        holdSetDefaultIme: false,
+        failSetDefaultIme: false,
+        partialFailSetDefaultIme: false,
+        openKeyboardSettingsCalls: 0,
+        failOpenKeyboardSettings: false,
+    });
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" } },
@@ -130,6 +143,46 @@ function installMock() {
                     state.restartMarkerReason = null;
                     return true;
                 case "reset_learning_history": return { reset: true, server_applied: true };
+                case "get_default_ime_status": {
+                    state.defaultImeStatusCalls++;
+                    if (state.holdDefaultImeStatus) {
+                        return new Promise((resolve, reject) => {
+                            state.pendingDefaultImeStatusResolvers.push({ resolve, reject });
+                        });
+                    }
+                    if (state.failDefaultImeStatus) throw new Error("mock default ime status failure");
+                    return structuredClone(state.defaultImeStatus);
+                }
+                case "set_default_ime": {
+                    state.setDefaultImeCalls++;
+                    while (state.holdSetDefaultIme) await new Promise((resolve) => setTimeout(resolve, 20));
+                    if (state.failSetDefaultImeAfterMutation) {
+                        state.defaultImeStatus = { state: "default", registered: true, enabled: true, is_default: true, detail: null };
+                        throw new Error("mock readback failure after mutation");
+                    }
+                    if (state.failSetDefaultIme) throw new Error("mock set default ime failure");
+                    if (state.partialFailSetDefaultIme) {
+                        state.defaultImeStatus = { state: "not_default", registered: true, enabled: true, is_default: false, detail: null };
+                        return {
+                            applied: false,
+                            enabled_now: true,
+                            status: structuredClone(state.defaultImeStatus),
+                            message: "azooKey を有効にしましたが、既定の IME への変更を確認できませんでした。",
+                        };
+                    }
+                    state.defaultImeStatus = { state: "default", registered: true, enabled: true, is_default: true, detail: null };
+                    return {
+                        applied: true,
+                        enabled_now: false,
+                        status: structuredClone(state.defaultImeStatus),
+                        message: null,
+                    };
+                }
+                case "open_windows_keyboard_settings": {
+                    state.openKeyboardSettingsCalls++;
+                    if (state.failOpenKeyboardSettings) throw new Error("mock open settings failure");
+                    return null;
+                }
                 default: throw new Error(`Unmocked command: ${command}`);
             }
         },
@@ -537,6 +590,119 @@ test("settings layout, editing safety, navigation and update badge", async () =>
 
         await page.getByRole("link", { name: "入力と文字", exact: true }).click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
+        await page.getByRole("heading", { name: "Windows の既定の IME", exact: true }).waitFor();
+        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+        const setDefaultButton = page.getByRole("button", { name: "既定の IME に設定", exact: true });
+        const openWindowsSettingsButton = page.getByRole("button", { name: "Windows の設定を開く", exact: true });
+        assert.ok(await setDefaultButton.isEnabled());
+        const writesBeforeDefaultIme = await page.evaluate(() => window.settingsTest.writes);
+
+        // Partial failure shows message and allows retry without saving settings.json.
+        await page.evaluate(() => { window.settingsTest.partialFailSetDefaultIme = true; });
+        await setDefaultButton.click();
+        await page.getByRole("alert").filter({ hasText: "azooKey を有効にしましたが、既定の IME への変更を確認できませんでした。" }).waitFor();
+        assert.ok(await setDefaultButton.isEnabled(), "partial failure must allow retry");
+
+        // Double-click protection and confirmed readback transition to default.
+        await page.evaluate(() => {
+            window.settingsTest.partialFailSetDefaultIme = false;
+            window.settingsTest.holdSetDefaultIme = true;
+        });
+        await setDefaultButton.click();
+        const settingButton = page.getByRole("button", { name: "設定中…", exact: true });
+        await settingButton.waitFor();
+        assert.ok(await settingButton.isDisabled());
+        await settingButton.evaluate((button) => button.click());
+        // Focus events during mutation must not race the active set_default_ime call.
+        const statusCallsDuringMutation = await page.evaluate(() => {
+            window.dispatchEvent(new Event("focus"));
+            return window.settingsTest.defaultImeStatusCalls;
+        });
+        await page.evaluate(() => { window.settingsTest.holdSetDefaultIme = false; });
+        await page.getByText("azooKey が既定の IME に設定されています。", { exact: true }).waitFor();
+        assert.ok(await page.getByRole("button", { name: "設定済み", exact: true }).isDisabled());
+        assert.equal(await page.evaluate(() => window.settingsTest.setDefaultImeCalls), 2, "only the partial-failure call and its single retry may run");
+        assert.equal(await page.evaluate(() => window.settingsTest.defaultImeStatusCalls), statusCallsDuringMutation, "focus during mutation must not trigger a competing refresh");
+        assert.equal(await page.evaluate(() => window.settingsTest.writes), writesBeforeDefaultIme, "default IME actions must not save settings.json");
+
+        // Focus refresh updates status and discards stale out-of-order responses.
+        await page.evaluate(() => {
+            window.settingsTest.holdDefaultImeStatus = true;
+            window.settingsTest.pendingDefaultImeStatusResolvers = [];
+            window.dispatchEvent(new Event("focus"));
+            window.dispatchEvent(new Event("focus"));
+        });
+        await page.waitForFunction(() => window.settingsTest.pendingDefaultImeStatusResolvers.length === 2);
+        await page.evaluate(() => {
+            const [older, newer] = window.settingsTest.pendingDefaultImeStatusResolvers;
+            newer.resolve({ state: "not_default", registered: true, enabled: true, is_default: false, detail: null });
+            older.resolve({ state: "default", registered: true, enabled: true, is_default: true, detail: null });
+            window.settingsTest.holdDefaultImeStatus = false;
+            window.settingsTest.pendingDefaultImeStatusResolvers = [];
+        });
+        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+
+        // Unregistered state disables the set button.
+        await page.evaluate(() => {
+            window.settingsTest.defaultImeStatus = { state: "not_registered", registered: false, enabled: false, is_default: false, detail: null };
+            window.dispatchEvent(new Event("focus"));
+        });
+        await page.getByText("azooKey が Windows に登録されていません。インストーラーを実行して登録してください。", { exact: true }).waitFor();
+        assert.ok(await setDefaultButton.isDisabled());
+
+        // Unknown and error states expose retry button.
+        await page.evaluate(() => {
+            window.settingsTest.defaultImeStatus = { state: "unknown", registered: true, enabled: true, is_default: false, detail: "Windows から既定の IME を判別できませんでした。" };
+            window.dispatchEvent(new Event("focus"));
+        });
+        await page.getByRole("alert").filter({ hasText: "Windows から既定の IME を判別できませんでした。" }).waitFor();
+        assert.ok(await page.getByRole("button", { name: "再確認", exact: true }).isEnabled());
+        assert.ok(await setDefaultButton.isEnabled());
+
+        await page.evaluate(() => {
+            window.settingsTest.failDefaultImeStatus = true;
+            window.dispatchEvent(new Event("focus"));
+        });
+        await page.getByRole("alert").filter({ hasText: "mock default ime status failure" }).waitFor();
+        assert.ok(await setDefaultButton.isDisabled());
+        await page.evaluate(() => {
+            window.settingsTest.failDefaultImeStatus = false;
+            window.settingsTest.defaultImeStatus = { state: "not_default", registered: true, enabled: true, is_default: false, detail: null };
+        });
+        await page.getByRole("button", { name: "再確認", exact: true }).click();
+        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+
+        // Indeterminate setter rejection (e.g. readback failure after Windows state changed)
+        // must discard stale pre-mutation status and expose a fresh recheck action.
+        await page.evaluate(() => { window.settingsTest.failSetDefaultImeAfterMutation = true; });
+        await setDefaultButton.click();
+        await page.getByText("既定の IME を確認できませんでした。", { exact: true }).waitFor();
+        await page.getByRole("alert").filter({ hasText: "mock readback failure after mutation" }).waitFor();
+        assert.equal(await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).count(), 0, "stale status must be invalidated after indeterminate setter failure");
+        assert.ok(await setDefaultButton.isDisabled(), "setter stays disabled until recheck resolves indeterminate state");
+        await page.evaluate(() => { window.settingsTest.failSetDefaultImeAfterMutation = false; });
+        await page.getByRole("button", { name: "再確認", exact: true }).click();
+        await page.getByText("azooKey が既定の IME に設定されています。", { exact: true }).waitFor();
+        assert.ok(await page.getByRole("button", { name: "設定済み", exact: true }).isDisabled());
+        assert.equal(await page.getByRole("alert").filter({ hasText: "mock readback failure after mutation" }).count(), 0);
+
+        // Tauri native window focus event also refreshes default IME status.
+        await page.evaluate(async () => {
+            window.settingsTest.defaultImeStatus = { state: "not_default", registered: true, enabled: true, is_default: false, detail: null };
+            const focusListeners = Object.values(window.settingsTest.listeners).filter((listener) => listener.event === "tauri://focus");
+            if (focusListeners.length < 1) throw new Error("expected tauri://focus listener for DefaultImeSection");
+            await Promise.all(focusListeners.map((listener) => window.settingsTest.callbacks[listener.handler]({ event: listener.event, id: listener.handler, payload: {} })));
+        });
+        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+
+        // Opening Windows keyboard settings works and reports errors cleanly.
+        await openWindowsSettingsButton.click();
+        assert.equal(await page.evaluate(() => window.settingsTest.openKeyboardSettingsCalls), 1);
+        await page.evaluate(() => { window.settingsTest.failOpenKeyboardSettings = true; });
+        await openWindowsSettingsButton.click();
+        await page.getByText("Windows のキーボード設定を開けませんでした", { exact: true }).waitFor();
+        await page.evaluate(() => { window.settingsTest.failOpenKeyboardSettings = false; });
+
         await screenshot("input");
         await page.getByRole("link", { name: "変換と候補", exact: true }).click();
         await page.getByLabel("ライブ変換中の読みを表示", { exact: true }).waitFor();

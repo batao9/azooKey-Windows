@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SettingsRow, SettingsSection } from "@/components/settings-section";
+import { DefaultImeSection } from "@/components/default-ime-section";
 import { DebugSettings } from "@/components/debug-settings";
 import { RomajiEditor, normalizeRomajiRows, type RomajiRow } from "@/components/romaji-editor";
 import { Zenzai } from "@/pages/zenzai";
@@ -292,6 +293,7 @@ export const General = ({ page }: { page: "input" | "conversion" | "keys" | "adv
     return (
         <div className="settings-content">
             {page === "input" && <>
+                <DefaultImeSection />
                 <SettingsSection title="文字の入力">
                     {([
                         {
