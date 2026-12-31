@@ -1,3 +1,4 @@
+mod default_ime;
 mod gpu_model;
 mod ipc;
 mod jev_api;
@@ -702,7 +703,10 @@ pub fn run() {
             gpu_model::download_gpu_model,
             gpu_model::cancel_gpu_model,
             gpu_model::delete_gpu_model,
-            reset_learning_history
+            reset_learning_history,
+            default_ime::get_default_ime_status,
+            default_ime::set_default_ime,
+            default_ime::open_windows_keyboard_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
