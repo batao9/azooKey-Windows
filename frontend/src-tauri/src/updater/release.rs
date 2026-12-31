@@ -57,6 +57,15 @@ pub(super) fn http_client() -> Result<reqwest::Client> {
         .context("failed to build HTTP client")
 }
 
+pub(super) fn has_env_override() -> bool {
+    env::var(RELEASE_API_URL_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+        || env::var(CURRENT_VERSION_ENV)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
 pub(super) fn release_api_url() -> String {
     env::var(RELEASE_API_URL_ENV)
         .ok()
@@ -87,7 +96,7 @@ pub(super) fn update_check_response(release: &GithubRelease) -> Result<UpdateChe
         latest_tag: release.tag_name.clone(),
         release_name: release.name.clone(),
         release_url: release.html_url.clone(),
-        update_available: latest > current,
+        update_available: latest.cmp_precedence(&current) == std::cmp::Ordering::Greater,
     })
 }
 

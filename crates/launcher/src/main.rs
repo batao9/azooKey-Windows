@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod update_check;
+
 use shared::{
     launcher_pipe_path, zenzai_backend_dir, zenzai_cpu_avx2_supported,
     zenzai_cpu_backend_supported, AppConfig,
@@ -52,6 +54,7 @@ fn main() -> anyhow::Result<()> {
     // Reserve the session-specific pipe before starting either child. A duplicate
     // launcher (or an ACL failure) must fail without launching more processes.
     start_launcher_command_listener(command_tx, launcher_pipe_path()?)?;
+    update_check::spawn_background_update_checker();
 
     let server_exe_path = exe_path.clone();
     let server_handle = thread::spawn(move || {

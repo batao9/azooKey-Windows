@@ -16,18 +16,20 @@ pub enum InputMode {
 
 impl TextServiceFactory {
     pub fn update_lang_bar(&self) -> Result<()> {
-        // change the icon of the language bar item
-        let text_service = self.borrow()?;
-        let thread_mgr = text_service.thread_mgr()?;
+        // Clone COM references and drop the TextService borrow before calling
+        // RemoveItem/AddItem because TSF may synchronously reenter sink/item callbacks.
+        let (thread_mgr, langbar_item) = {
+            let text_service = self.borrow()?;
+            (
+                text_service.thread_mgr()?,
+                text_service.this::<ITfLangBarItemButton>()?,
+            )
+        };
 
         unsafe {
-            thread_mgr
-                .cast::<ITfLangBarItemMgr>()?
-                .RemoveItem(&text_service.this::<ITfLangBarItemButton>()?)?;
-
-            thread_mgr
-                .cast::<ITfLangBarItemMgr>()?
-                .AddItem(&text_service.this::<ITfLangBarItemButton>()?)?;
+            let langbar_mgr = thread_mgr.cast::<ITfLangBarItemMgr>()?;
+            langbar_mgr.RemoveItem(&langbar_item)?;
+            langbar_mgr.AddItem(&langbar_item)?;
         };
 
         Ok(())

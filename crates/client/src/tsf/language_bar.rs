@@ -1,8 +1,13 @@
 use std::{
+    collections::HashMap,
     env,
     os::windows::ffi::OsStrExt as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 use windows::{
     core::{w, IUnknown, Interface as _, BSTR, GUID, PCWSTR},
@@ -20,18 +25,19 @@ use windows::{
             },
         },
         UI::{
-            Shell::ShellExecuteW,
+            Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW},
             TextServices::{
                 ITfLangBarItemButton_Impl, ITfLangBarItemSink, ITfLangBarItem_Impl, ITfMenu,
                 ITfSource_Impl, TfLBIClick, GUID_LBI_INPUTMODE, TF_LANGBARITEMINFO,
-                TF_LBI_CLK_LEFT, TF_LBI_CLK_RIGHT, TF_LBI_STATUS_DISABLED, TF_LBI_STYLE_BTN_BUTTON,
+                TF_LBI_CLK_LEFT, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STATUS_DISABLED,
+                TF_LBI_STYLE_BTN_BUTTON, TF_LBI_TOOLTIP,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, LoadImageW, PostMessageW, RegisterClassW, SetForegroundWindow,
                 TrackPopupMenu, UnregisterClassW, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR,
-                MF_STRING, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
-                WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+                MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -46,7 +52,7 @@ use crate::{
 
 use anyhow::{Context as _, Result};
 
-use super::factory::TextServiceFactory_Impl;
+use super::factory::{TextServiceFactory, TextServiceFactory_Impl};
 
 const INFO: TF_LANGBARITEMINFO = TF_LANGBARITEMINFO {
     clsidService: GUID_TEXT_SERVICE,
@@ -56,10 +62,22 @@ const INFO: TF_LANGBARITEMINFO = TF_LANGBARITEMINFO {
     szDescription: [0; 32],
 };
 
+const IDI_MODE_KANA_BLACK: u16 = 102;
+const IDI_MODE_LATN_BLACK: u16 = 103;
+const IDI_MODE_KANA_WHITE: u16 = 104;
+const IDI_MODE_LATN_WHITE: u16 = 105;
+const IDI_MODE_KANA_BLACK_UPDATE: u16 = 106;
+const IDI_MODE_LATN_BLACK_UPDATE: u16 = 107;
+const IDI_MODE_KANA_WHITE_UPDATE: u16 = 108;
+const IDI_MODE_LATN_WHITE_UPDATE: u16 = 109;
+
 const SETTINGS_MENU_ID: usize = 1;
 const RESTART_SERVER_MENU_ID: usize = 2;
+const UPDATE_MENU_ID: usize = 3;
 const SETTINGS_APP_DIRNAME: &str = "Azookey";
 const SETTINGS_APP_FILENAME: &str = "frontend.exe";
+const SETTINGS_APP_ABOUT_PARAM: PCWSTR = w!("--page=about");
+const UPDATE_BADGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const SETTINGS_APP_INNO_UNINSTALL_SUBKEY: PCWSTR = w!(
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{80B746D4-D74D-4345-8F81-47E06BCAB515}_is1"
 );
@@ -70,6 +88,116 @@ const SETTINGS_APP_MAIN_BINARY_NAME_VALUE: PCWSTR = w!("MainBinaryName");
 
 static MENU_OWNER_WINDOW_CLASS_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Default)]
+struct UpdateBadgeCache {
+    available_version: Option<String>,
+    last_checked_at: Option<Instant>,
+}
+
+impl UpdateBadgeCache {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.last_checked_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= UPDATE_BADGE_CACHE_TTL)
+    }
+
+    #[cfg(test)]
+    fn refresh_if_needed<F>(&mut self, now: Instant, force: bool, reader: F) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        if force || self.is_expired(now) {
+            self.available_version = reader();
+            self.last_checked_at = Some(now);
+        }
+        self.available_version.clone()
+    }
+}
+
+fn update_badge_cache() -> &'static Mutex<UpdateBadgeCache> {
+    static CACHE: OnceLock<Mutex<UpdateBadgeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(UpdateBadgeCache::default()))
+}
+
+/// Memory-only read for latency-sensitive TSF getters (`GetIcon`, `GetTooltipString`).
+fn cached_available_update_version() -> Option<String> {
+    update_badge_cache()
+        .try_lock()
+        .ok()
+        .and_then(|cache| cache.available_version.clone())
+}
+
+pub(super) fn refresh_and_read_update_badge_version(force: bool) -> Option<String> {
+    let now = Instant::now();
+    {
+        let Ok(cache) = update_badge_cache().lock() else {
+            return None;
+        };
+        if !force && !cache.is_expired(now) {
+            return cache.available_version.clone();
+        }
+    }
+
+    let next_version = shared::update_status::store::read_available_update_for_current_version(
+        shared::APP_BUILD_VERSION,
+    );
+    if let Ok(mut cache) = update_badge_cache().lock() {
+        cache.available_version = next_version.clone();
+        cache.last_checked_at = Some(now);
+    }
+    next_version
+}
+
+fn select_langbar_icon_ids(
+    input_mode: InputMode,
+    keyboard_disabled: bool,
+    is_light_theme: bool,
+    update_available: bool,
+) -> (u16, u16) {
+    let effective_mode = if keyboard_disabled {
+        InputMode::Latin
+    } else {
+        input_mode
+    };
+    let base_id = match (effective_mode, is_light_theme) {
+        (InputMode::Kana, true) => IDI_MODE_KANA_BLACK,
+        (InputMode::Kana, false) => IDI_MODE_KANA_WHITE,
+        (InputMode::Latin, true) => IDI_MODE_LATN_BLACK,
+        (InputMode::Latin, false) => IDI_MODE_LATN_WHITE,
+    };
+    let preferred_id = if update_available {
+        match base_id {
+            IDI_MODE_KANA_BLACK => IDI_MODE_KANA_BLACK_UPDATE,
+            IDI_MODE_LATN_BLACK => IDI_MODE_LATN_BLACK_UPDATE,
+            IDI_MODE_KANA_WHITE => IDI_MODE_KANA_WHITE_UPDATE,
+            IDI_MODE_LATN_WHITE => IDI_MODE_LATN_WHITE_UPDATE,
+            other => other,
+        }
+    } else {
+        base_id
+    };
+    (preferred_id, base_id)
+}
+
+fn format_update_tooltip(version: Option<&str>) -> Option<String> {
+    version.map(|ver| format!("azooKey — 新しいバージョン (v{ver}) があります"))
+}
+
+fn format_update_menu_label(version: &str) -> String {
+    format!("新しいバージョンがあります (v{version})...")
+}
+
+fn should_notify_update_change(
+    last_notified: &mut Option<String>,
+    current: &Option<String>,
+) -> bool {
+    if last_notified != current {
+        *last_notified = current.clone();
+        true
+    } else {
+        false
+    }
+}
+
 fn toggled_input_mode(mode: InputMode) -> InputMode {
     match mode {
         InputMode::Latin => InputMode::Kana,
@@ -79,6 +207,69 @@ fn toggled_input_mode(mode: InputMode) -> InputMode {
 
 // you need to implement these three interfaces to create a language bar item
 // if not, you will get E_FAIL error in ITfLangBarItemMgr::AddItem
+
+#[derive(Default, Debug)]
+pub(super) struct LangBarSinkState {
+    sinks: HashMap<u32, ITfLangBarItemSink>,
+    next_cookie: u32,
+    last_notified_update_version: Option<String>,
+}
+
+impl LangBarSinkState {
+    fn advise(&mut self, sink: ITfLangBarItemSink) -> u32 {
+        let cookie = if self.next_cookie == 0 {
+            TEXTSERVICE_LANGBARITEMSINK_COOKIE
+        } else {
+            self.next_cookie
+        };
+        let mut next_cookie = cookie.wrapping_add(1);
+        if next_cookie == 0 {
+            next_cookie = 1;
+        }
+        self.next_cookie = next_cookie;
+        self.sinks.insert(cookie, sink);
+        cookie
+    }
+
+    fn unadvise(&mut self, cookie: u32) -> bool {
+        self.sinks.remove(&cookie).is_some()
+    }
+}
+
+impl TextServiceFactory {
+    pub(super) fn set_initial_notified_update_version(&self, version: Option<String>) {
+        if let Ok(mut state) = self.borrow_langbar_sinks_mut() {
+            state.last_notified_update_version = version;
+        }
+    }
+
+    pub(super) fn clear_langbar_sinks(&self) {
+        if let Ok(mut state) = self.borrow_langbar_sinks_mut() {
+            state.sinks.clear();
+            state.last_notified_update_version = None;
+        }
+    }
+
+    pub(super) fn refresh_update_badge_and_notify(&self, force: bool) {
+        let current = refresh_and_read_update_badge_version(force);
+        let sinks = match self.borrow_langbar_sinks_mut() {
+            Ok(mut state) => {
+                if !should_notify_update_change(&mut state.last_notified_update_version, &current) {
+                    return;
+                }
+                state.sinks.values().cloned().collect::<Vec<_>>()
+            }
+            Err(_) => return,
+        };
+
+        // Notify outside any RefCell borrow because TSF may reenter GetIcon/GetTooltipString/AdviseSink.
+        for sink in sinks {
+            unsafe {
+                let _ = sink.OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP);
+            }
+        }
+    }
+}
 
 impl TextServiceFactory_Impl {
     fn ensure_ipc_service_for_language_bar_event(event: &str) -> bool {
@@ -115,9 +306,14 @@ impl TextServiceFactory_Impl {
     }
 
     fn handle_right_click(&self, pt: &POINT) -> Result<()> {
-        match show_settings_menu(pt) {
+        self.refresh_update_badge_and_notify(true);
+        let available_update = cached_available_update_version();
+        match show_settings_menu(pt, available_update.as_deref()) {
+            Ok(Some(command)) if command == UPDATE_MENU_ID as u32 => {
+                launch_settings_app_with_logging(true);
+            }
             Ok(Some(command)) if command == SETTINGS_MENU_ID as u32 => {
-                launch_settings_app_with_logging();
+                launch_settings_app_with_logging(false);
             }
             Ok(Some(command)) if command == RESTART_SERVER_MENU_ID as u32 => {
                 restart_server_with_logging();
@@ -158,7 +354,11 @@ impl ITfLangBarItem_Impl for TextServiceFactory_Impl {
     // this will be shown as a tooltip when you hover the language bar item
     #[macros::anyhow]
     fn GetTooltipString(&self) -> Result<BSTR> {
-        Ok(BSTR::default())
+        let available = cached_available_update_version();
+        Ok(match format_update_tooltip(available.as_deref()) {
+            Some(tooltip) => BSTR::from(tooltip),
+            None => BSTR::default(),
+        })
     }
 }
 
@@ -197,36 +397,34 @@ impl ITfLangBarItemButton_Impl for TextServiceFactory_Impl {
             IMEState::input_mode()?
         };
         let theme = get_theme()?;
+        let update_available = cached_available_update_version().is_some();
+        let (preferred_id, fallback_id) =
+            select_langbar_icon_ids(input_mode, keyboard_disabled, theme, update_available);
 
-        let icon_id = match input_mode {
-            InputMode::Kana => {
-                if theme {
-                    102
-                } else {
-                    104
-                }
-            }
-            InputMode::Latin => {
-                if theme {
-                    103
-                } else {
-                    105
-                }
-            }
-        };
-
-        unsafe {
-            let handle = LoadImageW(
-                DllModule::module_handle()?,
-                PCWSTR(icon_id as *mut u16),
+        let module = DllModule::module_handle()?;
+        let handle = unsafe {
+            match LoadImageW(
+                module,
+                PCWSTR(preferred_id as *mut u16),
                 IMAGE_ICON,
                 0,
                 0,
                 LR_DEFAULTCOLOR,
-            )?;
+            ) {
+                Ok(handle) => handle,
+                Err(_) if preferred_id != fallback_id => LoadImageW(
+                    module,
+                    PCWSTR(fallback_id as *mut u16),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_DEFAULTCOLOR,
+                )?,
+                Err(error) => return Err(error.into()),
+            }
+        };
 
-            Ok(HICON(handle.0))
-        }
+        Ok(HICON(handle.0))
     }
 
     #[macros::anyhow]
@@ -241,9 +439,9 @@ fn restart_server_with_logging() {
     }
 }
 
-fn launch_settings_app_with_logging() {
-    if let Err(error) = launch_settings_app() {
-        tracing::warn!(?error, "Failed to launch settings app");
+fn launch_settings_app_with_logging(open_about: bool) {
+    if let Err(error) = launch_settings_app(open_about) {
+        tracing::warn!(?error, open_about, "Failed to launch settings app");
     }
 }
 
@@ -262,7 +460,7 @@ impl Drop for MenuOwnerWindow {
     }
 }
 
-fn show_settings_menu(pt: &POINT) -> Result<Option<u32>> {
+fn show_settings_menu(pt: &POINT, available_update: Option<&str>) -> Result<Option<u32>> {
     struct PopupMenu(HMENU);
 
     impl Drop for PopupMenu {
@@ -276,6 +474,11 @@ fn show_settings_menu(pt: &POINT) -> Result<Option<u32>> {
     unsafe {
         let owner = create_menu_owner_window()?;
         let menu = PopupMenu(CreatePopupMenu()?);
+        if let Some(version) = available_update {
+            let label = format_update_menu_label(version).as_str().to_wide_16();
+            AppendMenuW(menu.0, MF_STRING, UPDATE_MENU_ID, PCWSTR(label.as_ptr()))?;
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
         AppendMenuW(menu.0, MF_STRING, SETTINGS_MENU_ID, w!("設定"))?;
         AppendMenuW(
             menu.0,
@@ -384,7 +587,7 @@ fn menu_owner_window_class_name(hmodule: windows::Win32::Foundation::HMODULE) ->
     .to_wide_16()
 }
 
-fn launch_settings_app() -> Result<()> {
+fn launch_settings_app(open_about: bool) -> Result<()> {
     let settings_app = resolve_settings_app_path()?;
     let settings_path = settings_app.path;
     let install_dir = settings_path
@@ -396,7 +599,13 @@ fn launch_settings_app() -> Result<()> {
         anyhow::bail!("Settings app not found: {}", settings_path.display());
     }
 
-    shell_execute_open(&settings_path, install_dir).with_context(|| {
+    let parameters = if open_about {
+        SETTINGS_APP_ABOUT_PARAM
+    } else {
+        PCWSTR::null()
+    };
+
+    shell_execute_open(&settings_path, install_dir, parameters).with_context(|| {
         format!(
             "Failed to launch settings app from {}: {}",
             settings_app.source,
@@ -407,23 +616,24 @@ fn launch_settings_app() -> Result<()> {
     Ok(())
 }
 
-fn shell_execute_open(settings_path: &Path, install_dir: &Path) -> Result<()> {
+fn shell_execute_open(settings_path: &Path, install_dir: &Path, parameters: PCWSTR) -> Result<()> {
     let settings_path = path_to_wide(settings_path);
     let install_dir = path_to_wide(install_dir);
 
-    let result = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            w!("open"),
-            PCWSTR(settings_path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR(install_dir.as_ptr()),
-            SW_SHOWNORMAL,
-        )
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        hwnd: HWND::default(),
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(settings_path.as_ptr()),
+        lpParameters: parameters,
+        lpDirectory: PCWSTR(install_dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
 
-    if result.0 as isize <= 32 {
-        anyhow::bail!("ShellExecuteW failed: code={}", result.0 as isize);
+    unsafe {
+        ShellExecuteExW(&mut info).context("ShellExecuteExW failed")?;
     }
 
     Ok(())
@@ -695,18 +905,23 @@ impl ITfSource_Impl for TextServiceFactory_Impl {
             )));
         }
 
-        if punk.is_none() {
+        let Some(punk) = punk else {
             return Err(anyhow::Error::new(windows_core::Error::from_hresult(
                 E_INVALIDARG,
             )));
-        }
+        };
 
-        Ok(TEXTSERVICE_LANGBARITEMSINK_COOKIE)
+        let sink: ITfLangBarItemSink = punk.cast()?;
+        let mut sink_state = self.borrow_langbar_sinks_mut()?;
+        let cookie = sink_state.advise(sink);
+
+        Ok(cookie)
     }
 
     #[macros::anyhow]
     fn UnadviseSink(&self, dw_cookie: u32) -> Result<()> {
-        if dw_cookie != TEXTSERVICE_LANGBARITEMSINK_COOKIE {
+        let mut sink_state = self.borrow_langbar_sinks_mut()?;
+        if !sink_state.unadvise(dw_cookie) {
             return Err(anyhow::Error::new(windows_core::Error::from_hresult(
                 CONNECT_E_CANNOTCONNECT,
             )));
@@ -719,12 +934,18 @@ impl ITfSource_Impl for TextServiceFactory_Impl {
 #[cfg(test)]
 mod tests {
     use super::{
+        format_update_menu_label, format_update_tooltip,
         resolve_settings_app_path_from_install_location, select_existing_settings_app_path,
-        toggled_input_mode, trim_registry_string, SettingsAppPath,
+        select_langbar_icon_ids, should_notify_update_change, toggled_input_mode,
+        trim_registry_string, SettingsAppPath, UpdateBadgeCache, IDI_MODE_KANA_BLACK,
+        IDI_MODE_KANA_BLACK_UPDATE, IDI_MODE_KANA_WHITE, IDI_MODE_KANA_WHITE_UPDATE,
+        IDI_MODE_LATN_BLACK, IDI_MODE_LATN_BLACK_UPDATE, IDI_MODE_LATN_WHITE,
+        IDI_MODE_LATN_WHITE_UPDATE, UPDATE_BADGE_CACHE_TTL,
     };
     use crate::engine::input_mode::InputMode;
     use crate::launcher_control::parse_launcher_response;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn resolve_settings_app_path_from_install_location_uses_recorded_install_root() {
@@ -828,5 +1049,102 @@ mod tests {
         let second_target = toggled_input_mode(first_target);
 
         assert_eq!(second_target, InputMode::Latin);
+    }
+
+    #[test]
+    fn select_langbar_icon_ids_covers_modes_themes_disabled_and_update_badge() {
+        assert_eq!(
+            select_langbar_icon_ids(InputMode::Kana, false, true, false),
+            (IDI_MODE_KANA_BLACK, IDI_MODE_KANA_BLACK)
+        );
+        assert_eq!(
+            select_langbar_icon_ids(InputMode::Kana, false, true, true),
+            (IDI_MODE_KANA_BLACK_UPDATE, IDI_MODE_KANA_BLACK)
+        );
+        assert_eq!(
+            select_langbar_icon_ids(InputMode::Kana, false, false, true),
+            (IDI_MODE_KANA_WHITE_UPDATE, IDI_MODE_KANA_WHITE)
+        );
+        assert_eq!(
+            select_langbar_icon_ids(InputMode::Latin, false, true, true),
+            (IDI_MODE_LATN_BLACK_UPDATE, IDI_MODE_LATN_BLACK)
+        );
+        assert_eq!(
+            select_langbar_icon_ids(InputMode::Latin, false, false, true),
+            (IDI_MODE_LATN_WHITE_UPDATE, IDI_MODE_LATN_WHITE)
+        );
+        // Keyboard disabled always renders Latin icon even if InputMode is Kana.
+        assert_eq!(
+            select_langbar_icon_ids(InputMode::Kana, true, false, true),
+            (IDI_MODE_LATN_WHITE_UPDATE, IDI_MODE_LATN_WHITE)
+        );
+    }
+
+    #[test]
+    fn update_badge_cache_respects_ttl_and_force_refresh() {
+        let mut cache = UpdateBadgeCache::default();
+        let t0 = Instant::now();
+        let mut calls = 0;
+
+        let first = cache.refresh_if_needed(t0, false, || {
+            calls += 1;
+            Some("0.2.0".to_string())
+        });
+        assert_eq!(first.as_deref(), Some("0.2.0"));
+        assert_eq!(calls, 1);
+
+        let second = cache.refresh_if_needed(t0 + Duration::from_secs(10), false, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(second.as_deref(), Some("0.2.0"));
+        assert_eq!(calls, 1);
+
+        let forced = cache.refresh_if_needed(t0 + Duration::from_secs(15), true, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(forced, None);
+        assert_eq!(calls, 2);
+
+        let expired = cache.refresh_if_needed(
+            t0 + Duration::from_secs(15) + UPDATE_BADGE_CACHE_TTL,
+            false,
+            || {
+                calls += 1;
+                Some("0.3.0".to_string())
+            },
+        );
+        assert_eq!(expired.as_deref(), Some("0.3.0"));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn unchanged_update_state_suppresses_sink_notification() {
+        let mut last = None;
+        assert!(!should_notify_update_change(&mut last, &None));
+        assert!(should_notify_update_change(
+            &mut last,
+            &Some("0.2.0".to_string())
+        ));
+        assert!(!should_notify_update_change(
+            &mut last,
+            &Some("0.2.0".to_string())
+        ));
+        assert!(should_notify_update_change(&mut last, &None));
+        assert_eq!(last, None);
+    }
+
+    #[test]
+    fn update_tooltip_and_menu_label_format_canonical_version() {
+        assert_eq!(format_update_tooltip(None), None);
+        assert_eq!(
+            format_update_tooltip(Some("0.1.0-batao.16")).as_deref(),
+            Some("azooKey — 新しいバージョン (v0.1.0-batao.16) があります")
+        );
+        assert_eq!(
+            format_update_menu_label("0.1.0-batao.16"),
+            "新しいバージョンがあります (v0.1.0-batao.16)..."
+        );
     }
 }

@@ -46,7 +46,16 @@ pub struct UpdateInstallResult {
 
 pub async fn check_for_updates() -> Result<UpdateCheckResponse> {
     let release = release::fetch_latest_release().await?;
-    release::update_check_response(&release)
+    let response = release::update_check_response(&release)?;
+    #[cfg(windows)]
+    if !release::has_env_override() {
+        let _ = shared::update_status::store::record_update_check_success(
+            shared::APP_BUILD_VERSION,
+            &response.latest_version,
+            shared::update_status::now_unix_secs(),
+        );
+    }
+    Ok(response)
 }
 
 pub async fn download_and_launch_update() -> Result<UpdateStartResponse> {

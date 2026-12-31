@@ -111,14 +111,23 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
 
         text_service.display_attribute_atom = atom_map;
 
-        // initialize langbar
+        let langbar_item = text_service.this::<ITfLangBarItemButton>()?;
+        drop(text_service);
+
+        // Refresh cached update badge state before registering the language bar
+        // item so initial GetIcon/GetTooltipString reflect it without extra OnUpdate.
+        self.set_initial_notified_update_version(
+            super::language_bar::refresh_and_read_update_badge_version(false),
+        );
+
+        // initialize langbar outside any TextService borrow because AddItem may
+        // synchronously reenter ITfSource::AdviseSink / GetIcon / GetTooltipString.
         tracing::debug!("Initialize langbar");
         unsafe {
             thread_mgr
                 .cast::<ITfLangBarItemMgr>()?
-                .AddItem(&text_service.this::<ITfLangBarItemButton>()?)?;
+                .AddItem(&langbar_item)?;
         };
-        drop(text_service);
         if let Err(error) = super::candidate_ui::initialize(thread_mgr) {
             tracing::warn!(?error, "Native candidate UI initialization failed");
         }
@@ -156,7 +165,7 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
         super::candidate_ui::shutdown();
         DllModule::get()?.release();
 
-        {
+        let (thread_mgr_for_langbar, langbar_item) = {
             let text_service = self.borrow()?;
             let thread_mgr = text_service.thread_mgr()?;
 
@@ -174,13 +183,17 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
                     .UnadviseSingleSink(text_service.tid, &ITfFunctionProvider::IID)?;
             }
 
-            tracing::debug!("Remove langbar");
-            unsafe {
-                thread_mgr
-                    .cast::<ITfLangBarItemMgr>()?
-                    .RemoveItem(&text_service.this::<ITfLangBarItemButton>()?)
-            }?;
-        }
+            (thread_mgr, text_service.this::<ITfLangBarItemButton>()?)
+        };
+
+        // Release TextService borrows before RemoveItem because TSF may synchronously
+        // reenter ITfSource::UnadviseSink.
+        tracing::debug!("Remove langbar");
+        unsafe {
+            thread_mgr_for_langbar
+                .cast::<ITfLangBarItemMgr>()?
+                .RemoveItem(&langbar_item)
+        }?;
 
         let mut text_service = self.borrow_mut()?;
         let thread_mgr = text_service.thread_mgr()?;
@@ -212,6 +225,9 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
 
         text_service.tid = 0;
         text_service.thread_mgr = None;
+        drop(text_service);
+
+        self.clear_langbar_sinks();
 
         tracing::debug!("Deactivate success");
 
