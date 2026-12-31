@@ -5,3 +5,7 @@ IDI_MODE_KANA_BLACK ICON kana_black.ico
 IDI_MODE_LATN_BLACK ICON latin_black.ico
 IDI_MODE_KANA_WHITE ICON kana_white.ico
 IDI_MODE_LATN_WHITE ICON latin_white.ico
+IDI_MODE_KANA_BLACK_UPDATE ICON kana_black_update.ico
+IDI_MODE_LATN_BLACK_UPDATE ICON latin_black_update.ico
+IDI_MODE_KANA_WHITE_UPDATE ICON kana_white_update.ico
+IDI_MODE_LATN_WHITE_UPDATE ICON latin_white_update.ico

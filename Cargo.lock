@@ -2177,6 +2177,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ipc-transport",
+ "reqwest",
+ "serde",
+ "serde_json",
  "shared",
  "tokio",
  "windows",

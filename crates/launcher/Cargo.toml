@@ -6,8 +6,11 @@ edition = "2021"
 [dependencies]
 anyhow = { workspace = true }
 ipc-transport = { workspace = true, features = ["settings-restart", "pipe-security"] }
+reqwest = { version = "0.12.12", features = ["json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 shared = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time"] }
 
 [dependencies.windows]
 workspace = true

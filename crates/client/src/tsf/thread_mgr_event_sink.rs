@@ -89,6 +89,7 @@ impl ITfThreadMgrEventSink_Impl for TextServiceFactory_Impl {
             tracing::warn!(?error, "Native candidate UI focus update failed");
         }
         self.set_keyboard_disabled_for_document_mgr(focus)?;
+        self.sync_update_badge_from_cache_and_schedule_refresh();
         ensure_ipc_service_for_tsf_event("OnSetFocus");
 
         if focus.is_none() {
@@ -123,6 +124,7 @@ impl ITfThreadFocusSink_Impl for TextServiceFactory_Impl {
         };
         ensure_ipc_service_for_tsf_event("OnSetThreadFocus");
         self.set_keyboard_disabled_for_document_mgr(focus.as_ref())?;
+        self.sync_update_badge_from_cache_and_schedule_refresh();
 
         Ok(())
     }

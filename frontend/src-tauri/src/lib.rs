@@ -23,10 +23,24 @@ pub struct AppState {
     config_update_lock: Mutex<()>,
     server_config_dirty: Mutex<bool>,
     startup_notice: Mutex<Option<ConfigStartupNotice>>,
+    initial_route: Option<String>,
+}
+
+fn parse_initial_route_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args {
+        if arg.as_ref() == "--page=about" {
+            return Some("/about".to_string());
+        }
+    }
+    None
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(initial_route: Option<String>) -> Self {
         let (settings, startup_notice) = match AppConfig::new_with_recovery() {
             Ok(result) => {
                 if let Some(error) = result.rewrite_error.as_ref() {
@@ -55,6 +69,7 @@ impl AppState {
             config_update_lock: Mutex::new(()),
             server_config_dirty: Mutex::new(false),
             startup_notice: Mutex::new(startup_notice),
+            initial_route,
         }
     }
 }
@@ -214,6 +229,11 @@ fn read_latest_config(state: &AppState) -> AppConfig {
 #[tauri::command]
 fn take_config_startup_notice(state: tauri::State<AppState>) -> Option<ConfigStartupNotice> {
     state.startup_notice.lock().unwrap().take()
+}
+
+#[tauri::command]
+fn get_initial_route(state: tauri::State<AppState>) -> Option<String> {
+    state.initial_route.clone()
 }
 
 #[tauri::command]
@@ -678,7 +698,8 @@ pub fn run_updater_helper() -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = AppState::new();
+    let initial_route = parse_initial_route_from_args(std::env::args().skip(1));
+    let app_state = AppState::new(initial_route);
 
     tauri::Builder::default()
         .manage(app_state)
@@ -692,6 +713,7 @@ pub fn run() {
             delete_jev_api_key,
             check_jev_api_key,
             take_config_startup_notice,
+            get_initial_route,
             update_config,
             check_capability,
             get_default_romaji_rows,
@@ -778,7 +800,23 @@ mod tests {
             config_update_lock: Mutex::new(()),
             server_config_dirty: Mutex::new(false),
             startup_notice: Mutex::new(None),
+            initial_route: None,
         }
+    }
+
+    #[test]
+    fn parse_initial_route_only_allows_exact_about_flag() {
+        assert_eq!(
+            parse_initial_route_from_args(["--page=about"]),
+            Some("/about".to_string())
+        );
+        assert_eq!(
+            parse_initial_route_from_args(["--foo", "--page=about"]),
+            Some("/about".to_string())
+        );
+        assert_eq!(parse_initial_route_from_args(["--page=advanced"]), None);
+        assert_eq!(parse_initial_route_from_args(["--page=about/extra"]), None);
+        assert_eq!(parse_initial_route_from_args(Vec::<&str>::new()), None);
     }
 
     #[test]

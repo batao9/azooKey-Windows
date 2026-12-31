@@ -30,7 +30,10 @@ pub use config::{
     LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
 };
 pub use cpu::{zenzai_backend_dir, zenzai_cpu_avx2_supported, zenzai_cpu_backend_supported};
+pub const APP_BUILD_VERSION: &str = env!("AZOOKEY_BUILD_VERSION");
+
 pub mod tsf_profile;
+pub mod update_status;
 pub mod zenzai;
 #[cfg(windows)]
 pub use pipe::open_named_pipe_client_handle;

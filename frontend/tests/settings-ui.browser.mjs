@@ -50,6 +50,7 @@ function installMock() {
                 case "plugin:window|destroy": state.destroys++; return null;
                 case "take_config_startup_notice":
                 case "take_update_install_result": return null;
+                case "get_initial_route": return sessionStorage.getItem("mockInitialRoute") || null;
                 case "get_config":
                     if (state.failLoad) throw new Error("mock load failure");
                     return structuredClone(config);
@@ -226,21 +227,64 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByRole("textbox", { name: "1 行目の読み", exact: true }).waitFor();
         await page.getByLabel("更新があります", { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => window.settingsTest.checks), 1, "startup check runs once, even in StrictMode");
-        await page.getByRole("button", { name: "設定メニューを開閉", exact: true }).click();
+
+        const sidebarNavNames = ["全般", "入力と文字", "変換と学習", "キーとローマ字", "ユーザ辞書", "詳細設定", /azooKeyについて/];
+        const toggleButton = page.getByRole("button", { name: "設定メニューを開閉", exact: true });
+        const measureSidebarIcons = async () => {
+            const toggleSvg = await toggleButton.locator("svg").boundingBox();
+            const navSvgs = [];
+            for (const name of sidebarNavNames) {
+                const link = page.getByRole("link", { name, exact: typeof name === "string" });
+                navSvgs.push(await link.locator("svg").boundingBox());
+            }
+            return { toggleSvg, navSvgs };
+        };
+        const expandedMetrics = await measureSidebarIcons();
+        assert.ok(expandedMetrics.toggleSvg, "sidebar toggle icon is visible when expanded");
+        for (const iconBox of expandedMetrics.navSvgs) {
+            assert.ok(iconBox, "nav icon is visible when expanded");
+            assert.ok(
+                Math.abs(iconBox.x - expandedMetrics.toggleSvg.x) <= 1,
+                `expanded toggle icon (x=${expandedMetrics.toggleSvg.x}) must align with nav icon (x=${iconBox.x})`
+            );
+        }
+        assert.ok(expandedMetrics.toggleSvg.y < expandedMetrics.navSvgs[0].y, "toggle icon sits above nav icons");
+
+        await toggleButton.click();
         const rail = page.locator('[data-slot="sidebar"][data-state="collapsed"]');
         await rail.waitFor();
-        for (const name of ["入力と文字", "変換と候補", "キーとローマ字", "ユーザ辞書", "詳細設定", /azooKeyについて/]) {
+        await page.waitForFunction(() => {
+            const el = document.querySelector('[data-slot="sidebar-container"]');
+            return el && el.getBoundingClientRect().width <= 52;
+        });
+        const collapsedMetrics = await measureSidebarIcons();
+        assert.ok(
+            Math.abs(collapsedMetrics.toggleSvg.x - expandedMetrics.toggleSvg.x) <= 1
+            && Math.abs(collapsedMetrics.toggleSvg.y - expandedMetrics.toggleSvg.y) <= 1,
+            "sidebar toggle icon must not shift when collapsing"
+        );
+        for (let i = 0; i < sidebarNavNames.length; i++) {
+            const name = sidebarNavNames[i];
             const link = page.getByRole("link", { name, exact: typeof name === "string" });
             await assertInViewport(link, page);
             assert.ok(await link.locator("svg").isVisible(), "collapsed sidebar retains each navigation icon");
             assert.ok(await link.locator("span").first().isHidden(), "collapsed sidebar hides labels, not links");
+            assert.ok(
+                Math.abs(collapsedMetrics.navSvgs[i].x - expandedMetrics.navSvgs[i].x) <= 1
+                && Math.abs(collapsedMetrics.navSvgs[i].y - expandedMetrics.navSvgs[i].y) <= 1,
+                `sidebar item ${String(name)} shifted on collapse: expanded=(${expandedMetrics.navSvgs[i].x},${expandedMetrics.navSvgs[i].y}) collapsed=(${collapsedMetrics.navSvgs[i].x},${collapsedMetrics.navSvgs[i].y})`
+            );
+            assert.ok(
+                Math.abs(collapsedMetrics.navSvgs[i].x - collapsedMetrics.toggleSvg.x) <= 1,
+                `collapsed toggle icon must align with nav icon ${String(name)}`
+            );
         }
         const badge = page.getByLabel("更新があります", { exact: true });
         await assertInViewport(badge, page);
         assert.equal((await badge.boundingBox()).width, 8, "collapsed About keeps a red update dot");
-        await page.getByRole("link", { name: "変換と候補", exact: true }).hover();
-        await page.getByRole("tooltip", { name: "変換と候補", exact: true }).waitFor();
-        await page.getByRole("link", { name: "変換と候補", exact: true }).click();
+        await page.getByRole("link", { name: "全般", exact: true }).hover();
+        await page.getByRole("tooltip", { name: "全般", exact: true }).waitFor();
+        await page.getByRole("link", { name: "全般", exact: true }).click();
         await page.getByRole("heading", { name: "Zenzai", exact: true }).waitFor();
         assert.equal(await page.locator(".settings-content > section").first().getByRole("heading").innerText(), "Zenzai");
         assert.ok((await page.locator('[data-slot="sidebar-container"]').boundingBox()).width <= 64, "collapsed sidebar is a narrow icon rail");
@@ -339,9 +383,9 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByRole("button", { name: "保存", exact: true }).click();
         await page.getByRole("dialog").waitFor({ state: "hidden" });
 
-        const conversion = page.getByRole("link", { name: "変換と候補", exact: true });
+        const generalLink = page.getByRole("link", { name: "全般", exact: true });
         const input = page.getByRole("link", { name: "入力と文字", exact: true });
-        await conversion.click();
+        await generalLink.click();
         const backend = page.getByRole("combobox", { name: "バックエンド", exact: true });
         const modelV35 = page.getByRole("radio", { name: "Zenz v3.5-xsmall", exact: true });
         const modelV32 = page.getByRole("radio", { name: "Zenz v3.2-small", exact: true });
@@ -364,7 +408,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         assert.ok(await applyBackend.isDisabled(), "reverting to the saved backend must clear the draft");
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await chooseBackend("CPU");
         assert.equal(await page.evaluate(() => window.settingsTest.config.zenzai.backend), "vulkan", "selecting must not save or affect the running server");
         assert.deepEqual(await page.evaluate(() => window.settingsTest.restartBackends), []);
@@ -381,7 +425,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await input.click();
         await page.getByRole("button", { name: "破棄して移動", exact: true }).click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await backend.getByText("Vulkan", { exact: true }).waitFor();
         assert.ok(await applyBackend.isDisabled());
         await chooseBackend("CPU");
@@ -397,7 +441,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await savedButPending.waitFor();
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await savedButPending.waitFor();
         const retryBackend = page.getByRole("button", { name: "適用を再試行", exact: true });
         assert.ok(await retryBackend.isEnabled(), "a saved, not-yet-applied backend can be retried after navigation");
@@ -421,7 +465,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.evaluate(() => Object.assign(window.settingsTest, { missingModel: false, userModel: true }));
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await modelV32.click();
         await applyBackend.click();
         await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
@@ -455,7 +499,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.evaluate(() => Object.assign(window.settingsTest, { missingModel: true, holdDownload: true }));
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await chooseBackend("Vulkan");
         const modelDownload = page.getByRole("button", { name: "ダウンロード (70.45 MiB)", exact: true });
         await modelDownload.click();
@@ -486,7 +530,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByRole("button", { name: "破棄して移動", exact: true }).click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => window.settingsTest.activeDownload), false, "leaving during download must cancel it");
-        await conversion.click();
+        await generalLink.click();
         await page.evaluate(() => Object.assign(window.settingsTest, { holdDownload: false }));
         await chooseBackend("Vulkan");
         await modelDownload.click();
@@ -496,14 +540,14 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.evaluate(() => Object.assign(window.settingsTest, { missingModel: true, userModel: false, backendRestartPending: false, restartMarkerReason: null }));
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await modelDownload.click();
         await page.getByText("取得済", { exact: true }).waitFor();
         await page.getByRole("button", { name: "削除", exact: true }).click();
         await modelDownload.waitFor();
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await modelDownload.waitFor();
         assert.equal(await savedButPending.count(), 0, "deleting model must not leave a stuck pending restart alert");
         await modelDownload.click();
@@ -512,7 +556,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByText("設定を保存し、変換サーバーを再起動しました。", { exact: true }).waitFor();
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await page.getByText("取得済", { exact: true }).waitFor();
         assert.equal(await savedButPending.count(), 0, "applying the downloaded model clears the pending restart");
         const restarts = await page.evaluate(() => window.settingsTest.restartBackends.length);
@@ -525,7 +569,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await savedButPending.waitFor();
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await savedButPending.waitFor();
         await page.evaluate(() => { window.settingsTest.failRestart = false; });
         await retryBackend.click();
@@ -536,7 +580,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByText("取得済", { exact: true }).waitFor();
         await input.click();
         await page.getByLabel("句読点", { exact: true }).waitFor();
-        await conversion.click();
+        await generalLink.click();
         await savedButPending.waitFor();
         assert.equal(await savedButPending.evaluate(node => node.getAttribute("role")), "status");
         await chooseBackend("CPU");
@@ -588,28 +632,32 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         assert.equal(await page.evaluate(() => window.settingsTest.updateStarts), 2, "only the failed launch and its successful retry may invoke the backend");
         assert.equal(await page.getByLabel("更新があります", { exact: true }).count(), 1, "launching must not silently clear the update notification");
 
-        await page.getByRole("link", { name: "入力と文字", exact: true }).click();
-        await page.getByLabel("句読点", { exact: true }).waitFor();
-        await page.getByRole("heading", { name: "Windows の既定の IME", exact: true }).waitFor();
-        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
-        const setDefaultButton = page.getByRole("button", { name: "既定の IME に設定", exact: true });
-        const openWindowsSettingsButton = page.getByRole("button", { name: "Windows の設定を開く", exact: true });
-        assert.ok(await setDefaultButton.isEnabled());
+        await generalLink.click();
+        await page.getByRole("heading", { name: "システム", exact: true }).waitFor();
+        const defaultImeBanner = page.getByTestId("default-ime-banner");
+        await defaultImeBanner.waitFor();
+        const systemSection = page.locator("section.settings-section").filter({ has: page.getByRole("heading", { name: "システム", exact: true }) });
+        await systemSection.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+        const bannerSetButton = defaultImeBanner.getByRole("button", { name: "既定に設定", exact: true });
+        const rowSetButton = systemSection.getByRole("button", { name: "既定に設定", exact: true });
+        const openWindowsSettingsButton = systemSection.getByRole("button", { name: "Windows の設定", exact: true });
+        assert.ok(await bannerSetButton.isEnabled());
+        assert.ok(await rowSetButton.isEnabled());
         const writesBeforeDefaultIme = await page.evaluate(() => window.settingsTest.writes);
 
         // Partial failure shows message and allows retry without saving settings.json.
         await page.evaluate(() => { window.settingsTest.partialFailSetDefaultIme = true; });
-        await setDefaultButton.click();
-        await page.getByRole("alert").filter({ hasText: "azooKey を有効にしましたが、既定の IME への変更を確認できませんでした。" }).waitFor();
-        assert.ok(await setDefaultButton.isEnabled(), "partial failure must allow retry");
+        await bannerSetButton.click();
+        await systemSection.getByRole("alert").filter({ hasText: "azooKey を有効にしましたが、既定の IME への変更を確認できませんでした。" }).waitFor();
+        assert.ok(await bannerSetButton.isEnabled(), "partial failure must allow retry");
 
-        // Double-click protection and confirmed readback transition to default.
+        // Double-click protection and confirmed readback transition to default, hiding the top banner.
         await page.evaluate(() => {
             window.settingsTest.partialFailSetDefaultIme = false;
             window.settingsTest.holdSetDefaultIme = true;
         });
-        await setDefaultButton.click();
-        const settingButton = page.getByRole("button", { name: "設定中…", exact: true });
+        await bannerSetButton.click();
+        const settingButton = defaultImeBanner.getByRole("button", { name: "設定中…", exact: true });
         await settingButton.waitFor();
         assert.ok(await settingButton.isDisabled());
         await settingButton.evaluate((button) => button.click());
@@ -619,8 +667,9 @@ test("settings layout, editing safety, navigation and update badge", async () =>
             return window.settingsTest.defaultImeStatusCalls;
         });
         await page.evaluate(() => { window.settingsTest.holdSetDefaultIme = false; });
-        await page.getByText("azooKey が既定の IME に設定されています。", { exact: true }).waitFor();
-        assert.ok(await page.getByRole("button", { name: "設定済み", exact: true }).isDisabled());
+        await systemSection.getByText("設定済み", { exact: true }).waitFor();
+        assert.equal(await defaultImeBanner.count(), 0, "slim banner must disappear once azooKey is default");
+        assert.equal(await rowSetButton.count(), 0, "set button must not appear when already default");
         assert.equal(await page.evaluate(() => window.settingsTest.setDefaultImeCalls), 2, "only the partial-failure call and its single retry may run");
         assert.equal(await page.evaluate(() => window.settingsTest.defaultImeStatusCalls), statusCallsDuringMutation, "focus during mutation must not trigger a competing refresh");
         assert.equal(await page.evaluate(() => window.settingsTest.writes), writesBeforeDefaultIme, "default IME actions must not save settings.json");
@@ -640,51 +689,52 @@ test("settings layout, editing safety, navigation and update badge", async () =>
             window.settingsTest.holdDefaultImeStatus = false;
             window.settingsTest.pendingDefaultImeStatusResolvers = [];
         });
-        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+        await defaultImeBanner.waitFor();
+        await systemSection.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
 
-        // Unregistered state disables the set button.
+        // Unregistered state hides banner and omits set button.
         await page.evaluate(() => {
             window.settingsTest.defaultImeStatus = { state: "not_registered", registered: false, enabled: false, is_default: false, detail: null };
             window.dispatchEvent(new Event("focus"));
         });
-        await page.getByText("azooKey が Windows に登録されていません。インストーラーを実行して登録してください。", { exact: true }).waitFor();
-        assert.ok(await setDefaultButton.isDisabled());
+        await systemSection.getByText("azooKey が Windows に登録されていません。インストーラーを実行して登録してください。", { exact: true }).waitFor();
+        assert.equal(await defaultImeBanner.count(), 0);
+        assert.equal(await rowSetButton.count(), 0);
 
         // Unknown and error states expose retry button.
         await page.evaluate(() => {
             window.settingsTest.defaultImeStatus = { state: "unknown", registered: true, enabled: true, is_default: false, detail: "Windows から既定の IME を判別できませんでした。" };
             window.dispatchEvent(new Event("focus"));
         });
-        await page.getByRole("alert").filter({ hasText: "Windows から既定の IME を判別できませんでした。" }).waitFor();
-        assert.ok(await page.getByRole("button", { name: "再確認", exact: true }).isEnabled());
-        assert.ok(await setDefaultButton.isEnabled());
+        await systemSection.getByRole("alert").filter({ hasText: "Windows から既定の IME を判別できませんでした。" }).waitFor();
+        assert.ok(await systemSection.getByRole("button", { name: "再確認", exact: true }).isEnabled());
+        assert.ok(await rowSetButton.isEnabled());
 
         await page.evaluate(() => {
             window.settingsTest.failDefaultImeStatus = true;
             window.dispatchEvent(new Event("focus"));
         });
-        await page.getByRole("alert").filter({ hasText: "mock default ime status failure" }).waitFor();
-        assert.ok(await setDefaultButton.isDisabled());
+        await systemSection.getByRole("alert").filter({ hasText: "mock default ime status failure" }).waitFor();
+        assert.equal(await rowSetButton.count(), 0);
         await page.evaluate(() => {
             window.settingsTest.failDefaultImeStatus = false;
             window.settingsTest.defaultImeStatus = { state: "not_default", registered: true, enabled: true, is_default: false, detail: null };
         });
-        await page.getByRole("button", { name: "再確認", exact: true }).click();
-        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+        await systemSection.getByRole("button", { name: "再確認", exact: true }).click();
+        await systemSection.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
 
         // Indeterminate setter rejection (e.g. readback failure after Windows state changed)
         // must discard stale pre-mutation status and expose a fresh recheck action.
         await page.evaluate(() => { window.settingsTest.failSetDefaultImeAfterMutation = true; });
-        await setDefaultButton.click();
-        await page.getByText("既定の IME を確認できませんでした。", { exact: true }).waitFor();
-        await page.getByRole("alert").filter({ hasText: "mock readback failure after mutation" }).waitFor();
-        assert.equal(await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).count(), 0, "stale status must be invalidated after indeterminate setter failure");
-        assert.ok(await setDefaultButton.isDisabled(), "setter stays disabled until recheck resolves indeterminate state");
+        await rowSetButton.click();
+        await systemSection.getByText("既定の IME を確認できませんでした。", { exact: true }).waitFor();
+        await systemSection.getByRole("alert").filter({ hasText: "mock readback failure after mutation" }).waitFor();
+        assert.equal(await systemSection.getByText("azooKey は既定の IME ではありません。", { exact: true }).count(), 0, "stale status must be invalidated after indeterminate setter failure");
+        assert.equal(await rowSetButton.count(), 0, "setter stays unavailable until recheck resolves indeterminate state");
         await page.evaluate(() => { window.settingsTest.failSetDefaultImeAfterMutation = false; });
-        await page.getByRole("button", { name: "再確認", exact: true }).click();
-        await page.getByText("azooKey が既定の IME に設定されています。", { exact: true }).waitFor();
-        assert.ok(await page.getByRole("button", { name: "設定済み", exact: true }).isDisabled());
-        assert.equal(await page.getByRole("alert").filter({ hasText: "mock readback failure after mutation" }).count(), 0);
+        await systemSection.getByRole("button", { name: "再確認", exact: true }).click();
+        await systemSection.getByText("設定済み", { exact: true }).waitFor();
+        assert.equal(await systemSection.getByRole("alert").filter({ hasText: "mock readback failure after mutation" }).count(), 0);
 
         // Tauri native window focus event also refreshes default IME status.
         await page.evaluate(async () => {
@@ -693,7 +743,7 @@ test("settings layout, editing safety, navigation and update badge", async () =>
             if (focusListeners.length < 1) throw new Error("expected tauri://focus listener for DefaultImeSection");
             await Promise.all(focusListeners.map((listener) => window.settingsTest.callbacks[listener.handler]({ event: listener.event, id: listener.handler, payload: {} })));
         });
-        await page.getByText("azooKey は既定の IME ではありません。", { exact: true }).waitFor();
+        await defaultImeBanner.waitFor();
 
         // Opening Windows keyboard settings works and reports errors cleanly.
         await openWindowsSettingsButton.click();
@@ -703,9 +753,32 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByText("Windows のキーボード設定を開けませんでした", { exact: true }).waitFor();
         await page.evaluate(() => { window.settingsTest.failOpenKeyboardSettings = false; });
 
-        await screenshot("input");
-        await page.getByRole("link", { name: "変換と候補", exact: true }).click();
+        // Live conversion reading height preview tracks slider adjustments in real time.
         await page.getByLabel("ライブ変換中の読みを表示", { exact: true }).waitFor();
+        const readingSlider = page.locator("#reading-height");
+        const readingPill = page.getByTestId("reading-height-preview-pill");
+        await readingPill.waitFor();
+        const pillAtDefault = await readingPill.boundingBox();
+        await readingSlider.fill("12");
+        const pillAtMax = await readingPill.boundingBox();
+        assert.ok(pillAtMax.y < pillAtDefault.y, "raising slider must move reading preview pill upward");
+        assert.ok(Math.abs((pillAtDefault.y - pillAtMax.y) - 8) <= 1, "moving +4px to +12px shifts preview up by 8px");
+        await readingSlider.fill("-12");
+        const pillAtMin = await readingPill.boundingBox();
+        assert.ok(pillAtMin.y > pillAtDefault.y, "lowering slider must move reading preview pill downward");
+        assert.ok(Math.abs((pillAtMin.y - pillAtDefault.y) - 16) <= 1, "moving +4px to -12px shifts preview down by 16px");
+        await page.getByRole("button", { name: "既定に戻す", exact: true }).click();
+        assert.equal(await readingSlider.inputValue(), "4");
+        const pillAfterReset = await readingPill.boundingBox();
+        assert.ok(Math.abs(pillAfterReset.y - pillAtDefault.y) <= 1);
+        await screenshot("general");
+
+        await page.getByRole("link", { name: "入力と文字", exact: true }).click();
+        await page.getByLabel("句読点", { exact: true }).waitFor();
+        await screenshot("input");
+        await page.getByRole("link", { name: "変換と学習", exact: true }).click();
+        await page.getByLabel("英単語辞書", { exact: true }).waitFor();
+        await page.getByLabel("学習と履歴の使用", { exact: true }).waitFor();
         await screenshot("conversion");
         await page.evaluate(() => { window.settingsTest.jevApiKeySaved = true; });
         await page.getByRole("link", { name: "詳細設定", exact: true }).click();
@@ -819,6 +892,14 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         assert.equal(exported.trimEnd().split("\n").length, 1000);
         assert.ok(exported.includes("よみ12\t編集後") && exported.includes("ついか975\t追加975"));
         assert.ok(!exported.includes("よみ13\t単語13"));
+
+        // Startup deep-link via --page=about navigates directly to /about.
+        await page.evaluate(() => { sessionStorage.setItem("mockInitialRoute", "/about"); });
+        await page.goto(`${base}/`);
+        await page.getByRole("heading", { name: "バージョンと更新", exact: true }).waitFor();
+        assert.ok(page.url().endsWith("/about"));
+        await page.evaluate(() => sessionStorage.removeItem("mockInitialRoute"));
+
         assert.deepEqual(runtimeErrors, []);
     } finally {
         await browser.close();

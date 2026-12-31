@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Info } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import { SettingsSection } from "@/components/settings-section";
+import { SettingsRow, SettingsSection } from "@/components/settings-section";
 
 export type DefaultImeState = "default" | "not_default" | "not_registered" | "unknown";
 
@@ -23,6 +24,22 @@ type SetDefaultImeResponse = {
     message?: string | null;
 };
 
+export type DefaultImeController = {
+    status: DefaultImeStatus | null;
+    loading: boolean;
+    applying: boolean;
+    openingSettings: boolean;
+    loadError: string | null;
+    actionError: string | null;
+    canSetDefault: boolean;
+    canRecheck: boolean;
+    alertMessage: string | null;
+    statusSummary: string;
+    refreshStatus: (options?: { silent?: boolean }) => Promise<void>;
+    applyDefaultIme: () => Promise<void>;
+    openWindowsSettings: () => Promise<void>;
+};
+
 function statusText(
     status: DefaultImeStatus | null,
     loading: boolean,
@@ -37,7 +54,7 @@ function statusText(
     }
     switch (status?.state) {
         case "default":
-            return "azooKey が既定の IME に設定されています。";
+            return "azooKey が既定の IME に設定されています。別の IME に戻す場合は Windows の設定から変更できます。";
         case "not_default":
             return "azooKey は既定の IME ではありません。";
         case "not_registered":
@@ -49,9 +66,9 @@ function statusText(
     }
 }
 
-export function DefaultImeSection() {
+export function useDefaultIme(enabled = true): DefaultImeController {
     const [status, setStatus] = useState<DefaultImeStatus | null>(null);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(enabled);
     const [applying, setApplying] = useState(false);
     const [openingSettings, setOpeningSettings] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
@@ -89,6 +106,7 @@ export function DefaultImeSection() {
     }, []);
 
     useEffect(() => {
+        if (!enabled) return;
         mountedRef.current = true;
         void refreshStatus();
         const handleFocus = () => {
@@ -115,9 +133,9 @@ export function DefaultImeSection() {
             window.removeEventListener("focus", handleFocus);
             unlistenFocus?.();
         };
-    }, [refreshStatus]);
+    }, [enabled, refreshStatus]);
 
-    const applyDefaultIme = async () => {
+    const applyDefaultIme = useCallback(async () => {
         if (applyingRef.current) return;
         applyingRef.current = true;
         requestIdRef.current += 1;
@@ -152,9 +170,9 @@ export function DefaultImeSection() {
                 setLoading(false);
             }
         }
-    };
+    }, []);
 
-    const openWindowsSettings = async () => {
+    const openWindowsSettings = useCallback(async () => {
         if (openingSettings) return;
         setOpeningSettings(true);
         try {
@@ -166,7 +184,7 @@ export function DefaultImeSection() {
                 setOpeningSettings(false);
             }
         }
-    };
+    }, [openingSettings]);
 
     const canSetDefault =
         !loading
@@ -177,49 +195,104 @@ export function DefaultImeSection() {
         && status.state !== "not_registered";
 
     const canRecheck = Boolean(loadError || status?.state === "unknown" || (!status && actionError));
-
     const alertMessage = actionError ?? loadError ?? status?.detail ?? null;
+    const statusSummary = statusText(status, loading, loadError, actionError);
+
+    return {
+        status,
+        loading,
+        applying,
+        openingSettings,
+        loadError,
+        actionError,
+        canSetDefault,
+        canRecheck,
+        alertMessage,
+        statusSummary,
+        refreshStatus,
+        applyDefaultIme,
+        openWindowsSettings,
+    };
+}
+
+export function DefaultImeBanner({ ime }: { ime: DefaultImeController }) {
+    if (ime.status?.state !== "not_default") {
+        return null;
+    }
 
     return (
-        <SettingsSection title="Windows の既定の IME">
-            <div className="space-y-3 p-4">
-                <p className="text-sm font-medium" role="status">
-                    {statusText(status, loading, loadError, actionError)}
-                </p>
-                <p className="settings-description">
-                    別の IME に戻す場合や、アプリごとに異なる入力方式を使う設定は、Windows の「入力」設定内の「キーボードの詳細設定」から変更できます。
-                </p>
-                {alertMessage && (
-                    <p className="text-xs text-destructive break-words" role="alert">
-                        {alertMessage}
-                    </p>
-                )}
-                <div className="flex flex-wrap items-center gap-2">
-                    <Button disabled={!canSetDefault} onClick={() => void applyDefaultIme()}>
-                        {applying
-                            ? "設定中…"
-                            : status?.state === "default"
-                                ? "設定済み"
-                                : "既定の IME に設定"}
-                    </Button>
-                    {canRecheck && (
+        <div
+            data-testid="default-ime-banner"
+            role="region"
+            aria-label="既定の IME の案内"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/45 px-4 py-2.5"
+        >
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+                <Info className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="truncate">azooKey は Windows の既定の IME に設定されていません</span>
+            </div>
+            <Button
+                size="sm"
+                variant="outline"
+                disabled={!ime.canSetDefault}
+                onClick={() => void ime.applyDefaultIme()}
+            >
+                {ime.applying ? "設定中…" : "既定に設定"}
+            </Button>
+        </div>
+    );
+}
+
+export function DefaultImeSystemSection({ ime }: { ime: DefaultImeController }) {
+    return (
+        <SettingsSection title="システム">
+            <SettingsRow label="Windows の既定の IME" description={ime.statusSummary}>
+                <div data-default-ime-actions="" className="flex flex-wrap items-center justify-end gap-2">
+                    {ime.status?.state === "default" && (
+                        <span
+                            role="status"
+                            className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                        >
+                            設定済み
+                        </span>
+                    )}
+                    {ime.canSetDefault && (
                         <Button
+                            size="sm"
                             variant="outline"
-                            disabled={loading || applying}
-                            onClick={() => void refreshStatus()}
+                            disabled={!ime.canSetDefault}
+                            onClick={() => void ime.applyDefaultIme()}
+                        >
+                            {ime.applying ? "設定中…" : "既定に設定"}
+                        </Button>
+                    )}
+                    {ime.canRecheck && (
+                        <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={ime.loading || ime.applying}
+                            onClick={() => void ime.refreshStatus()}
                         >
                             再確認
                         </Button>
                     )}
                     <Button
-                        variant="outline"
-                        disabled={openingSettings}
-                        onClick={() => void openWindowsSettings()}
+                        size="sm"
+                        variant={ime.status?.state === "default" ? "outline" : "ghost"}
+                        disabled={ime.openingSettings}
+                        onClick={() => void ime.openWindowsSettings()}
                     >
-                        {openingSettings ? "開いています…" : "Windows の設定を開く"}
+                        {ime.openingSettings ? "開いています…" : "Windows の設定"}
                     </Button>
                 </div>
-            </div>
+            </SettingsRow>
+            {ime.alertMessage && (
+                <div className="border-t-0! px-4 pb-3.5 pt-0">
+                    <p className="text-xs text-destructive break-words" role="alert">
+                        {ime.alertMessage}
+                    </p>
+                </div>
+            )}
         </SettingsSection>
     );
 }
