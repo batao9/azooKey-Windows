@@ -88,12 +88,26 @@ function Initialize-SwiftTestEnvironment {
   Set-Item -Path ("Env:GIT_CONFIG_VALUE_" + $configIndex) -Value "true"
   $env:GIT_CONFIG_COUNT = [string]($configIndex + 1)
 
-  $script:llamaCpuRuntimeDir = Resolve-LlamaCpuRuntime -CacheRoot $cacheRoot -SourceDir $SourceDir
+  $useAvx2Runtime = ($SwiftTestFilter -eq 'zenzBackendABEvaluation') -or ($env:AZOOKEY_TEST_USE_AVX2 -eq '1')
+  $resolvedRuntimeDir = if ($useAvx2Runtime) {
+    Resolve-LlamaCpuAvx2Runtime -CacheRoot $cacheRoot -SourceDir $SourceDir
+  } else {
+    Resolve-LlamaCpuRuntime -CacheRoot $cacheRoot -SourceDir $SourceDir
+  }
+  # Stage into an owned directory inside $SourceDir so overlaying libzenzinfer.dll never mutates external cache.
+  $stagedName = if ($useAvx2Runtime) { '.staged-runtime-avx2' } else { '.staged-runtime-avx' }
+  $zenzVariant = if ($useAvx2Runtime) { 'avx2' } else { 'avx' }
+  $stagedRuntimeDir = Join-Path $SourceDir $stagedName
+  if (Test-Path $stagedRuntimeDir) { Remove-Item -Path $stagedRuntimeDir -Recurse -Force }
+  New-Item -Path $stagedRuntimeDir -ItemType Directory -Force | Out-Null
+  Copy-Item -Path (Join-Path $resolvedRuntimeDir '*') -Destination $stagedRuntimeDir -Recurse -Force
+  $zenzOverlay = Copy-ZenzInferRuntimeOverlay -CacheRoot $cacheRoot -SourceDir $SourceDir -TargetDir $stagedRuntimeDir -Variant $zenzVariant
+  $script:llamaCpuRuntimeDir = $stagedRuntimeDir
   $llamaLibCache = Join-Path $script:llamaCpuRuntimeDir "llama.lib"
   $llamaLibDest = Join-Path $SourceDir "server-swift\llama.lib"
   Copy-Item $llamaLibCache -Destination $llamaLibDest -Force
   $env:Path = $script:llamaCpuRuntimeDir + ";" + $env:Path
-  Write-Host "prepared llama CPU runtime and linker input"
+  Write-Host "prepared llama CPU runtime (avx2=$useAvx2Runtime, zenzinfer=$($zenzOverlay -ne $null)) and linker input"
   if ($UseZenzaiModel) {
     $model = Copy-ZenzCpuModel -CacheRoot $cacheRoot -SourceDir $SourceDir
     $env:AZOOKEY_ZENZAI_TEST_MODEL = $model
@@ -484,6 +498,69 @@ if (![string]::IsNullOrWhiteSpace($SwiftTestFilter) -and $SwiftTestFilter -ne "s
       }
     } finally {
       $env:AZOOKEY_ZENZAI_TEST_MODEL = $savedModel
+      Remove-Item Env:AZOOKEY_ZENZ_EVALUATION_OUTPUT -ErrorAction SilentlyContinue
+    }
+  } elseif ($SwiftTestFilter -eq 'zenzBackendABEvaluation') {
+    # Paired A/B real-input evaluation comparing llama_cpu_avx2 vs ZenzInfer (4T & 2T)
+    # on both v3.5-xsmall and v3.2-small in fresh isolated processes (forward then reverse order).
+    $models = @(
+      @('v3.5-xsmall', 'zenz-v3.5-xsmall-gguf', '3f1dd14ab8e172e9be09ed02b9772678b9b5705a', '47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b'),
+      @('v3.2-small', 'zenz-v3.2-small-gguf', 'c67e03e07d215c869f591b274c1631170d3e11fe', '29c223d4c23327b80fd13ebb5ab2555057a46317997d5da391584ffbef0db673')
+    )
+    $savedModel = $env:AZOOKEY_ZENZAI_TEST_MODEL
+    $savedEngine = $env:AZOOKEY_ZENZ_ENGINE
+    $savedThreads = $env:AZOOKEY_ZENZINFER_THREADS
+    try {
+      foreach ($model in $models) {
+        $path = Join-Path $SourceDir ($model[0] + '.gguf')
+        if ($model[0] -eq 'v3.5-xsmall') {
+          $bundled = if ($savedModel) { $savedModel } else { Copy-ZenzCpuModel -CacheRoot $cacheRoot -SourceDir $SourceDir }
+          Copy-Item -LiteralPath $bundled -Destination $path -Force
+        } else {
+          & curl.exe --fail --location --connect-timeout 15 --max-time 120 --output $path "https://huggingface.co/Miwa-Keita/$($model[1])/resolve/$($model[2])/ggml-model-Q5_K_M.gguf"
+          if ($LASTEXITCODE -ne 0) { throw "Zenz model download failed: $LASTEXITCODE" }
+        }
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -ne $model[3]) { throw "Zenz model SHA256 mismatch: $($model[0])" }
+        Write-Host "ZENZ_AB_MODEL name=$($model[0]) sha256=$hash"
+      }
+      # First verify parity test explicitly with both zenzinfer and llama on v3.5-xsmall.
+      $env:AZOOKEY_ZENZAI_TEST_MODEL = Join-Path $SourceDir 'v3.5-xsmall.gguf'
+      foreach ($eng in @('zenzinfer', 'llama')) {
+        $env:AZOOKEY_ZENZ_ENGINE = $eng
+        Remove-Item Env:AZOOKEY_ZENZINFER_THREADS -ErrorAction SilentlyContinue
+        Invoke-SwiftPackageTests -SwiftSourceDir $swiftSourceDir -TestFilter 'zenzInferParityAndIndependentConverters' -Iterations 1
+      }
+      # Run A/B arms: (model, engine, threads_override, label) in forward then reverse order.
+      $arms = @(
+        @('v3.5-xsmall', 'llama', '', 'v3.5-xsmall_llama'),
+        @('v3.5-xsmall', 'zenzinfer', '4', 'v3.5-xsmall_zenzinfer_t4'),
+        @('v3.5-xsmall', 'zenzinfer', '2', 'v3.5-xsmall_zenzinfer_t2'),
+        @('v3.2-small', 'llama', '', 'v3.2-small_llama'),
+        @('v3.2-small', 'zenzinfer', '4', 'v3.2-small_zenzinfer_t4')
+      )
+      $order = @(0, 1, 2, 3, 4, 4, 3, 2, 1, 0)
+      $run = 0
+      foreach ($idx in $order) {
+        $arm = $arms[$idx]
+        $env:AZOOKEY_ZENZAI_TEST_MODEL = Join-Path $SourceDir ($arm[0] + '.gguf')
+        $env:AZOOKEY_ZENZ_ENGINE = $arm[1]
+        if ($arm[2] -ne '') {
+          $env:AZOOKEY_ZENZINFER_THREADS = $arm[2]
+        } else {
+          Remove-Item Env:AZOOKEY_ZENZINFER_THREADS -ErrorAction SilentlyContinue
+        }
+        $outFile = Join-Path $SourceDir "zenz-ab-$run-$($arm[3]).json"
+        $env:AZOOKEY_ZENZ_EVALUATION_OUTPUT = $outFile
+        Invoke-SwiftPackageTests -SwiftSourceDir $swiftSourceDir -TestFilter 'zenzModelEvaluation' -Iterations 1
+        if (!(Test-Path -LiteralPath $outFile)) { throw "Missing A/B evaluation output: $outFile" }
+        Write-Host ("ZENZ_AB_EVALUATION arm=$($arm[3]) run=$run " + [IO.File]::ReadAllText($outFile))
+        $run++
+      }
+    } finally {
+      $env:AZOOKEY_ZENZAI_TEST_MODEL = $savedModel
+      if ($null -eq $savedEngine) { Remove-Item Env:AZOOKEY_ZENZ_ENGINE -ErrorAction SilentlyContinue } else { $env:AZOOKEY_ZENZ_ENGINE = $savedEngine }
+      if ($null -eq $savedThreads) { Remove-Item Env:AZOOKEY_ZENZINFER_THREADS -ErrorAction SilentlyContinue } else { $env:AZOOKEY_ZENZINFER_THREADS = $savedThreads }
       Remove-Item Env:AZOOKEY_ZENZ_EVALUATION_OUTPUT -ErrorAction SilentlyContinue
     }
   } else {

@@ -8,6 +8,8 @@ logs/*
 *.gguf
 *.dll
 *.lib
+zenzinfer_cpu/
+zenzinfer_cpu_avx2/
 # User-local agent settings remain private. Share only the repository reviewer
 # adapter, project skills/reviewer, and the minimal OpenCode project config.
 .codex/

@@ -70,6 +70,8 @@ Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MySettingsAppName}"; Work
 [InstallDelete]
 Type: files; Name: "{app}\llama_cpu\llava_shared.dll"
 Type: files; Name: "{app}\llama_cpu_avx2\llava_shared.dll"
+Type: files; Name: "{app}\llama_cpu\libzenzinfer.dll"
+Type: files; Name: "{app}\llama_cpu_avx2\libzenzinfer.dll"
 ; Immutable generated indexes are replaced as a set. In particular, remove
 ; old case-insensitive ASCII filenames before installing escaped identifiers.
 ; User settings and learning data live outside these payload directories.

@@ -10,7 +10,10 @@ $expectedFunctionNames = @(
   'Resolve-LlamaCpuRuntime',
   'Copy-LlamaCpuRuntimeForBuild',
   'Resolve-LlamaCpuAvx2Runtime',
-  'Copy-LlamaCpuAvx2RuntimeForBuild'
+  'Copy-LlamaCpuAvx2RuntimeForBuild',
+  'Resolve-ZenzInferCpuRuntime',
+  'Resolve-ZenzInferCpuAvx2Runtime',
+  'Copy-ZenzInferRuntimeOverlay'
 )
 $functions = @($ast.FindAll({param($node)
   $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $expectedFunctionNames
@@ -43,9 +46,17 @@ try {
   $script:requests = 0
   $script:networkFailure = $false
   function Get-FileHash {
-    param([string]$LiteralPath)
+    param([string]$LiteralPath, [string]$Algorithm = 'SHA256')
     Assert-True (Test-Path -LiteralPath $LiteralPath) 'Missing archive'
-    $hash = if ($LiteralPath -like '*llama_cpu_avx2*') {
+    $hash = if ($LiteralPath -like '*zenzinfer_cpu_avx2*libzenzinfer.dll') {
+      '3fa0c22f638b638962297c55d658618cd68974d0e825e41b3fe2071eed58a2be'
+    } elseif ($LiteralPath -like '*zenzinfer_cpu*libzenzinfer.dll') {
+      '259244157770c4ed459b15b5f3c1ff3e7e767122c984b6d6fc5eac298a15a70b'
+    } elseif ($LiteralPath -like '*zenzinfer_cpu_avx2*') {
+      'd8ecbd10ce2fa94bd17afb7f596a5f31fcc5c4c9c37de2455d3d4c0fb0a88933'
+    } elseif ($LiteralPath -like '*zenzinfer_cpu*') {
+      'cfb5a6dc607711ef81017ecaa510d61b7728b93176aca905476d9597d0278e98'
+    } elseif ($LiteralPath -like '*llama_cpu_avx2*') {
       '1369164d42e30f548a384b782b16b22f290d9176885b7ec682c1a137bb5c7a82'
     } else {
       'f72b65ae50eda6e4c9931376d17c58afcafd20739389ebee6884d967af871edc'
@@ -123,7 +134,27 @@ try {
   Assert-True (@(Get-ChildItem -Path $brokenSource -Filter '.llama_cpu-*').Count -eq 0) 'Incomplete extraction was retained'
   Assert-True (@(Get-ChildItem -Path $env:TEMP).Count -eq 0) 'Owned download archives were not cleaned up'
 
-  @{task_status='succeeded'; cases=8; downloads_mocked=$true; network_requests=0} | ConvertTo-Json -Compress
+  $zenzPayload = Join-Path $root 'zenz-payload'
+  New-Item -ItemType Directory -Path $zenzPayload | Out-Null
+  foreach ($name in @('libzenzinfer.dll', 'zenzinfer-azookey-1cc9ad34.txt')) {
+    [IO.File]::WriteAllText((Join-Path $zenzPayload $name), ('fixture-' + $name))
+  }
+  $script:fixtureArchive = Join-Path $root 'zenzinfer.zip'
+  Compress-Archive -Path (Join-Path $zenzPayload '*') -DestinationPath $script:fixtureArchive
+
+  $overlayTarget = Join-Path $root 'overlay-target'
+  New-Item -ItemType Directory -Path $overlayTarget -Force | Out-Null
+  $staleDll = Join-Path $overlayTarget 'libzenzinfer.dll'
+  [IO.File]::WriteAllText($staleDll, 'stale-dll')
+  $script:networkFailure = $true
+  Assert-Fails { Copy-ZenzInferRuntimeOverlay -CacheRoot $incomplete -SourceDir (Join-Path $root 'no-overlay-source') -TargetDir $overlayTarget -Variant 'avx2' 6>$null } 'Failed ZenzInfer download was swallowed'
+  Assert-True (!(Test-Path -LiteralPath $staleDll)) 'Failed ZenzInfer overlay did not clear stale DLL'
+  $script:networkFailure = $false
+
+  $overlayResult = Copy-ZenzInferRuntimeOverlay -CacheRoot $incomplete -SourceDir (Join-Path $root 'zenz-download-source') -TargetDir $overlayTarget -Variant 'avx2' 6>$null
+  Assert-True ($overlayResult -eq $staleDll -and (Test-Path -LiteralPath $staleDll -PathType Leaf)) 'ZenzInfer overlay did not install verified DLL'
+
+  @{task_status='succeeded'; cases=10; downloads_mocked=$true; network_requests=0} | ConvertTo-Json -Compress
 } finally {
   $env:TEMP = $originalTemp
   Remove-Item -LiteralPath $root -Recurse -Force

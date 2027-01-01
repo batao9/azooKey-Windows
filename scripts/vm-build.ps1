@@ -1,4 +1,4 @@
-param(
+﻿param(
   [Parameter(Mandatory = $true)][string]$SourceTarPath,
   [Parameter(Mandatory = $true)][string]$SourceDir,
   [Parameter(Mandatory = $true)][string]$ArtifactDir,
@@ -114,7 +114,9 @@ $mainDictDir = Join-Path $SourceDir "server-swift\\azooKey_dictionary_storage\\D
 
 $llamaCpuDir = Copy-LlamaCpuRuntimeForBuild -CacheRoot $cacheRoot -SourceDir $SourceDir
 $llamaCpuAvx2Dir = Copy-LlamaCpuAvx2RuntimeForBuild -CacheRoot $cacheRoot -SourceDir $SourceDir
-Write-Host "prepared validated llama cpu and avx2 assets"
+$zenzAvx = Copy-ZenzInferRuntimeOverlay -CacheRoot $cacheRoot -SourceDir $SourceDir -TargetDir $llamaCpuDir -Variant 'avx'
+$zenzAvx2 = Copy-ZenzInferRuntimeOverlay -CacheRoot $cacheRoot -SourceDir $SourceDir -TargetDir $llamaCpuAvx2Dir -Variant 'avx2'
+Write-Host "prepared validated llama cpu/avx2 assets (zenzinfer avx=$($zenzAvx -ne $null) avx2=$($zenzAvx2 -ne $null))"
 
 if ($downloadAllAssets) {
   if (!(Test-Path (Join-Path $llamaCudaDir "llama.dll"))) {

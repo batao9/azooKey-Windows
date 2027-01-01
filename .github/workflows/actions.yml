@@ -26,6 +26,11 @@ env:
   LLAMA_AVX2_SHA256: 1369164d42e30f548a384b782b16b22f290d9176885b7ec682c1a137bb5c7a82
   LLAMA_CPU_URL: https://github.com/batao9/llama.cpp/releases/download/hc4-1d500559/llama-hc4-win-avx-x64.zip
   LLAMA_CPU_AVX2_URL: https://github.com/batao9/llama.cpp/releases/download/hc4-1d500559/llama-hc4-win-avx2-x64.zip
+  ZENZINFER_RELEASE_VERSION: azookey-0.2.0-1cc9ad34
+  ZENZINFER_AVX_SHA256: cfb5a6dc607711ef81017ecaa510d61b7728b93176aca905476d9597d0278e98
+  ZENZINFER_AVX2_SHA256: d8ecbd10ce2fa94bd17afb7f596a5f31fcc5c4c9c37de2455d3d4c0fb0a88933
+  ZENZINFER_CPU_URL: https://github.com/batao9/ZenzInfer/releases/download/azookey-0.2.0-1cc9ad34/zenzinfer-win-avx-x64.zip
+  ZENZINFER_CPU_AVX2_URL: https://github.com/batao9/ZenzInfer/releases/download/azookey-0.2.0-1cc9ad34/zenzinfer-win-avx2-x64.zip
   LLAMA_CUDA_URL: https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-cuda-cu12.4-x64.zip
   LLAMA_VULKAN_URL: https://github.com/fkunn1326/llama.cpp/releases/download/b4846/llama-b4846-bin-win-vulkan-x64.zip
   ZENZ_MODEL_URL: https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf/resolve/3f1dd14ab8e172e9be09ed02b9772678b9b5705a/ggml-model-Q8_0.gguf
@@ -176,7 +181,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: llama_cpu
-        key: ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-cpu
+        key: ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-zenzinfer-${{ env.ZENZINFER_RELEASE_VERSION }}-cpu
 
     - name: Download llama CPU runtime
       if: steps.cache-llama-cpu.outputs.cache-hit != 'true'
@@ -186,6 +191,12 @@ jobs:
         Invoke-WebRequest -Uri "${{ env.LLAMA_CPU_URL }}" -OutFile $archive
         if ((Get-FileHash $archive).Hash -ne $env:LLAMA_AVX_SHA256) { throw "Invalid AVX archive" }
         Expand-Archive -Path $archive -DestinationPath llama_cpu -Force
+        $zenzArchive = Join-Path $env:RUNNER_TEMP "zenzinfer-cpu.zip"
+        $zenzStage = Join-Path $env:RUNNER_TEMP "zenzinfer-cpu"
+        Invoke-WebRequest -Uri "${{ env.ZENZINFER_CPU_URL }}" -OutFile $zenzArchive
+        if ((Get-FileHash $zenzArchive).Hash -ne $env:ZENZINFER_AVX_SHA256) { throw "Invalid ZenzInfer AVX archive" }
+        Expand-Archive -Path $zenzArchive -DestinationPath $zenzStage -Force
+        Copy-Item (Join-Path $zenzStage "libzenzinfer.dll") -Destination (Join-Path llama_cpu "libzenzinfer.dll") -Force
 
     - name: Add Swift test runtimes to PATH
       shell: pwsh
@@ -339,7 +350,7 @@ jobs:
           llama_cuda
           llama_vulkan
           zenz.gguf
-        key: ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-zenz-v35-xsmall-q8-${{ hashFiles('.github/workflows/actions.yml') }}
+        key: ${{ runner.os }}-llama-${{ env.LLAMA_RELEASE_VERSION }}-zenzinfer-${{ env.ZENZINFER_RELEASE_VERSION }}-zenz-v35-xsmall-q8-${{ hashFiles('.github/workflows/actions.yml') }}
 
     - name: Download prebuilt llama and zenz model
       if: steps.cache-llama-zenz.outputs.cache-hit != 'true'
@@ -359,8 +370,26 @@ jobs:
           Remove-Item $tempZip
         }
 
+        function Download-ZenzInferDll {
+          param (
+            [string]$url,
+            [string]$destFolder,
+            [string]$expectedHash
+          )
+          $tempZip = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName() + ".zip")
+          $tempDir = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName())
+          Invoke-WebRequest -Uri $url -OutFile $tempZip
+          if ((Get-FileHash $tempZip).Hash -ne $expectedHash) { throw "Invalid ZenzInfer archive for $destFolder" }
+          Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force
+          Copy-Item (Join-Path $tempDir "libzenzinfer.dll") -Destination (Join-Path $destFolder "libzenzinfer.dll") -Force
+          Remove-Item $tempZip -Force
+          Remove-Item $tempDir -Recurse -Force
+        }
+
         Download-Extract -url "${{ env.LLAMA_CPU_URL }}" -destFolder "llama_cpu" -expectedHash $env:LLAMA_AVX_SHA256
         Download-Extract -url "${{ env.LLAMA_CPU_AVX2_URL }}" -destFolder "llama_cpu_avx2" -expectedHash $env:LLAMA_AVX2_SHA256
+        Download-ZenzInferDll -url "${{ env.ZENZINFER_CPU_URL }}" -destFolder "llama_cpu" -expectedHash $env:ZENZINFER_AVX_SHA256
+        Download-ZenzInferDll -url "${{ env.ZENZINFER_CPU_AVX2_URL }}" -destFolder "llama_cpu_avx2" -expectedHash $env:ZENZINFER_AVX2_SHA256
         Download-Extract -url "${{ env.LLAMA_CUDA_URL }}" -destFolder "llama_cuda"
         Download-Extract -url "${{ env.LLAMA_VULKAN_URL }}" -destFolder "llama_vulkan"
         Invoke-WebRequest -Uri "${{ env.ZENZ_MODEL_URL }}" -OutFile "zenz.gguf"

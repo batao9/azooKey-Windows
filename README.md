@@ -171,12 +171,14 @@ Windows IME のクラッシュは OS のフリーズにつながる可能性が�
    npm ci --prefix frontend
    ```
 
-2. [GitHub Actions のビルド定義](.github/workflows/actions.yml) の `env` にある URL から、次のランタイムとモデルを取得します。配置先はリポジトリ直下からの相対パスです。Swift SDK の調整が必要な場合は、同じ定義の `Fix Swift SDK` を参照してください。
+2. [GitHub Actions のビルド定義](.github/workflows/actions.yml) の `env` にある URL（および対応する `*_SHA256`）から、次のランタイムとモデルを取得・検証します。配置先はリポジトリ直下からの相対パスです。Swift SDK の調整が必要な場合は、同じ定義の `Fix Swift SDK` を参照してください。
 
    | 取得元の変数名 | 配置先 |
    | --- | --- |
    | `LLAMA_CPU_URL` | `llama_cpu/` に展開 |
    | `LLAMA_CPU_AVX2_URL` | `llama_cpu_avx2/` に展開 |
+   | `ZENZINFER_CPU_URL` | 展開後の `libzenzinfer.dll` を `llama_cpu/` に配置 |
+   | `ZENZINFER_CPU_AVX2_URL` | 展開後の `libzenzinfer.dll` を `llama_cpu_avx2/` に配置 |
    | `LLAMA_CUDA_URL` | `llama_cuda/` に展開 |
    | `LLAMA_VULKAN_URL` | `llama_vulkan/` に展開 |
    | `ZENZ_MODEL_URL` | `zenz.gguf` として保存 |
