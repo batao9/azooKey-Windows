@@ -21,3 +21,5 @@ for (const name of ["learning.patch", "zenz-context.patch"]) {
 }
 copyFileSync(join(root, "ConverterSupport", "LearningWriter.swift"),
     join(dir, "Sources", "KanaKanjiConverterModule", "DictionaryManagement", "LearningWriter.swift"));
+copyFileSync(join(root, "ConverterSupport", "ZenzInferBackend.swift"),
+    join(dir, "Sources", "KanaKanjiConverterModule", "ConversionAlgorithms", "Zenzai", "Zenz", "ZenzInferBackend.swift"));

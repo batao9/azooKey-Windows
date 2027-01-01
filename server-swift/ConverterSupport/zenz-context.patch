@@ -1,12 +1,447 @@
 diff --git a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
+index 680a785..cffa5d0 100644
 --- a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
 +++ b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
-@@ -79,2 +79,3 @@
+@@ -22,10 +22,12 @@ enum ZenzError: LocalizedError {
+ }
+
+ final class ZenzContext {
+-    private var model: OpaquePointer
+-    private var context: OpaquePointer
+-    private var vocab: OpaquePointer
+-    private var batch: llama_batch
++    private enum Backend {
++        case llama(model: OpaquePointer, context: OpaquePointer?, vocab: OpaquePointer, batch: llama_batch)
++        case zenzInfer(ZenzInferEngineContext)
++    }
++
++    private var backend: Backend
+     private var prevInputBySeq: [llama_seq_id: [llama_token]] = [:]
+     private var prevPromptBySeq: [llama_seq_id: [llama_token]] = [:]
+
+@@ -34,17 +36,30 @@ final class ZenzContext {
+     private let inputPredictionSeqId: llama_seq_id = 1
+
+     init(model: OpaquePointer, context: OpaquePointer, vocab: OpaquePointer) {
+-        self.model = model
+-        self.context = context
+-        self.vocab = vocab
+-        self.batch = llama_batch_init(512, 0, 1)
++        self.backend = .llama(
++            model: model,
++            context: context,
++            vocab: vocab,
++            batch: llama_batch_init(512, 0, 1)
++        )
++    }
++
++    init(zenzInfer: ZenzInferEngineContext) {
++        self.backend = .zenzInfer(zenzInfer)
+     }
+
+     deinit {
+-        llama_batch_free(batch)
+-        llama_free(context)
+-        llama_model_free(model)
+-        llama_backend_free()
++        switch self.backend {
++        case .llama(let model, let context, _, let batch):
++            llama_batch_free(batch)
++            if let context {
++                llama_free(context)
++            }
++            llama_model_free(model)
++            llama_backend_free()
++        case .zenzInfer:
++            break
++        }
+     }
+
+     private static var ctx_params: llama_context_params {
+@@ -59,11 +74,34 @@ final class ZenzContext {
+     }
+
+     static func createContext(path: String) throws -> ZenzContext {
++        #if Zenzai
++        let gpuLayers: Int32 = KanaKanjiConverterEngineRuntime.resolvedGpuLayerCount
++        #else
++        let gpuLayers: Int32 = 0
++        #endif
++
++        switch ZenzInferBackendSelector.select(path: path, gpuLayerCount: gpuLayers) {
++        case .useZenzInfer(let engine):
++            KanaKanjiConverterEngineRuntime.recordActiveZenzBackend(
++                engine: "zenzinfer",
++                dllPath: engine.dllPath,
++                threads: engine.threads,
++                contextSize: engine.contextSize
++            )
++            return ZenzContext(zenzInfer: engine)
++        case .failedRequired(let reason):
++            KanaKanjiConverterEngineRuntime.recordZenzBackendFailure()
++            debug("Required ZenzInfer backend unavailable: \(reason)")
++            throw ZenzError.couldNotLoadModel(path: "\(path) [zenzinfer required: \(reason)]")
++        case .useLlama:
++            break
++        }
++
+         llama_backend_init()
+         var model_params = llama_model_default_params()
+         model_params.use_mmap = true
+         #if Zenzai
+-        model_params.n_gpu_layers = KanaKanjiConverterEngineRuntime.resolvedGpuLayerCount
++        model_params.n_gpu_layers = gpuLayers
+         #endif
+         #if ZenzaiCPU
+         // CPU 専用: GPU へのオフロードを無効化
+@@ -72,111 +110,168 @@ final class ZenzContext {
+         #endif
+         let model = llama_model_load_from_file(path, model_params)
+         guard let model else {
++            KanaKanjiConverterEngineRuntime.recordZenzBackendFailure()
+             debug("Could not load model at \(path)")
+             throw ZenzError.couldNotLoadModel(path: path)
+         }
+
          var params = ctx_params
 +        params.n_ctx = min(params.n_ctx, UInt32(clamping: llama_model_n_ctx_train(model)))
          #if ZenzaiCPU
-@@ -100,3 +101,4 @@
-         llama_free(self.context)
-         var params = Self.ctx_params
-+        params.n_ctx = min(params.n_ctx, UInt32(clamping: llama_model_n_ctx_train(self.model)))
-         #if ZenzaiCPU
+         // CPU 専用: KV / KQV 等の GPU オフロードを完全に無効化
+         params.offload_kqv = false
+         #endif
+         let context = llama_init_from_model(model, params)
+         guard let context else {
++            KanaKanjiConverterEngineRuntime.recordZenzBackendFailure()
++            llama_model_free(model)
+             debug("Could not load context!")
+             throw ZenzError.couldNotLoadContext
+         }
+
+         let vocab = llama_model_get_vocab(model)
+         guard let vocab else {
++            KanaKanjiConverterEngineRuntime.recordZenzBackendFailure()
++            llama_free(context)
++            llama_model_free(model)
+             debug("Could not load vocab!")
+             throw ZenzError.couldNotLoadVocab
+         }
+
++        KanaKanjiConverterEngineRuntime.recordActiveZenzBackend(
++            engine: "llama",
++            dllPath: nil,
++            threads: Int(params.n_threads),
++            contextSize: Int(llama_n_ctx(context))
++        )
+         return ZenzContext(model: model, context: context, vocab: vocab)
+     }
+
+     func resetContext() throws {
+-        llama_free(self.context)
+-        var params = Self.ctx_params
+-        #if ZenzaiCPU
+-        params.offload_kqv = false
+-        #endif
+-        let context = llama_init_from_model(self.model, params)
+-        guard let context else {
+-            debug("Could not load context!")
+-            throw ZenzError.couldNotLoadContext
++        switch self.backend {
++        case .zenzInfer(let engine):
++            engine.reset()
++            self.prevInputBySeq = [:]
++            self.prevPromptBySeq = [:]
++        case .llama(let model, let oldContext, let vocab, let batch):
++            // Transition to context=nil before freeing so a failed re-init never leaves a freed pointer live.
++            self.backend = .llama(model: model, context: nil, vocab: vocab, batch: batch)
++            self.prevInputBySeq = [:]
++            self.prevPromptBySeq = [:]
++            if let oldContext {
++                llama_free(oldContext)
++            }
++            var params = Self.ctx_params
++            params.n_ctx = min(params.n_ctx, UInt32(clamping: llama_model_n_ctx_train(model)))
++            #if ZenzaiCPU
++            params.offload_kqv = false
++            #endif
++            let context = llama_init_from_model(model, params)
++            guard let context else {
++                KanaKanjiConverterEngineRuntime.recordZenzBackendFailure()
++                debug("Could not load context!")
++                throw ZenzError.couldNotLoadContext
++            }
++            self.backend = .llama(model: model, context: context, vocab: vocab, batch: batch)
++            KanaKanjiConverterEngineRuntime.recordActiveZenzBackend(
++                engine: "llama",
++                dllPath: nil,
++                threads: Int(params.n_threads),
++                contextSize: Int(llama_n_ctx(context))
++            )
+         }
+-        self.context = context
+-        self.prevInputBySeq = [:]
+-        self.prevPromptBySeq = [:]
+     }
+
+     private func getLogits(tokens: [llama_token], logits_start_index: Int = 0, seqId: llama_seq_id = 0) -> UnsafeMutablePointer<Float>? {
+-        let n_ctx = Int(llama_n_ctx(context))
+-        let maxTokens = min(Int(n_len), n_ctx)
+-        guard !tokens.isEmpty,
+-              tokens.count <= maxTokens,
+-              logits_start_index >= 0,
+-              logits_start_index < tokens.count
+-        else {
+-            debug("error: invalid getLogits bounds tokens=\(tokens.count) logits_start_index=\(logits_start_index) maxTokens=\(maxTokens)")
+-            return nil
+-        }
++        switch self.backend {
++        case .zenzInfer(let engine):
++            let maxTokens = min(Int(n_len), engine.contextSize)
++            guard !tokens.isEmpty,
++                  tokens.count <= maxTokens,
++                  logits_start_index >= 0,
++                  logits_start_index < tokens.count
++            else {
++                debug("error: invalid getLogits bounds tokens=\(tokens.count) logits_start_index=\(logits_start_index) maxTokens=\(maxTokens)")
++                return nil
++            }
++            guard let logits = engine.evaluateRange(tokens: tokens, startOffset: logits_start_index) else {
++                debug("zenz_evaluate_range() failed")
++                return nil
++            }
++            self.prevInputBySeq[seqId] = tokens
++            return logits
+
+-        let currentPrevInput = self.prevInputBySeq[seqId] ?? []
+-        var effectivePrevInput = currentPrevInput
++        case .llama(let model, let context, let vocab, var batch):
++            guard let context else {
++                debug("error: llama context unavailable after failed reset")
++                return nil
++            }
++            let n_ctx = Int(llama_n_ctx(context))
++            let maxTokens = min(Int(n_len), n_ctx)
++            guard !tokens.isEmpty,
++                  tokens.count <= maxTokens,
++                  logits_start_index >= 0,
++                  logits_start_index < tokens.count
++            else {
++                debug("error: invalid getLogits bounds tokens=\(tokens.count) logits_start_index=\(logits_start_index) maxTokens=\(maxTokens)")
++                return nil
++            }
+
+-        // Try to copy KV cache from the other sequence if it gives a longer prefix match.
+-        let otherSeqId: llama_seq_id? = if seqId == evalSeqId {
+-            inputPredictionSeqId
+-        } else if seqId == inputPredictionSeqId {
+-            evalSeqId
+-        } else {
+-            nil
+-        }
+-        if let otherSeqId, let otherPrevInput = self.prevInputBySeq[otherSeqId] {
+-            let currentPrefix = currentPrevInput.commonPrefix(with: tokens).count
+-            let otherPrefix = otherPrevInput.commonPrefix(with: tokens).count
+-            if otherPrefix > currentPrefix {
+-                let copiedPrefixCount = min(otherPrefix, logits_start_index)
+-                if copiedPrefixCount > 0 {
+-                    llama_kv_cache_seq_rm(context, seqId, 0, -1)
+-                    llama_kv_cache_seq_cp(context, otherSeqId, seqId, 0, llama_pos(copiedPrefixCount))
+-                    effectivePrevInput = otherPrevInput
++            let currentPrevInput = self.prevInputBySeq[seqId] ?? []
++            var effectivePrevInput = currentPrevInput
++
++            // Try to copy KV cache from the other sequence if it gives a longer prefix match.
++            let otherSeqId: llama_seq_id? = if seqId == evalSeqId {
++                inputPredictionSeqId
++            } else if seqId == inputPredictionSeqId {
++                evalSeqId
++            } else {
++                nil
++            }
++            if let otherSeqId, let otherPrevInput = self.prevInputBySeq[otherSeqId] {
++                let currentPrefix = currentPrevInput.commonPrefix(with: tokens).count
++                let otherPrefix = otherPrevInput.commonPrefix(with: tokens).count
++                if otherPrefix > currentPrefix {
++                    let copiedPrefixCount = min(otherPrefix, logits_start_index)
++                    if copiedPrefixCount > 0 {
++                        llama_kv_cache_seq_rm(context, seqId, 0, -1)
++                        llama_kv_cache_seq_cp(context, otherSeqId, seqId, 0, llama_pos(copiedPrefixCount))
++                        effectivePrevInput = otherPrevInput
++                    }
+                 }
+             }
+-        }
+
+-        // Manage KV cache: remove entries that differ from previous input
+-        let prefixCacheCount: Int
+-        do {
+-            #if DEBUG
+-            let pos_max = llama_kv_cache_seq_pos_max(self.context, seqId)
+-            debug("pos max:", pos_max, "prevInput count:", effectivePrevInput.count, "tokens count:", tokens.count)
+-            #endif
+-            let commonTokens = effectivePrevInput.commonPrefix(with: tokens)
+-            // Remove KV cache from position commonTokens.count onwards to recompute divergent part
+-            // removed range: [llama_pos(commonTokens.count), inf)
+-            prefixCacheCount = min(commonTokens.count, logits_start_index)
+-            llama_kv_cache_seq_rm(context, seqId, llama_pos(prefixCacheCount), -1)
+-            #if DEBUG
+-            debug("new pos max:", llama_kv_cache_seq_pos_max(self.context, seqId), "commonTokens:", commonTokens.count)
+-            #endif
+-        }
+-        self.batch.n_tokens = 0
+-        for i in tokens.indices.dropFirst(prefixCacheCount) {
+-            Self.llama_batch_add(&self.batch, tokens[i], Int32(i), seqId, logits: logits_start_index <= i)
+-        }
+-        // 評価
+-        if llama_decode(context, self.batch) != 0 {
+-            debug("llama_decode() failed")
+-            self.prevInputBySeq[seqId] = Array(effectivePrevInput.prefix(prefixCacheCount))
+-            return nil
++            // Manage KV cache: remove entries that differ from previous input
++            let prefixCacheCount: Int
++            do {
++                #if DEBUG
++                let pos_max = llama_kv_cache_seq_pos_max(context, seqId)
++                debug("pos max:", pos_max, "prevInput count:", effectivePrevInput.count, "tokens count:", tokens.count)
++                #endif
++                let commonTokens = effectivePrevInput.commonPrefix(with: tokens)
++                // Remove KV cache from position commonTokens.count onwards to recompute divergent part
++                // removed range: [llama_pos(commonTokens.count), inf)
++                prefixCacheCount = min(commonTokens.count, logits_start_index)
++                llama_kv_cache_seq_rm(context, seqId, llama_pos(prefixCacheCount), -1)
++                #if DEBUG
++                debug("new pos max:", llama_kv_cache_seq_pos_max(context, seqId), "commonTokens:", commonTokens.count)
++                #endif
++            }
++            batch.n_tokens = 0
++            for i in tokens.indices.dropFirst(prefixCacheCount) {
++                Self.llama_batch_add(&batch, tokens[i], Int32(i), seqId, logits: logits_start_index <= i)
++            }
++            self.backend = .llama(model: model, context: context, vocab: vocab, batch: batch)
++            // 評価
++            if llama_decode(context, batch) != 0 {
++                debug("llama_decode() failed")
++                self.prevInputBySeq[seqId] = Array(effectivePrevInput.prefix(prefixCacheCount))
++                return nil
++            }
++            // update cached input for next call (for KV cache management)
++            self.prevInputBySeq[seqId] = tokens
++            return llama_get_logits(context)
+         }
+-        // update cached input for next call (for KV cache management)
+-        self.prevInputBySeq[seqId] = tokens
+-        return llama_get_logits(context)
+     }
+
+     func previousEvaluationPromptTokens() -> [llama_token] {
+@@ -208,11 +303,21 @@ final class ZenzContext {
+     }
+
+     var vocabSize: Int {
+-        Int(llama_vocab_n_tokens(vocab))
++        switch self.backend {
++        case .llama(_, _, let vocab, _):
++            return Int(llama_vocab_n_tokens(vocab))
++        case .zenzInfer(let engine):
++            return engine.vocabSize
++        }
+     }
+
+     var eosToken: llama_token {
+-        llama_vocab_eos(vocab)
++        switch self.backend {
++        case .llama(_, _, let vocab, _):
++            return llama_vocab_eos(vocab)
++        case .zenzInfer(let engine):
++            return engine.eosToken
++        }
+     }
+
+     func decodeTokens(_ tokens: [llama_token]) -> String {
+@@ -237,43 +342,57 @@ final class ZenzContext {
+         text.replacingOccurrences(of: " ", with: "\u{3000}").replacingOccurrences(of: "\n", with: "")
+     }
+     private func tokenize(text: String, add_bos: Bool, add_eos: Bool = false) -> [llama_token] {
+-        let utf8Count = text.utf8.count
+-        let n_tokens = utf8Count + (add_bos ? 1 : 0)
+-        let tokens = UnsafeMutablePointer<llama_token>.allocate(capacity: n_tokens)
+-        let tokenCount = llama_tokenize(vocab, text, Int32(utf8Count), tokens, Int32(n_tokens), add_bos, false)
+-        var swiftTokens: [llama_token] = if tokenCount < 0 {
+-            [llama_vocab_bos(vocab)]
+-        } else {
+-            (0..<tokenCount).map {tokens[Int($0)]}
+-        }
+-        tokens.deallocate()
+-        if add_eos {
+-            swiftTokens.append(llama_vocab_eos(vocab))
++        switch self.backend {
++        case .zenzInfer(let engine):
++            var swiftTokens = engine.tokenize(text)
++            if add_eos {
++                swiftTokens.append(engine.eosToken)
++            }
++            return swiftTokens
++        case .llama(_, _, let vocab, _):
++            let utf8Count = text.utf8.count
++            let n_tokens = utf8Count + (add_bos ? 1 : 0)
++            let tokens = UnsafeMutablePointer<llama_token>.allocate(capacity: n_tokens)
++            let tokenCount = llama_tokenize(vocab, text, Int32(utf8Count), tokens, Int32(n_tokens), add_bos, false)
++            var swiftTokens: [llama_token] = if tokenCount < 0 {
++                [llama_vocab_bos(vocab)]
++            } else {
++                (0..<tokenCount).map {tokens[Int($0)]}
++            }
++            tokens.deallocate()
++            if add_eos {
++                swiftTokens.append(llama_vocab_eos(vocab))
++            }
++            return swiftTokens
+         }
+-        return swiftTokens
+     }
+
+     /// - note: The result does not contain null-terminator
+     func tokenToPiece(token: llama_token) -> [CChar] {
+-        let result = UnsafeMutablePointer<Int8>.allocate(capacity: 8)
+-        result.initialize(repeating: Int8(0), count: 8)
+-        defer {
+-            result.deallocate()
+-        }
+-        let nTokens = llama_token_to_piece(vocab, token, result, 8, 0, false)
+-
+-        if nTokens < 0 {
+-            let newResult = UnsafeMutablePointer<Int8>.allocate(capacity: Int(-nTokens))
+-            newResult.initialize(repeating: Int8(0), count: Int(-nTokens))
++        switch self.backend {
++        case .zenzInfer(let engine):
++            return engine.tokenToPiece(token)
++        case .llama(_, _, let vocab, _):
++            let result = UnsafeMutablePointer<Int8>.allocate(capacity: 8)
++            result.initialize(repeating: Int8(0), count: 8)
+             defer {
+-                newResult.deallocate()
++                result.deallocate()
++            }
++            let nTokens = llama_token_to_piece(vocab, token, result, 8, 0, false)
++
++            if nTokens < 0 {
++                let newResult = UnsafeMutablePointer<Int8>.allocate(capacity: Int(-nTokens))
++                newResult.initialize(repeating: Int8(0), count: Int(-nTokens))
++                defer {
++                    newResult.deallocate()
++                }
++                let nNewTokens = llama_token_to_piece(vocab, token, newResult, Int32(-nTokens), 0, false)
++                let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: newResult, count: Int(nNewTokens))
++                return Array(bufferPointer)
++            } else {
++                let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: result, count: Int(nTokens))
++                return Array(bufferPointer)
+             }
+-            let nNewTokens = llama_token_to_piece(vocab, token, newResult, Int32(-nTokens), 0, false)
+-            let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: newResult, count: Int(nNewTokens))
+-            return Array(bufferPointer)
+-        } else {
+-            let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: result, count: Int(nTokens))
+-            return Array(bufferPointer)
+         }
+     }
+ }

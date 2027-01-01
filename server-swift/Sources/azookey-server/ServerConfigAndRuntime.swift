@@ -431,6 +431,7 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
         "use_zenzai=\(useZenzai)",
         "backend=\(sanitizeDiagnosticField(snapshot.normalizedBackend))",
         "backend_raw=\(sanitizeDiagnosticField(snapshot.backend))",
+        "zenz_engine=\(sanitizeDiagnosticField(KanaKanjiConverterEngineRuntime.activeZenzBackendDiagnostics.engine))",
         "cpu_backend_supported=\(snapshot.cpuBackendSupported)",
         "profile_len=\(snapshot.profileLength)",
         "context_len=\(contextLength)",
