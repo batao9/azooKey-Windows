@@ -22,7 +22,6 @@ void FreeCandidateList(struct FFICandidate **ptr, int length);
 bool CommitLearningCandidate(unsigned long long candidateId, int commitKind);
 void FlushLearningSelectionOverrides(void);
 bool ResetLearningMemory(void);
-int32_t SelectJevCandidate(const char *json);
 
 #ifdef __cplusplus
 }

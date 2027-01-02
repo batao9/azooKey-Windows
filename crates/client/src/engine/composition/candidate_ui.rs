@@ -312,7 +312,6 @@ impl TextServiceFactory {
                 return Ok(());
             }
         }
-        self.cancel_jev_conversion();
         if !self.candidate_window_request_is_current(scope) {
             return Ok(());
         }
@@ -675,10 +674,6 @@ impl TextServiceFactory {
         app_config: &AppConfig,
         transition: &CompositionState,
     ) -> Result<()> {
-        if app_config.general.jev_conversion && *transition == CompositionState::Composing {
-            self.hide_candidate_window_ui(ipc_service)?;
-            return Ok(());
-        }
         let reading = Self::live_conversion_reading(app_config, candidates, transition);
         let reading_update = reading.or(Some(""));
         let reading_vertical_adjustment =

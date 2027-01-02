@@ -7,25 +7,78 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use windows::{
     core::{IUnknown, Interface},
-    Win32::UI::TextServices::{
-        ITfCompartmentMgr, ITfContext, ITfDocumentMgr, ITfRange,
-        GUID_COMPARTMENT_TRANSITORYEXTENSION_PARENT, TF_ANCHOR_END, TF_ANCHOR_START,
-        TF_DEFAULT_SELECTION, TF_HALTCOND, TF_HF_OBJECT, TF_SELECTION, TS_SS_TRANSITORY,
+    Win32::{
+        System::Com::CoTaskMemFree,
+        UI::TextServices::{
+            IEnumTfPropertyValue, ITfCompartmentMgr, ITfContext, ITfDocumentMgr, ITfInputScope,
+            ITfRange, GUID_COMPARTMENT_TRANSITORYEXTENSION_PARENT, GUID_PROP_INPUTSCOPE,
+            TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_HALTCOND, TF_HF_OBJECT,
+            TF_PROPERTYVAL, TF_SELECTION, TS_SS_TRANSITORY,
+        },
     },
 };
 
 use crate::{
     engine::{
         ipc_service::{current_input_trace_request_id, IPCService},
-        state::IMEState,
+        state::{keyboard_disabled_from_context, IMEState},
     },
     extension::utf16_code_unit_len,
 };
 
-use super::{edit_session::read_edit_session, factory::TextServiceFactory};
+use super::{edit_session::read_edit_session, factory::TextServiceFactory, has_same_com_identity};
+
+fn input_scope_allows_text(value: &windows::core::VARIANT) -> Result<bool> {
+    if value.is_empty() {
+        return Ok(true);
+    }
+    let input_scope = IUnknown::try_from(value)?.cast::<ITfInputScope>()?;
+    let mut scopes_ptr = std::ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        let result = input_scope.GetInputScopes(&mut scopes_ptr, &mut count);
+        let allowed = result.map(|()| {
+            count == 0
+                || (!scopes_ptr.is_null()
+                    && !std::slice::from_raw_parts(scopes_ptr, count as usize)
+                        .iter()
+                        .copied()
+                        .any(TextServiceFactory::is_sensitive_input_scope))
+        });
+        CoTaskMemFree(Some(scopes_ptr.cast()));
+        Ok(allowed?)
+    }
+}
+
+fn tracked_input_scope_allows_text(value: &windows::core::VARIANT) -> Result<bool> {
+    let values = IUnknown::try_from(value)?.cast::<IEnumTfPropertyValue>()?;
+    let mut items = [TF_PROPERTYVAL::default()];
+    let mut fetched = 0;
+    let result = unsafe { values.Next(&mut items, &mut fetched) };
+    // TF_PROPERTYVAL does not release its ManuallyDrop VARIANT.
+    let value = unsafe { ManuallyDrop::take(&mut items[0].varValue) };
+    result?;
+    anyhow::ensure!(
+        fetched == 1 && items[0].guidId == GUID_PROP_INPUTSCOPE,
+        "Missing tracked input-scope property"
+    );
+    input_scope_allows_text(&value)
+}
+
+// An absent/unsupported enumeration must not certify an unchecked text range.
+fn scope_ranges_allow_text(mut next: impl FnMut() -> Result<Option<bool>>) -> Result<bool> {
+    let mut checked = false;
+    while let Some(allowed) = next()? {
+        if !allowed {
+            return Ok(false);
+        }
+        checked = true;
+    }
+    Ok(checked)
+}
 
 fn preview_end_shift(preview: &str) -> anyhow::Result<i32> {
     Ok(-utf16_code_unit_len(preview)?)
@@ -255,8 +308,69 @@ impl TextServiceFactory {
         reusable
     }
 
+    pub(crate) fn context_input_scope_allows_text(
+        context: &ITfContext,
+        cookie: u32,
+        range: &ITfRange,
+    ) -> Result<bool> {
+        if keyboard_disabled_from_context(context) {
+            return Ok(false);
+        }
+        unsafe {
+            input_scope_allows_text(
+                &context
+                    .GetAppProperty(&GUID_PROP_INPUTSCOPE)?
+                    .GetValue(cookie, range)?,
+            )
+        }
+    }
+
+    pub(crate) fn context_range_allows_text(
+        context: &ITfContext,
+        cookie: u32,
+        range: &ITfRange,
+    ) -> Result<bool> {
+        unsafe {
+            if !has_same_com_identity(context, &range.GetContext()?)
+                || keyboard_disabled_from_context(context)
+            {
+                return Ok(false);
+            }
+            let property = context.TrackProperties(&[], &[&GUID_PROP_INPUTSCOPE])?;
+            let mut ranges = None;
+            property.EnumRanges(cookie, &mut ranges, range)?;
+            let ranges = ranges.context("Missing input-scope ranges")?;
+            let unchecked = range.Clone()?;
+            scope_ranges_allow_text(|| {
+                let mut items = [None];
+                let mut fetched = 0;
+                ranges.Next(&mut items, &mut fetched)?;
+                if fetched == 0 {
+                    // Reject missing spans, including an entirely absent property.
+                    anyhow::ensure!(
+                        unchecked.CompareStart(cookie, range, TF_ANCHOR_END)? == 0,
+                        "Incomplete input-scope coverage"
+                    );
+                    return Ok(None);
+                }
+                let item = items[0].as_ref().context("Missing input-scope range")?;
+                // Require contiguous, nonempty spans within the requested range.
+                anyhow::ensure!(
+                    fetched == 1
+                        && item.CompareStart(cookie, &unchecked, TF_ANCHOR_START)? == 0
+                        && item.CompareEnd(cookie, &unchecked, TF_ANCHOR_START)? > 0
+                        && item.CompareEnd(cookie, range, TF_ANCHOR_END)? <= 0,
+                    "Invalid input-scope coverage"
+                );
+                let allowed = tracked_input_scope_allows_text(&property.GetValue(cookie, item)?)?;
+                unchecked.ShiftStartToRange(cookie, item, TF_ANCHOR_END)?;
+                Ok(Some(allowed))
+            })
+        }
+    }
+
     pub fn update_context(&self, preview: &str) -> Result<Option<String>> {
-        self.update_context_with_scope_check(preview, false, None)
+        self.update_context_with_scope_check(preview, None)
     }
 
     pub(crate) fn update_context_for_preview_continuation(
@@ -264,17 +378,12 @@ impl TextServiceFactory {
         current_display: &str,
         committed: &str,
     ) -> Result<Option<String>> {
-        self.update_context_with_scope_check(current_display, false, Some(committed))
-    }
-
-    pub(crate) fn update_context_for_jev(&self, preview: &str) -> Result<Option<String>> {
-        self.update_context_with_scope_check(preview, true, None)
+        self.update_context_with_scope_check(current_display, Some(committed))
     }
 
     fn update_context_with_scope_check(
         &self,
         preview: &str,
-        for_jev: bool,
         committed: Option<&str>,
     ) -> Result<Option<String>> {
         let trace_request_id = current_input_trace_request_id();
@@ -294,7 +403,7 @@ impl TextServiceFactory {
             let source_context_raw = com_identity(&source_context)?;
             let tip_composition_raw = composition.as_ref().map(com_identity).transpose()?;
 
-            if !for_jev && committed.is_none() {
+            if committed.is_none() {
                 if let Some(tip_composition_raw) = tip_composition_raw {
                     if let Some(ipc_service) = IMEState::ipc_service()? {
                         let cached = {
@@ -386,12 +495,8 @@ impl TextServiceFactory {
                         } else {
                             range
                         };
-                        read_surrounding_ranges(cookie, &excluded, !for_jev, |span| {
-                            Self::jev_context_range_allows_remote_scoring(
-                                &parent_context,
-                                cookie,
-                                span,
-                            )
+                        read_surrounding_ranges(cookie, &excluded, true, |span| {
+                            Self::context_range_allows_text(&parent_context, cookie, span)
                         })
                     }
                 }),
@@ -426,11 +531,6 @@ impl TextServiceFactory {
                 );
             }
 
-            // Jev passes this fresh value explicitly; it must not touch KKC's cache
-            // or issue the normal synchronous set_context RPC.
-            if for_jev {
-                return Ok((read_succeeded && surrounding.permitted).then_some(preceding_text));
-            }
             if let Some(committed) = committed.filter(|_| surrounding.permitted) {
                 preceding_text.push_str(committed);
             }
@@ -522,12 +622,202 @@ impl TextServiceFactory {
 
 #[cfg(test)]
 mod tests {
-    use super::preview_end_shift;
+    use super::{
+        input_scope_allows_text, preview_end_shift, scope_ranges_allow_text,
+        tracked_input_scope_allows_text,
+    };
+    use std::mem::ManuallyDrop;
+    use windows::{
+        core::{implement, IUnknown, Interface as _, BSTR, GUID, VARIANT},
+        Win32::{
+            Foundation::{E_FAIL, E_NOTIMPL},
+            System::Com::CoTaskMemAlloc,
+            UI::TextServices::{
+                IEnumTfPropertyValue, IEnumTfPropertyValue_Impl, ITfInputScope, ITfInputScope_Impl,
+                InputScope, GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET,
+                IS_DEFAULT, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD, IS_PRIVATE,
+                TF_PROPERTYVAL,
+            },
+        },
+    };
+
+    #[implement(ITfInputScope)]
+    struct TestInputScope {
+        scopes: Vec<InputScope>,
+        fail: bool,
+    }
+
+    impl ITfInputScope_Impl for TestInputScope_Impl {
+        fn GetInputScopes(
+            &self,
+            output: *mut *mut InputScope,
+            count: *mut u32,
+        ) -> windows::core::Result<()> {
+            if self.fail {
+                return Err(E_FAIL.into());
+            }
+            unsafe {
+                *count = self.scopes.len() as u32;
+                *output = CoTaskMemAlloc(std::mem::size_of_val(self.scopes.as_slice())).cast();
+                assert!(!output.read().is_null());
+                std::ptr::copy_nonoverlapping(self.scopes.as_ptr(), *output, self.scopes.len());
+            }
+            Ok(())
+        }
+        fn GetPhrase(&self, _: *mut *mut BSTR, _: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetRegularExpression(&self) -> windows::core::Result<BSTR> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetSRGS(&self) -> windows::core::Result<BSTR> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetXML(&self) -> windows::core::Result<BSTR> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    #[implement(IEnumTfPropertyValue)]
+    struct TestTrackedScope {
+        value: VARIANT,
+        guid: GUID,
+        fetched: u32,
+        fail: bool,
+    }
+
+    impl IEnumTfPropertyValue_Impl for TestTrackedScope_Impl {
+        fn Clone(&self) -> windows::core::Result<IEnumTfPropertyValue> {
+            Err(E_NOTIMPL.into())
+        }
+        fn Next(
+            &self,
+            count: u32,
+            output: *mut TF_PROPERTYVAL,
+            fetched: *mut u32,
+        ) -> windows::core::Result<()> {
+            assert_eq!(count, 1);
+            unsafe {
+                *fetched = self.fetched;
+                (*output).guidId = self.guid;
+                (*output).varValue = ManuallyDrop::new(self.value.clone());
+            }
+            if self.fail {
+                Err(E_FAIL.into())
+            } else {
+                Ok(())
+            }
+        }
+        fn Reset(&self) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn Skip(&self, _: u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
 
     #[test]
     fn utf16_tsf_boundary_surrounded_text_excludes_preview_by_code_units() {
         assert_eq!(preview_end_shift("😀かな").unwrap(), -4);
         assert_eq!(preview_end_shift("か😀な").unwrap(), -4);
         assert_eq!(preview_end_shift("かな𠮷").unwrap(), -4);
+    }
+
+    #[test]
+    fn tracked_scope_requires_matching_readable_property_and_blocks_sensitive_values() {
+        assert!(!tracked_input_scope_allows_text(&VARIANT::default()).unwrap_or(false));
+        for (guid, fetched, fail, allowed) in [
+            (GUID_PROP_INPUTSCOPE, 1, false, true),
+            (GUID::zeroed(), 1, false, false),
+            (GUID_PROP_INPUTSCOPE, 0, false, false),
+            (GUID_PROP_INPUTSCOPE, 1, true, false),
+        ] {
+            let tracker: IEnumTfPropertyValue = TestTrackedScope {
+                value: VARIANT::default(),
+                guid,
+                fetched,
+                fail,
+            }
+            .into();
+            let value = VARIANT::from(tracker.cast::<IUnknown>().unwrap());
+            assert_eq!(
+                tracked_input_scope_allows_text(&value).unwrap_or(false),
+                allowed
+            );
+        }
+        for scope in [
+            IS_PASSWORD,
+            IS_NUMERIC_PASSWORD,
+            IS_PRIVATE,
+            IS_NUMERIC_PIN,
+            IS_ALPHANUMERIC_PIN,
+            IS_ALPHANUMERIC_PIN_SET,
+        ] {
+            let input_scope: ITfInputScope = TestInputScope {
+                scopes: vec![IS_DEFAULT, scope],
+                fail: false,
+            }
+            .into();
+            let tracker: IEnumTfPropertyValue = TestTrackedScope {
+                value: VARIANT::from(input_scope.cast::<IUnknown>().unwrap()),
+                guid: GUID_PROP_INPUTSCOPE,
+                fetched: 1,
+                fail: false,
+            }
+            .into();
+            let value = VARIANT::from(tracker.cast::<IUnknown>().unwrap());
+            assert!(!tracked_input_scope_allows_text(&value).unwrap());
+        }
+    }
+
+    #[test]
+    fn scope_gate_accepts_ordinary_text_and_denies_sensitive_or_unknown_scopes() {
+        assert!(input_scope_allows_text(&VARIANT::default()).unwrap());
+        assert!(!input_scope_allows_text(&VARIANT::from(42)).unwrap_or(false));
+        for (scopes, fail, allowed) in [
+            (vec![IS_DEFAULT], false, true),
+            (vec![IS_DEFAULT, IS_PASSWORD], false, false),
+            (vec![IS_NUMERIC_PASSWORD], false, false),
+            (vec![IS_PRIVATE], false, false),
+            (vec![IS_DEFAULT, IS_NUMERIC_PIN], false, false),
+            (vec![IS_DEFAULT, IS_ALPHANUMERIC_PIN], false, false),
+            (vec![IS_DEFAULT, IS_ALPHANUMERIC_PIN_SET], false, false),
+            (vec![IS_DEFAULT], true, false),
+        ] {
+            let scope: ITfInputScope = TestInputScope { scopes, fail }.into();
+            let value = VARIANT::from(scope.cast::<IUnknown>().unwrap());
+            assert_eq!(input_scope_allows_text(&value).unwrap_or(false), allowed);
+        }
+    }
+
+    #[test]
+    fn context_scope_enumeration_rejects_mixed_missing_and_unreadable_spans() {
+        for (spans, allowed) in [
+            (vec![true], true),
+            (vec![true, true], true),
+            (vec![true, false, true], false),
+            (vec![], false),
+        ] {
+            let mut spans = spans.into_iter();
+            assert_eq!(
+                scope_ranges_allow_text(|| Ok(spans.next())).unwrap(),
+                allowed
+            );
+        }
+        // EnumRanges E_NOTIMPL, and a later Next/GetValue/coverage failure,
+        // must both fail closed even after an ordinary first span.
+        assert!(
+            !scope_ranges_allow_text(|| { Err(windows::core::Error::from(E_NOTIMPL).into()) })
+                .unwrap_or(false)
+        );
+        let mut first = true;
+        assert!(!scope_ranges_allow_text(|| {
+            if std::mem::take(&mut first) {
+                Ok(Some(true))
+            } else {
+                Err(windows::core::Error::from(E_FAIL).into())
+            }
+        })
+        .unwrap_or(false));
     }
 }

@@ -65,7 +65,6 @@ unsafe extern "C" {
     fn Warmup() -> bool;
     fn HasActiveComposition() -> bool;
     fn InferReconversionReadings(surface: *const c_char) -> *mut c_char;
-    fn SelectJevCandidate(json: *const c_char) -> c_int;
     fn GetComposedText(lengthPtr: *mut c_int) -> *mut *mut FFICandidate;
     fn GetComposedTextForReconversion(lengthPtr: *mut c_int) -> *mut *mut FFICandidate;
     fn RefreshComposedTextForInputCount(
@@ -669,10 +668,6 @@ pub(crate) fn pop_composing_text_snapshot(selected_candidate_id: u64) {
 
 pub(crate) fn pin_learning_candidate(selected_candidate_id: u64) -> bool {
     unsafe { PinLearningCandidate(selected_candidate_id) }
-}
-
-pub(crate) fn select_jev_candidate(json: &CStr) -> c_int {
-    unsafe { SelectJevCandidate(json.as_ptr()) }
 }
 
 pub(crate) fn load_config() {

@@ -1,7 +1,6 @@
 mod default_ime;
 mod gpu_model;
 mod ipc;
-mod jev_api;
 mod server_process;
 mod updater;
 
@@ -184,28 +183,6 @@ fn get_zenzai_settings_impl(state: &AppState) -> ZenzaiSettings {
         zenzai,
         backend_restart_pending,
     }
-}
-
-#[tauri::command]
-fn has_jev_api_key() -> bool {
-    shared::jev_credentials::read_jev_api_key().is_some()
-}
-
-#[tauri::command]
-fn save_jev_api_key(api_key: String) -> Result<(), String> {
-    shared::jev_credentials::save_jev_api_key(&api_key)
-}
-
-#[tauri::command]
-fn delete_jev_api_key() -> Result<(), String> {
-    shared::jev_credentials::delete_jev_api_key()
-}
-
-#[tauri::command]
-async fn check_jev_api_key() -> Result<(), String> {
-    let api_key = shared::jev_credentials::read_jev_api_key()
-        .ok_or_else(|| "保存済みのAPIキーがありません。".to_string())?;
-    jev_api::check_api_key(&api_key).await
 }
 
 fn get_config_impl(state: &AppState) -> AppConfig {
@@ -708,10 +685,6 @@ pub fn run() {
             greet,
             get_config,
             get_zenzai_settings,
-            has_jev_api_key,
-            save_jev_api_key,
-            delete_jev_api_key,
-            check_jev_api_key,
             take_config_startup_notice,
             get_initial_route,
             update_config,

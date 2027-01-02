@@ -47,47 +47,6 @@ async fn settings_shutdown_requires_desktop_identity_and_current_process() {
     .expect("request for the running server must signal shutdown");
 }
 
-#[tokio::test]
-async fn jev_denied_request_never_waits_for_composition_lock() {
-    use shared::proto::azookey_service_server::AzookeyService;
-    let service = crate::service::MyAzookeyService::default();
-    let _guard = service.mutation_lock.lock().await;
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        service.rerank_candidates(tonic::Request::new(
-            shared::proto::RerankCandidatesRequest {
-                reading: "きしゃ".into(),
-                candidates: vec!["記者".into(), "汽車".into()],
-                allow_remote: true,
-                ..Default::default()
-            },
-        )),
-    )
-    .await
-    .expect("reranking must not acquire the composition lock")
-    .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Unauthenticated);
-}
-
-#[test]
-fn jev_requires_explicit_permission_and_bounded_snapshot() {
-    let mut request = shared::proto::RerankCandidatesRequest {
-        reading: "きしゃ".into(),
-        context: String::new(),
-        candidates: vec!["記者".into(), "汽車".into()],
-        allow_remote: false,
-        request_id: 1,
-    };
-    assert!(!crate::service::valid_jev_request(&request));
-    request.allow_remote = true;
-    assert!(crate::service::valid_jev_request(&request));
-    request.candidates.resize(33, "貴社".into());
-    assert!(!crate::service::valid_jev_request(&request));
-    request.candidates.truncate(2);
-    request.context = "あ".repeat(2049);
-    assert!(!crate::service::valid_jev_request(&request));
-}
-
 use crate::ffi::{decode_reconversion_readings, hiragana_boundary_fallback};
 use crate::logging::resolve_log_path_from_roots;
 use crate::service::{
@@ -134,21 +93,6 @@ async fn unsupported_reconversion_does_not_claim_or_release_composition() {
     let first = first_transport.connect_info();
     let second = second_transport.connect_info();
     let service = MyAzookeyService::default();
-    {
-        let _guard = service.mutation_lock.lock().await;
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            service.rerank_candidates(request(
-                shared::proto::RerankCandidatesRequest::default(),
-                &first,
-            )),
-        )
-        .await
-        .expect("authenticated reranking must not acquire the composition lock")
-        .expect("desktop pipe identity must be allowed")
-        .into_inner();
-        assert_eq!(reply.selected_index, None);
-    }
     // Unassigned CJK: reading inference is unsupported without needing a
     // dictionary or model fixture. No candidate generation is performed.
     let unsupported = StartReconversionRequest {

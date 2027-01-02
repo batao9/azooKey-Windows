@@ -148,8 +148,6 @@ impl Default for CharacterWidthGroups {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct GeneralConfig {
     #[serde(default)]
-    pub jev_conversion: bool,
-    #[serde(default)]
     pub punctuation_style: PunctuationStyle,
     #[serde(default)]
     pub symbol_style: SymbolStyle,
@@ -188,7 +186,6 @@ fn default_bundled_dictionary_enabled() -> bool {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            jev_conversion: false,
             punctuation_style: PunctuationStyle::ToutenKuten,
             symbol_style: SymbolStyle::CornerBracketMiddleDot,
             space_input: SpaceInputMode::AlwaysHalf,

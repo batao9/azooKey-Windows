@@ -57,7 +57,6 @@ export interface CharacterWidthConfig {
 }
 
 export interface GeneralConfig {
-    jev_conversion: boolean;
     punctuation_style: PunctuationStyle;
     symbol_style: SymbolStyle;
     space_input: SpaceInputMode;
@@ -131,7 +130,6 @@ export interface AppConfig {
 }
 
 export const DEFAULT_GENERAL_CONFIG: GeneralConfig = {
-    jev_conversion: false,
     punctuation_style: "touten_kuten",
     symbol_style: "corner_bracket_middle_dot",
     space_input: "always_half",

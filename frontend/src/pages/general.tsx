@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
     AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
     AlertDialogDescription, AlertDialogFooter, AlertDialogHeader,
@@ -136,11 +135,6 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
     const [romajiRows, setRomajiRows] = useState<RomajiRow[]>([]);
     const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
     const [loadAttempt, setLoadAttempt] = useState(0);
-    const [jevWarningOpen, setJevWarningOpen] = useState(false);
-    const [jevApiKey, setJevApiKey] = useState("");
-    const [jevApiKeySaved, setJevApiKeySaved] = useState<boolean | null>(null);
-    const [jevApiKeyBusy, setJevApiKeyBusy] = useState(false);
-    const [jevApiKeyChecking, setJevApiKeyChecking] = useState(false);
     const liveConversionReadingAdjustmentSaveRef = useRef<{
         saving: boolean; pendingValue: number | null;
     }>({ saving: false, pendingValue: null });
@@ -163,13 +157,6 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
             setRomajiRows(normalizeRomajiRows(data.romaji_table?.rows));
             setLoadState("ready");
         }).catch(() => { if (!cancelled) setLoadState("error"); });
-        if (page === "advanced") {
-            invoke<boolean>("has_jev_api_key").then((saved) => {
-                if (!cancelled) setJevApiKeySaved(saved);
-            }).catch(() => {
-                if (!cancelled) toast("Jev APIキーの状態を取得できませんでした");
-            });
-        }
         return () => { cancelled = true; };
     }, [page, loadAttempt]);
 
@@ -225,40 +212,6 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
             else toast("学習履歴を削除できませんでした", { description: result.message ?? undefined });
         } catch (error) {
             toast("学習履歴を削除できませんでした", { description: String(error) });
-        }
-    };
-    const saveJevApiKey = async () => {
-        setJevApiKeyBusy(true);
-        try {
-            await invoke("save_jev_api_key", { apiKey: jevApiKey.trim() });
-            setJevApiKey("");
-            setJevApiKeySaved(true);
-            toast("Jev APIキーを保存しました");
-        } catch { toast("Jev APIキーを保存できませんでした"); }
-        finally { setJevApiKeyBusy(false); }
-    };
-    const deleteJevApiKey = async () => {
-        setJevApiKeyBusy(true);
-        try {
-            await invoke("delete_jev_api_key");
-            setJevApiKey("");
-            setJevApiKeySaved(false);
-            toast("Jev APIキーを削除しました");
-        } catch { toast("Jev APIキーを削除できませんでした"); }
-        finally { setJevApiKeyBusy(false); }
-    };
-    const checkJevApiKey = async () => {
-        if (jevApiKeyBusy) return;
-        setJevApiKeyBusy(true);
-        setJevApiKeyChecking(true);
-        try {
-            await invoke("check_jev_api_key");
-            toast("保存済みAPIキーは有効です");
-        } catch (error) {
-            toast("保存済みAPIキーを確認できませんでした", { description: String(error) });
-        } finally {
-            setJevApiKeyBusy(false);
-            setJevApiKeyChecking(false);
         }
     };
     const flushLiveConversionReadingVerticalAdjustmentSave = async () => {
@@ -481,49 +434,9 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
                     <SettingsRow label="誤入力の補正" description="意図しない変換結果になる場合があります。" htmlFor="typo-correction">
                         <Switch id="typo-correction" checked={generalValue.experimental_typo_correction} onCheckedChange={(value) => void updateGeneralConfig("experimental_typo_correction", value)} />
                     </SettingsRow>
-                    <SettingsRow label="Jev による候補選択" description="読み・候補・左文脈を外部へ送信します。ONの間はZenzaiを使いません。" htmlFor="jev-conversion">
-                        <Switch id="jev-conversion" checked={generalValue.jev_conversion} onCheckedChange={(value) => {
-                            if (value) setJevWarningOpen(true);
-                            else void updateGeneralConfig("jev_conversion", false);
-                        }} />
-                    </SettingsRow>
-                    {(generalValue.jev_conversion || jevApiKeySaved) && <div className="settings-subgroup">
-                        <SettingsRow label="TypeSafe APIキー" description="Windowsの資格情報マネージャーに保存します。" htmlFor="jev-api-key">
-                            <div className="w-full space-y-2">
-                                <Input id="jev-api-key" type="password" autoComplete="off" spellCheck={false} value={jevApiKey}
-                                    disabled={jevApiKeyBusy || jevApiKeySaved === null}
-                                    placeholder={jevApiKeySaved ? "設定済み（変更する場合は入力）" : "APIキーを入力"}
-                                    onChange={(event) => setJevApiKey(event.target.value)} />
-                                <div className="settings-actions">
-                                    <Button disabled={!jevApiKey.trim() || jevApiKeyBusy || jevApiKeySaved === null} onClick={() => void saveJevApiKey()}>キーを保存</Button>
-                                    {jevApiKeySaved && <>
-                                        <Button variant="outline" disabled={jevApiKeyBusy} onClick={() => void checkJevApiKey()}>
-                                            {jevApiKeyChecking ? "確認中…" : "保存済みキーを確認"}
-                                        </Button>
-                                        <Button variant="outline" disabled={jevApiKeyBusy} onClick={() => void deleteJevApiKey()}>削除</Button>
-                                    </>}
-                                </div>
-                                {jevApiKeySaved && <p className="settings-description">モデル一覧APIで認証を確認します。入力内容は送信しません。</p>}
-                            </div>
-                        </SettingsRow>
-                    </div>}
                 </SettingsSection>
                 <DebugSettings />
             </>}
-            <AlertDialog open={jevWarningOpen} onOpenChange={setJevWarningOpen}>
-                <AlertDialogContent>
-                    <AlertDialogHeader>
-                        <AlertDialogTitle>Jevによる候補選択を有効にしますか？</AlertDialogTitle>
-                        <AlertDialogDescription>
-                            有効にするとZenzaiとリアルタイム変換を使わなくなります。デスクトップアプリで変換キーを押すと、入力した読み・変換候補・左文脈がJevのサーバー（TypeSafe）へ送信されます。Windows検索などのAppContainerでは通常KKCを使います。
-                        </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter>
-                        <AlertDialogCancel>キャンセル</AlertDialogCancel>
-                        <AlertDialogAction onClick={() => void updateGeneralConfig("jev_conversion", true)}>有効にする</AlertDialogAction>
-                    </AlertDialogFooter>
-                </AlertDialogContent>
-            </AlertDialog>
         </div>
     );
 };

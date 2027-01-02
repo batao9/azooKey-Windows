@@ -18,7 +18,7 @@ function installMock() {
         user_dictionary: { entries: Array.from({ length: 25 }, (_, i) => ({ reading: `よみ${i}`, word: `単語${i}` })) },
     };
     const effectiveModel = (backend, model) => (backend === "cuda" || backend === "vulkan" || model === "v3.2-small") ? "v3.2-small" : "v3.5-xsmall";
-    window.settingsTest = { config, checks: 0, writes: 0, updateStarts: 0, failStart: false, holdStart: false, failCheck: false, failSave: false, failLoad: sessionStorage.getItem("failSettingsLoad") === "true", available: true, holdSave: false, jevApiKeySaved: false, keyChecks: 0, keyCheckArgs: [], holdKeyCheck: false, keyCheckError: null, links: [], callbacks: {}, listeners: {}, nextCallback: 0, destroys: 0 };
+    window.settingsTest = { config, checks: 0, writes: 0, updateStarts: 0, failStart: false, holdStart: false, failCheck: false, failSave: false, failLoad: sessionStorage.getItem("failSettingsLoad") === "true", available: true, holdSave: false, links: [], callbacks: {}, listeners: {}, nextCallback: 0, destroys: 0 };
     Object.assign(window.settingsTest, { restartBackends: [], restartModels: [], holdRestart: false, failRestart: false, backendRestartPending: false, restartMarkerReason: null });
     Object.assign(window.settingsTest, {
         defaultImeStatus: { state: "not_default", registered: true, enabled: true, is_default: false, detail: null },
@@ -116,13 +116,6 @@ function installMock() {
                     if (state.failStart) throw new Error("mock updater launch failure");
                     return { launched: true };
                 case "check_capability": return { cpu: true, cuda: false, vulkan: true };
-                case "has_jev_api_key": return state.jevApiKeySaved;
-                case "check_jev_api_key":
-                    state.keyChecks++;
-                    state.keyCheckArgs.push(args ?? null);
-                    while (state.holdKeyCheck) await new Promise((resolve) => setTimeout(resolve, 20));
-                    if (state.keyCheckError) throw state.keyCheckError;
-                    return null;
                 case "get_default_romaji_rows": return [{ input: "ka", output: "か", next_input: "" }, { input: "kk", output: "っ", next_input: "k" }];
                 case "plugin:opener|open_url": state.links.push(args.url); return null;
                 case "restart_server":
@@ -780,33 +773,10 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByLabel("英単語辞書", { exact: true }).waitFor();
         await page.getByLabel("学習と履歴の使用", { exact: true }).waitFor();
         await screenshot("conversion");
-        await page.evaluate(() => { window.settingsTest.jevApiKeySaved = true; });
         await page.getByRole("link", { name: "詳細設定", exact: true }).click();
         await page.getByLabel("誤入力の補正", { exact: true }).waitFor();
-        const keyInput = page.getByLabel("TypeSafe APIキー", { exact: true });
-        const keyCheck = page.getByRole("button", { name: "保存済みキーを確認", exact: true });
-        await keyCheck.waitFor();
-        assert.equal(await keyInput.inputValue(), "", "saved secret must not enter the renderer, even with Jev off");
-        await keyInput.fill("unsaved-draft-for-test");
-        const writesBeforeKeyCheck = await page.evaluate(() => window.settingsTest.writes);
-        await page.evaluate(() => { window.settingsTest.holdKeyCheck = true; });
-        await keyCheck.click();
-        await page.getByRole("button", { name: "確認中…", exact: true }).waitFor();
-        assert.ok(await keyInput.isDisabled());
-        assert.ok(await page.getByRole("button", { name: "キーを保存", exact: true }).isDisabled());
-        assert.ok(await page.getByRole("button", { name: "削除", exact: true }).isDisabled());
-        await page.evaluate(() => { window.settingsTest.holdKeyCheck = false; });
-        await page.getByText("保存済みAPIキーは有効です", { exact: true }).waitFor();
-        await keyCheck.waitFor();
-        assert.equal(await keyInput.inputValue(), "unsaved-draft-for-test");
-        for (const error of ["APIキーが無効です。", "APIキーの確認がタイムアウトしました。", "APIキーの確認中にネットワークエラーが発生しました。"]) {
-            await page.evaluate((error) => { window.settingsTest.keyCheckError = error; }, error);
-            await keyCheck.click();
-            await page.getByText(error, { exact: true }).waitFor();
-            assert.ok(await keyCheck.isEnabled(), "failed checks must unlock retry");
-        }
-        assert.deepEqual(await page.evaluate(() => window.settingsTest.keyCheckArgs), [{}, {}, {}, {}], "check must use stored key, never pass unsaved key or context");
-        assert.equal(await page.evaluate(() => window.settingsTest.writes), writesBeforeKeyCheck, "checking must not modify settings");
+        assert.equal(await page.getByLabel("Jev による候補選択", { exact: true }).count(), 0);
+        assert.equal(await page.getByLabel("TypeSafe APIキー", { exact: true }).count(), 0);
         await screenshot("advanced");
 
         await page.getByRole("link", { name: "ユーザ辞書", exact: true }).click();

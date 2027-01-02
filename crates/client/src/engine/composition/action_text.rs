@@ -67,15 +67,7 @@ impl<'a> ActionExecState<'a> {
         // Its new input is authoritative now; a later ordinary
         // append must not reset this valid live TSF composition.
         self.ipc_service.take_server_reset_recovered();
-        let next_preview = if self.app_config.general.jev_conversion && !next_temporary_latin {
-            next_candidates
-                .hiragana
-                .strip_suffix(&selected.sub_text)
-                .unwrap_or(&selected.text)
-                .to_owned()
-        } else {
-            selected.text.clone()
-        };
+        let next_preview = selected.text.clone();
         let following = format!("{next_preview}{}", selected.sub_text);
         // Never expose an End/Start pair in one key. The IMM32
         // bridge can otherwise terminate the newly started input

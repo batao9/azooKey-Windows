@@ -442,7 +442,6 @@ mod action_text;
 mod candidate_ui;
 mod clause_debug;
 mod clause_sync;
-mod jev;
 mod key_and_lifecycle;
 mod keyboard;
 mod learning_and_planning;

@@ -27,8 +27,6 @@ pub(super) struct ActionExecState<'a> {
     pub(super) romaji_lookup: &'a RomajiLookup,
     pub(super) mode: InputMode,
     pub(super) initial_has_tip_composition: bool,
-    pub(super) initial_state: CompositionState,
-    pub(super) initial_temporary_latin: bool,
     pub(super) actions: &'a [DeferredClientAction],
     pub(super) learning_blocked: bool,
     pub(super) preview: String,
@@ -62,7 +60,6 @@ pub(super) struct ActionExecState<'a> {
     pub(super) failed_action_index: &'a mut usize,
     pub(super) failed_ledger_snapshot: &'a mut Option<InputLedgerSnapshot>,
     pub(super) terminal_ui_cleanup_delegated_to_followup: &'a mut bool,
-    pub(super) start_jev: &'a mut bool,
 }
 
 impl<'a> ActionExecState<'a> {
@@ -79,7 +76,6 @@ impl<'a> ActionExecState<'a> {
         failed_action_index: &'a mut usize,
         failed_ledger_snapshot: &'a mut Option<InputLedgerSnapshot>,
         terminal_ui_cleanup_delegated_to_followup: &'a mut bool,
-        start_jev: &'a mut bool,
     ) -> Self {
         let has_learning_action = actions
             .iter()
@@ -93,8 +89,6 @@ impl<'a> ActionExecState<'a> {
             romaji_lookup,
             mode,
             initial_has_tip_composition: composition.tip_composition.is_some(),
-            initial_state: composition.state,
-            initial_temporary_latin: composition.temporary_latin,
             actions,
             learning_blocked,
             preview: composition.preview,
@@ -132,7 +126,6 @@ impl<'a> ActionExecState<'a> {
             failed_action_index,
             failed_ledger_snapshot,
             terminal_ui_cleanup_delegated_to_followup,
-            start_jev,
         }
     }
 
@@ -152,21 +145,6 @@ impl<'a> ActionExecState<'a> {
     }
 
     pub(super) fn render_local_text(&mut self) -> Result<()> {
-        if self.app_config.general.jev_conversion
-            && self.transition == CompositionState::Composing
-            && !self.temporary_latin
-            && self.reconversion_original.is_none()
-            && self.fixed_prefix.is_empty()
-            && self.clause_snapshots.is_empty()
-            && self.future_clause_snapshots.is_empty()
-        {
-            // The suffix is already canonical server output. Preserve its
-            // boundary and the raw consumed count when rendering kana.
-            if let Some(kana_prefix) = self.candidates.hiragana.strip_suffix(&self.suffix) {
-                self.preview = kana_prefix.to_owned();
-                self.raw_hiragana = self.candidates.hiragana.clone();
-            }
-        }
         self.service.set_text(&self.preview, &self.suffix)?;
         Ok(())
     }
@@ -420,11 +398,7 @@ impl<'a> ActionExecState<'a> {
         kind: &LearningCommitKind,
         was_temporary_latin: &bool,
     ) -> Result<ActionStep> {
-        if self.learning_blocked
-            || (self.app_config.general.jev_conversion
-                && self.initial_state == CompositionState::Composing
-                && !self.initial_temporary_latin)
-        {
+        if self.learning_blocked {
             tracing::debug!(
                 ?scope,
                 ?kind,
@@ -578,11 +552,6 @@ impl<'a> ActionExecState<'a> {
         action: &ClientAction,
     ) -> Result<ActionStep> {
         match action {
-            // Start only after all local state has been persisted below.
-            ClientAction::StartJevConversion => {
-                *self.start_jev = true;
-                Ok(ActionStep::Done)
-            }
             ClientAction::StartComposition => self.exec_start_composition(),
             ClientAction::ShowCandidateWindow => self.exec_show_candidate_window(),
             ClientAction::CommitLearning {
@@ -706,8 +675,6 @@ impl TextServiceFactory {
         yield_after_preview: bool,
     ) -> Result<()> {
         let _dispatch = self.native_dispatch_guard()?;
-        self.cancel_jev_conversion();
-        let mut start_jev = false;
         let trace_request_id = current_input_trace_request_id();
         let total_start = trace_request_id.map(|_| Instant::now());
         let requested_transition = transition.clone();
@@ -748,7 +715,6 @@ impl TextServiceFactory {
                 &mut failed_action_index,
                 &mut failed_ledger_snapshot,
                 &mut terminal_ui_cleanup_delegated_to_followup,
-                &mut start_jev,
             );
             exec.recover_pending_ipc()?;
 
@@ -819,10 +785,6 @@ impl TextServiceFactory {
             // The host already established a newer lifecycle. Do not persist,
             // replay or run terminal/generic recovery against that composition.
             return Ok(());
-        }
-
-        if result.is_ok() && start_jev && self.begin_jev_conversion().is_err() {
-            tracing::debug!("Jev request unavailable; retain KKC candidates");
         }
 
         if result.is_err()

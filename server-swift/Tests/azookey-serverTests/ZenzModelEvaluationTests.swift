@@ -70,6 +70,30 @@ func zenzSummary(_ values: [Double]) -> [String: Any] {
             "p99_ms": percentile(0.99), "max_ms": ordered.last!, "samples_ms": values]
 }
 
+private func loadConversionEvaluationFixture() throws -> ZenzEvaluationFixture {
+    let fixtureURL = URL(filePath: #filePath)
+        .deletingLastPathComponent()
+        .appending(path: "Fixtures/conversion-evaluation.json")
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    return try decoder.decode(ZenzEvaluationFixture.self, from: Data(contentsOf: fixtureURL))
+}
+
+@Test func conversionEvaluationFixtureHasStableShape() throws {
+    let fixture = try loadConversionEvaluationFixture()
+
+    #expect(fixture.schemaVersion == 1)
+    #expect(fixture.cases.count == 40)
+    #expect(Set(fixture.cases.map(\.id)).count == fixture.cases.count)
+    #expect(fixture.cases.allSatisfy {
+        !$0.id.isEmpty
+            && !$0.category.isEmpty
+            && !$0.reading.isEmpty
+            && !$0.acceptableOutputs.isEmpty
+            && $0.acceptableOutputs.allSatisfy { !$0.isEmpty }
+    })
+}
+
 // Opt-in: one fresh process and one converter per model; the runner supplies a hash-pinned GGUF.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["AZOOKEY_ZENZ_EVALUATION_OUTPUT"] != nil))
 func zenzModelEvaluation() async throws {
@@ -87,10 +111,7 @@ func zenzModelEvaluation() async throws {
         let dictionary = package.deletingLastPathComponent().appending(path: "target/azookey-english-dictionary/Dictionary")
         try #require(FileManager.default.fileExists(atPath: dictionary.appending(path: "english-manifest.json").path),
                      "Generate the English dictionary before Swift tests")
-        let fixtureURL = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/jev-evaluation.json")
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let fixture = try decoder.decode(ZenzEvaluationFixture.self, from: Data(contentsOf: fixtureURL))
+        let fixture = try loadConversionEvaluationFixture()
         try #require(fixture.schemaVersion == 1 && fixture.cases.count == 40)
 
         // Engine runtime is process-wide; the VM runner starts a fresh process per model.

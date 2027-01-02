@@ -991,7 +991,6 @@ impl TextServiceFactory {
         lparam: LPARAM,
     ) -> Result<bool> {
         let _dispatch = self.native_dispatch_guard()?;
-        self.cancel_jev_conversion();
         let input_trace = client_performance_log_enabled().then(ClientInputTraceGuard::begin);
         let total_start = input_trace.as_ref().map(|_| Instant::now());
         let result: Result<bool> = (|| {
@@ -1319,7 +1318,6 @@ impl TextServiceFactory {
         &self,
         terminated: Option<&ITfComposition>,
     ) {
-        self.cancel_jev_conversion();
         let is_current = self
             .borrow()
             .ok()
@@ -1407,7 +1405,6 @@ impl TextServiceFactory {
 
     pub(crate) fn end_composition_for_tsf_event(&self) {
         self.cancel_native_replay();
-        self.cancel_jev_conversion();
         // Collect queued learning while the candidate IDs and owner are still
         // valid. Focus loss may terminate a deferred terminal action.
         let mut pending_learning_commits = Vec::new();

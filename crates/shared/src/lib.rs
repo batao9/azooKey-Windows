@@ -11,9 +11,6 @@ pub mod proto {
 // when clause navigation starts. Longer compositions continue lazily.
 pub const MAX_PREPARED_CLAUSE_ADVANCES: usize = 16;
 
-#[cfg(windows)]
-pub mod jev_credentials;
-
 mod config;
 mod cpu;
 mod pipe;

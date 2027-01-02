@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "title": "Jev explicit-conversion exploratory evaluation set",
+  "title": "Japanese conversion exploratory evaluation set",
   "cases": [
     {
       "id": "homophone-001-train",
