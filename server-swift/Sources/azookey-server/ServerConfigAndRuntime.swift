@@ -158,7 +158,6 @@ private struct AppSettings: Decodable {
 }
 
 struct GeneralSettings: Decodable {
-    let jev_conversion: Bool?
     let experimental_typo_correction: Bool?
     let experimental_mixed_input: Bool?
     let english_dictionary: Bool?
@@ -534,11 +533,6 @@ private func sanitizeDiagnosticField(_ value: String, maxLength: Int = 80) -> St
             if let profileValue = zenzai.profile {
                 serverState.config["profile"] = profileValue
             }
-        }
-
-        // Jev uses only ordinary KKC, including warmup and clause navigation.
-        if settings.general?.jev_conversion == true {
-            serverState.config["enable"] = false
         }
 
         applyRomajiInputStyle(rows: settings.romaji_table?.rows)

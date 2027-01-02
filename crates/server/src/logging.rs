@@ -490,7 +490,6 @@ pub(crate) fn resolve_log_path_from_roots(
 }
 
 fn configure_server_logging(config: &AppConfig) -> Option<LogPaths> {
-    crate::service::set_jev_conversion_enabled(config.general.jev_conversion);
     let level = server_log_level_from_str(&config.debug.server_log_level);
     SERVER_LOG_LEVEL.store(level as u8, Ordering::Relaxed);
     crate::crash_trace::set_crash_trace_enabled(config.debug.server_crash_trace_enabled);

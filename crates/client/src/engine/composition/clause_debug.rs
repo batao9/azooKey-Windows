@@ -654,7 +654,6 @@ impl TextServiceFactory {
             ClientAction::StartComposition => "StartComposition",
             ClientAction::EndComposition => "EndComposition",
             ClientAction::ShowCandidateWindow => "ShowCandidateWindow",
-            ClientAction::StartJevConversion => "StartJevConversion",
             ClientAction::AppendText(_) => "AppendText",
             ClientAction::AppendTextRaw(_) => "AppendTextRaw",
             ClientAction::AppendTextDirect(_) => "AppendTextDirect",

@@ -1,14 +1,21 @@
 #[test]
-fn jev_conversion_is_opt_in_and_round_trips() {
-    let mut general: super::GeneralConfig = serde_json::from_str("{}").unwrap();
-    assert!(!general.jev_conversion);
-    general.jev_conversion = true;
-    let saved = serde_json::to_string(&general).unwrap();
-    assert!(
-        serde_json::from_str::<super::GeneralConfig>(&saved)
-            .unwrap()
-            .jev_conversion
-    );
+fn legacy_jev_conversion_field_is_ignored_on_load() {
+    let general: GeneralConfig = serde_json::from_str(r#"{"jev_conversion":true}"#).unwrap();
+    assert_eq!(general, GeneralConfig::default());
+    let saved = serde_json::to_value(&general).unwrap();
+    assert!(saved.get("jev_conversion").is_none());
+
+    let app_config: AppConfig = serde_json::from_str(
+        r#"{
+            "version": "0.1.3",
+            "zenzai": { "enable": true, "profile": "", "backend": "cpu" },
+            "general": { "jev_conversion": true, "punctuation_commit": true }
+        }"#,
+    )
+    .unwrap();
+    assert!(app_config.general.punctuation_commit);
+    let saved_app = serde_json::to_value(&app_config).unwrap();
+    assert!(saved_app["general"].get("jev_conversion").is_none());
 }
 
 #[cfg(windows)]

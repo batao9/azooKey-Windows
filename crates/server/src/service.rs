@@ -22,28 +22,13 @@ use shared::proto::{
     ShrinkTextRequest, ShrinkTextResponse, StartReconversionRequest, StartReconversionResponse,
     Suggestion, UpdateCompositionSnapshotRequest, UpdateCompositionSnapshotResponse,
 };
-use std::{
-    collections::HashSet,
-    ffi::CString,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 use tonic::{Request, Response, Status};
 
-static JEV_CONVERSION_ENABLED: AtomicBool = AtomicBool::new(false);
-// Bound concurrent OpenAI requests so rapid cursor movement cannot accumulate unbounded work.
-static JEV_REQUEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const INPUT_STYLE_DIRECT: i32 = 1;
 const MAX_RECONVERSION_SURFACE_COUNT: usize = 128;
 const MAX_RECONVERSION_READINGS: usize = 4;
 pub(crate) const MAX_RECONVERSION_SUGGESTIONS: usize = 100;
-
-pub(crate) fn set_jev_conversion_enabled(enabled: bool) {
-    JEV_CONVERSION_ENABLED.store(enabled, Ordering::Relaxed);
-}
 
 fn status_from_error(scope: &str, error: String) -> Status {
     log_event(ServerLogLevel::Error, &error);
@@ -156,18 +141,6 @@ impl Drop for CompositionSnapshotRollback {
     }
 }
 
-pub(crate) fn valid_jev_request(request: &shared::proto::RerankCandidatesRequest) -> bool {
-    request.allow_remote
-        && !request.reading.is_empty()
-        && request.reading.chars().count() <= 256
-        && request.context.chars().count() <= 2048
-        && (2..=32).contains(&request.candidates.len())
-        && request
-            .candidates
-            .iter()
-            .all(|text| !text.is_empty() && text.chars().count() <= 512)
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct MyAzookeyService {
     converter: Option<tokio::runtime::Handle>,
@@ -235,54 +208,6 @@ impl AzookeyService for MyAzookeyService {
         }
         self.shutdown_requested.notify_one();
         Ok(Response::new(shared::proto::RequestShutdownResponse {}))
-    }
-
-    async fn rerank_candidates(
-        &self,
-        request: Request<shared::proto::RerankCandidatesRequest>,
-    ) -> Result<Response<shared::proto::RerankCandidatesResponse>, Status> {
-        // Credential-backed requests require the same desktop trust boundary as
-        // management RPCs; composition access alone is insufficient.
-        PipeClient::authorize_management(&request)?;
-        let request = request.into_inner();
-        let request_id = request_id_or_next(request.request_id);
-        let start = Instant::now();
-        let candidate_count = request.candidates.len();
-        let mut selected_index = None;
-        if JEV_CONVERSION_ENABLED.load(Ordering::Relaxed) && valid_jev_request(&request) {
-            if let Ok(permit) = JEV_REQUEST_SLOTS.try_acquire() {
-                // The snapshot and API call are independent of Swift's global KKC state.
-                selected_index = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    if !JEV_CONVERSION_ENABLED.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    let api_key = shared::jev_credentials::read_jev_api_key()?;
-                    let payload = serde_json::json!({
-                        "apiKey": api_key,
-                        "reading": request.reading,
-                        "context": request.context,
-                        "candidates": request.candidates,
-                    });
-                    let json = CString::new(payload.to_string()).ok()?;
-                    let index = ffi::select_jev_candidate(&json);
-                    (index >= 0 && (index as usize) < candidate_count).then_some(index as u32)
-                })
-                .await
-                .unwrap_or(None);
-            }
-        }
-        performance_event_lazy!(
-            request_id,
-            "jev_rerank",
-            "total",
-            elapsed_ms(start),
-            "candidate_count={candidate_count};fallback={}",
-            selected_index.is_none()
-        );
-        Ok(Response::new(shared::proto::RerankCandidatesResponse {
-            selected_index,
-        }))
     }
 
     async fn append_text(

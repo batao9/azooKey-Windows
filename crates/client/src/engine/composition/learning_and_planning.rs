@@ -170,7 +170,7 @@ impl TextServiceFactory {
     }
 
     #[inline]
-    pub(super) fn is_sensitive_input_scope(scope: InputScope) -> bool {
+    pub(crate) fn is_sensitive_input_scope(scope: InputScope) -> bool {
         matches!(
             scope,
             IS_PASSWORD
@@ -618,23 +618,6 @@ impl TextServiceFactory {
             // them to a different candidate's state. Candidate selection, commit, Escape,
             // mode changes, and commit-then-append input remain safe.
             return Some((composition.state.clone(), Vec::new()));
-        }
-        if app_config.general.jev_conversion
-            && composition.state == CompositionState::Composing
-            && matches!(
-                action,
-                UserAction::Space | UserAction::Tab | UserAction::Reconvert
-            )
-            && Self::jev_composition_eligible(composition, false)
-        {
-            return Some((
-                CompositionState::Previewing,
-                vec![
-                    ClientAction::SetSelection(SetSelectionType::Number(0)),
-                    ClientAction::ShowCandidateWindow,
-                    ClientAction::StartJevConversion,
-                ],
-            ));
         }
         let result = match composition.state {
             CompositionState::None => match action {
