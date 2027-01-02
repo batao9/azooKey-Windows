@@ -60,8 +60,8 @@ impl RubyWindowSize {
 
 const CANDIDATE_X_OFFSET: i32 = 15;
 const CANDIDATE_Y_GAP: i32 = 6;
-const RUBY_Y_GAP: i32 = 2;
-const RUBY_AUTO_ANCHOR_MAX_OFFSET: i32 = 18;
+const RUBY_Y_GAP_LOGICAL: f64 = 2.0;
+const RUBY_AUTO_ANCHOR_MAX_OFFSET_LOGICAL: f64 = 18.0;
 // body left padding (7px) + main border (1px) + main left padding (12px).
 const RUBY_READING_LEFT_INSET_LOGICAL: f64 = 20.0;
 
@@ -106,7 +106,8 @@ pub fn candidate_layout(
         let _ = GetMonitorInfoW(monitor, &mut info);
     }
     // The window may still be on the previous monitor when positioning starts.
-    let size = candidate_physical_size(logical, monitor_scale_factor(monitor), info.rcWork);
+    let scale = monitor_scale_factor(monitor);
+    let size = candidate_physical_size(logical, scale, info.rcWork);
     let candidate = CandidateWindowSize::new(size.width as i32, size.height as i32);
     let position = if let Some((window, adjustment)) =
         ruby.filter(|_| monitor == monitor_from_target_start(rect))
@@ -117,6 +118,7 @@ pub fn candidate_layout(
             candidate,
             CandidateWindowSize::new(ruby_size.width as i32, ruby_size.height as i32),
             info.rcWork,
+            scale,
             adjustment,
         )
     } else {
@@ -149,12 +151,12 @@ pub fn get_ruby_window_position(
         window.inner_size().width as i32,
         window.inner_size().height as i32,
     );
-    let reading_left_inset = ruby_reading_left_inset(monitor_scale_factor(monitor));
+    let scale = monitor_scale_factor(monitor);
     let (x, y) = ruby_window_position(
         target_rect,
         size,
         monitor_info.rcWork,
-        reading_left_inset,
+        scale,
         vertical_adjustment,
     );
 
@@ -198,8 +200,20 @@ fn monitor_scale_factor(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> f64
     }
 }
 
+fn normalize_scale_factor(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+fn scale_logical_px(logical_px: f64, scale_factor: f64) -> i32 {
+    (logical_px * normalize_scale_factor(scale_factor)).round() as i32
+}
+
 fn ruby_reading_left_inset(scale_factor: f64) -> i32 {
-    (RUBY_READING_LEFT_INSET_LOGICAL * scale_factor).round() as i32
+    scale_logical_px(RUBY_READING_LEFT_INSET_LOGICAL, scale_factor)
 }
 
 pub fn ruby_window_size_for_work_area(
@@ -208,11 +222,7 @@ pub fn ruby_window_size_for_work_area(
     work_area: RECT,
     scale_factor: f64,
 ) -> RubyWindowSize {
-    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let scale_factor = normalize_scale_factor(scale_factor);
     let width = if measured_width.is_finite() {
         measured_width.ceil().max(1.0)
     } else {
@@ -279,14 +289,16 @@ pub fn candidate_window_position_with_ruby_clearance(
     candidate_window_size: CandidateWindowSize,
     ruby_window_size: CandidateWindowSize,
     work_area: RECT,
+    scale_factor: f64,
     vertical_adjustment: i32,
 ) -> (i32, i32) {
     let (x, y) = candidate_window_position(target_rect, candidate_window_size, work_area);
+    let y_gap = scale_logical_px(RUBY_Y_GAP_LOGICAL, scale_factor);
     let (_, ruby_y) = ruby_window_position(
         target_rect,
         ruby_window_size,
         work_area,
-        0,
+        scale_factor,
         vertical_adjustment,
     );
     let ruby_bottom = ruby_y.saturating_add(ruby_window_size.height);
@@ -298,7 +310,7 @@ pub fn candidate_window_position_with_ruby_clearance(
     let overlaps_ruby = ruby_y < candidate_bottom && ruby_bottom > y;
 
     let y = if ruby_is_below_input && candidate_is_below_input && overlaps_ruby {
-        let shifted_below_ruby = ruby_bottom.saturating_add(RUBY_Y_GAP);
+        let shifted_below_ruby = ruby_bottom.saturating_add(y_gap);
         let candidate_above_input =
             target_rect.top - candidate_window_size.height - CANDIDATE_Y_GAP;
         if shifted_below_ruby.saturating_add(candidate_window_size.height) <= work_area.bottom {
@@ -314,7 +326,7 @@ pub fn candidate_window_position_with_ruby_clearance(
             )
         }
     } else if ruby_is_above_input && candidate_is_above_input && overlaps_ruby {
-        let shifted_above_ruby = ruby_y - candidate_window_size.height - RUBY_Y_GAP;
+        let shifted_above_ruby = ruby_y - candidate_window_size.height - y_gap;
         let candidate_below_input = target_rect.bottom.saturating_add(CANDIDATE_Y_GAP);
         if shifted_above_ruby >= work_area.top {
             shifted_above_ruby
@@ -349,9 +361,10 @@ pub fn ruby_window_position(
     target_rect: CandidateRect,
     window_size: CandidateWindowSize,
     work_area: RECT,
-    reading_left_inset: i32,
+    scale_factor: f64,
     vertical_adjustment: i32,
 ) -> (i32, i32) {
+    let reading_left_inset = ruby_reading_left_inset(scale_factor);
     let x = clamp_start(
         target_rect.left.saturating_sub(reading_left_inset.max(0)),
         window_size.width,
@@ -364,10 +377,18 @@ pub fn ruby_window_position(
         LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
         LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
     );
-    let anchor_offset = (target_height / 2).min(RUBY_AUTO_ANCHOR_MAX_OFFSET) - vertical_adjustment;
-    let anchor_offset = anchor_offset.max(0);
-    let above = target_rect.top + anchor_offset - window_size.height - RUBY_Y_GAP;
-    let below = target_rect.bottom + RUBY_Y_GAP;
+    let auto_anchor_max = scale_logical_px(RUBY_AUTO_ANCHOR_MAX_OFFSET_LOGICAL, scale_factor);
+    let vertical_adjustment_px = scale_logical_px(vertical_adjustment as f64, scale_factor);
+    let y_gap = scale_logical_px(RUBY_Y_GAP_LOGICAL, scale_factor);
+    let anchor_offset = (target_height / 2)
+        .min(auto_anchor_max)
+        .saturating_sub(vertical_adjustment_px);
+    let above = target_rect
+        .top
+        .saturating_add(anchor_offset)
+        .saturating_sub(window_size.height)
+        .saturating_sub(y_gap);
+    let below = target_rect.bottom.saturating_add(y_gap);
     let y = if above >= work_area.top {
         above
     } else {
@@ -397,7 +418,7 @@ mod tests {
     };
     use windows::Win32::Foundation::RECT;
 
-    const READING_LEFT_INSET: i32 = 20;
+    const STANDARD_DPI_SCALE: f64 = 1.0;
 
     fn work_area() -> RECT {
         RECT {
@@ -458,7 +479,7 @@ mod tests {
             CandidateRect::new(100, 100, 120, 180),
             CandidateWindowSize::new(80, 48),
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -478,7 +499,7 @@ mod tests {
             CandidateRect::new(20, 100, 40, 180),
             CandidateWindowSize::new(80, 48),
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -491,7 +512,7 @@ mod tests {
             CandidateRect::new(100, 4, 120, 20),
             CandidateWindowSize::new(80, 48),
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -504,7 +525,7 @@ mod tests {
             CandidateRect::new(100, 100, 120, 760),
             CandidateWindowSize::new(80, 48),
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -518,14 +539,14 @@ mod tests {
             CandidateRect::new(100, 200, 120, 240),
             window_size,
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
         let wide = ruby_window_position(
             CandidateRect::new(100, 200, 120, 600),
             window_size,
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -539,7 +560,7 @@ mod tests {
             CandidateRect::new(100, 700, 120, 740),
             CandidateWindowSize::new(320, 48),
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -547,29 +568,85 @@ mod tests {
     }
 
     #[test]
-    fn positive_ruby_window_vertical_adjustment_moves_window_up() {
-        let pos = ruby_window_position(
-            CandidateRect::new(100, 100, 120, 180),
-            CandidateWindowSize::new(80, 48),
-            work_area(),
-            READING_LEFT_INSET,
-            8,
+    fn positive_ruby_window_vertical_adjustment_moves_window_up_through_full_range() {
+        let target = CandidateRect::new(100, 100, 124, 180);
+        let size = CandidateWindowSize::new(80, 48);
+        assert_eq!(
+            ruby_window_position(target, size, work_area(), STANDARD_DPI_SCALE, 0),
+            (80, 62)
         );
-
-        assert_eq!(pos, (80, 52));
+        assert_eq!(
+            ruby_window_position(target, size, work_area(), STANDARD_DPI_SCALE, 4),
+            (80, 58)
+        );
+        assert_eq!(
+            ruby_window_position(target, size, work_area(), STANDARD_DPI_SCALE, 12),
+            (80, 50)
+        );
+        assert_eq!(
+            ruby_window_position(target, size, work_area(), STANDARD_DPI_SCALE, 16),
+            (80, 46)
+        );
+        assert_eq!(
+            ruby_window_position(target, size, work_area(), STANDARD_DPI_SCALE, 24),
+            (80, 46)
+        );
     }
 
     #[test]
-    fn negative_ruby_window_vertical_adjustment_moves_window_down() {
+    fn negative_ruby_window_vertical_adjustment_is_clamped_to_zero() {
         let pos = ruby_window_position(
             CandidateRect::new(100, 100, 120, 180),
             CandidateWindowSize::new(80, 48),
             work_area(),
-            READING_LEFT_INSET,
+            STANDARD_DPI_SCALE,
             -8,
         );
 
-        assert_eq!(pos, (80, 68));
+        assert_eq!(pos, (80, 60));
+    }
+
+    #[test]
+    fn ruby_window_position_scales_vertical_metrics_with_monitor_dpi() {
+        let work_area = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        // 125% DPI: 24px logical line -> 30px physical; half = 15, max = 23, y_gap = 3.
+        assert_eq!(
+            ruby_window_position(
+                CandidateRect::new(200, 200, 230, 300),
+                CandidateWindowSize::new(100, 50),
+                work_area,
+                1.25,
+                4,
+            ),
+            (175, 157)
+        );
+        // 150% DPI: 24px logical line -> 36px physical; half = 18, max = 27, y_gap = 3.
+        assert_eq!(
+            ruby_window_position(
+                CandidateRect::new(200, 200, 236, 300),
+                CandidateWindowSize::new(120, 60),
+                work_area,
+                1.5,
+                4,
+            ),
+            (170, 149)
+        );
+        // 200% DPI: 24px logical line -> 48px physical; half = 24, max = 36, y_gap = 4.
+        assert_eq!(
+            ruby_window_position(
+                CandidateRect::new(200, 200, 248, 300),
+                CandidateWindowSize::new(160, 80),
+                work_area,
+                2.0,
+                16,
+            ),
+            (160, 108)
+        );
     }
 
     #[test]
@@ -579,6 +656,7 @@ mod tests {
             CandidateWindowSize::new(240, 120),
             CandidateWindowSize::new(80, 48),
             work_area(),
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -592,6 +670,7 @@ mod tests {
             CandidateWindowSize::new(240, 120),
             CandidateWindowSize::new(80, 48),
             work_area(),
+            STANDARD_DPI_SCALE,
             0,
         );
 
@@ -605,10 +684,36 @@ mod tests {
             CandidateWindowSize::new(240, 120),
             CandidateWindowSize::new(80, 48),
             work_area(),
+            STANDARD_DPI_SCALE,
             4,
         );
 
         assert_eq!(pos, (85, 394));
+    }
+
+    #[test]
+    fn keeps_candidate_window_above_ruby_at_high_dpi() {
+        let work_area = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let target = CandidateRect::new(1360, 200, 1408, 360);
+        let ruby_size = CandidateWindowSize::new(160, 82);
+        let candidate_size = CandidateWindowSize::new(450, 240);
+        // At 200% DPI: ruby y = 1360 + (24 - 8) - 82 - 4 = 1290, candidate y = 1290 - 240 - 4 = 1046.
+        assert_eq!(
+            candidate_window_position_with_ruby_clearance(
+                target,
+                candidate_size,
+                ruby_size,
+                work_area,
+                2.0,
+                4,
+            ),
+            (185, 1046)
+        );
     }
 
     #[test]
@@ -624,7 +729,7 @@ mod tests {
         let candidate_size = CandidateWindowSize::new(225, 243);
 
         assert_eq!(
-            ruby_window_position(target, ruby_size, work_area, READING_LEFT_INSET, 0),
+            ruby_window_position(target, ruby_size, work_area, STANDARD_DPI_SCALE, 0),
             (74, 866),
         );
         assert_eq!(
@@ -633,6 +738,7 @@ mod tests {
                 candidate_size,
                 ruby_size,
                 work_area,
+                STANDARD_DPI_SCALE,
                 0,
             ),
             (79, 621),
@@ -662,7 +768,7 @@ mod tests {
                         candidate_size,
                     ),
                     (
-                        ruby_window_position(target, ruby_size, work_area, READING_LEFT_INSET, 0),
+                        ruby_window_position(target, ruby_size, work_area, STANDARD_DPI_SCALE, 0),
                         ruby_size,
                     ),
                     (
@@ -671,6 +777,7 @@ mod tests {
                             candidate_size,
                             ruby_size,
                             work_area,
+                            STANDARD_DPI_SCALE,
                             0,
                         ),
                         candidate_size,

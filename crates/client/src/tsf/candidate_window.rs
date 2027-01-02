@@ -140,7 +140,28 @@ fn layout(
     let gap = px(6, dpi);
     let below = target.bottom.saturating_add(gap);
     let above = target.top.saturating_sub(height).saturating_sub(gap);
-    let preferred = if below.saturating_add(height) <= work.bottom {
+    let preferred = if count == 0 && reading {
+        let clamped = adjustment.clamp(
+            shared::LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
+            shared::LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
+        );
+        let adjustment_px = if clamped == 0 { 0 } else { px(clamped, dpi) };
+        let ruby_gap = px(2, dpi);
+        let above_adjusted = target
+            .top
+            .saturating_sub(height)
+            .saturating_sub(ruby_gap)
+            .saturating_sub(adjustment_px);
+        if above_adjusted >= work.top {
+            above_adjusted
+        } else if below.saturating_add(height) <= work.bottom
+            || work.bottom.saturating_sub(target.bottom) >= target.top.saturating_sub(work.top)
+        {
+            below
+        } else {
+            above_adjusted
+        }
+    } else if below.saturating_add(height) <= work.bottom {
         below
     } else if above >= work.top {
         above
@@ -148,15 +169,6 @@ fn layout(
         below
     } else {
         above
-    };
-    // When only the reading is displayed, preserve its familiar vertical adjustment.
-    let preferred = if count == 0 {
-        preferred.saturating_sub(adjustment.clamp(
-            shared::LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
-            shared::LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
-        ))
-    } else {
-        preferred
     };
     let y = preferred.clamp(work.top, work.bottom.saturating_sub(height).max(work.top));
     Layout {
@@ -834,5 +846,33 @@ mod tests {
             String::from_utf16_lossy(&footer(&l, 7, 6)),
             "7 / 7   ·   4 / 4"
         );
+    }
+
+    #[test]
+    fn reading_only_vertical_adjustment_scales_with_dpi_and_avoids_covering_input() {
+        let work = area(0, 0, 1920, 1080);
+        for dpi in [96, 144, 192] {
+            let input = target(200, 300, 340);
+            let base = layout(&input, work, dpi, 0, 0, true, 0, 200);
+            let negative = layout(&input, work, dpi, 0, 0, true, -8, 200);
+            let raised = layout(&input, work, dpi, 0, 0, true, 16, 200);
+            let clamped_max = layout(&input, work, dpi, 0, 0, true, 24, 200);
+
+            assert_eq!(negative.rect.top, base.rect.top);
+            assert_eq!(base.rect.top - raised.rect.top, px(16, dpi));
+            assert_eq!(clamped_max.rect.top, raised.rect.top);
+            assert!(
+                base.rect.bottom <= input.top && raised.rect.bottom <= input.top,
+                "reading popup must stay above input without overlap at dpi={dpi}: base={base:?}, raised={raised:?}"
+            );
+
+            // Near top edge, fallback below input must stay clear of the composing text.
+            let near_top = target(200, 10, 40);
+            let fallback = layout(&near_top, work, dpi, 0, 0, true, 16, 200);
+            assert!(
+                fallback.rect.top >= near_top.bottom,
+                "below-input fallback must not overlap input at dpi={dpi}: {fallback:?}"
+            );
+        }
     }
 }
