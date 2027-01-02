@@ -154,9 +154,9 @@ fn layout(
             .saturating_sub(adjustment_px);
         if above_adjusted >= work.top {
             above_adjusted
-        } else if below.saturating_add(height) <= work.bottom {
-            below
-        } else if work.bottom.saturating_sub(target.bottom) >= target.top.saturating_sub(work.top) {
+        } else if below.saturating_add(height) <= work.bottom
+            || work.bottom.saturating_sub(target.bottom) >= target.top.saturating_sub(work.top)
+        {
             below
         } else {
             above_adjusted
