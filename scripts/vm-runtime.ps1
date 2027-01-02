@@ -104,3 +104,59 @@ function Copy-LlamaCpuAvx2RuntimeForBuild {
   }
   return $destination
 }
+
+function Resolve-ZenzInferCpuRuntime {
+  param([string]$CacheRoot, [string]$SourceDir)
+  $requiredFiles = @("libzenzinfer.dll", "zenzinfer-azookey-1cc9ad34.txt")
+  return Resolve-LlamaRuntimeVariant `
+    -CacheRoot $CacheRoot `
+    -SourceDir $SourceDir `
+    -FolderName "zenzinfer_cpu" `
+    -ExpectedHash 'cfb5a6dc607711ef81017ecaa510d61b7728b93176aca905476d9597d0278e98' `
+    -DownloadUrl "https://github.com/batao9/ZenzInfer/releases/download/azookey-0.2.0-1cc9ad34/zenzinfer-win-avx-x64.zip" `
+    -RequiredFiles $requiredFiles
+}
+
+function Resolve-ZenzInferCpuAvx2Runtime {
+  param([string]$CacheRoot, [string]$SourceDir)
+  $requiredFiles = @("libzenzinfer.dll", "zenzinfer-azookey-1cc9ad34.txt")
+  return Resolve-LlamaRuntimeVariant `
+    -CacheRoot $CacheRoot `
+    -SourceDir $SourceDir `
+    -FolderName "zenzinfer_cpu_avx2" `
+    -ExpectedHash 'd8ecbd10ce2fa94bd17afb7f596a5f31fcc5c4c9c37de2455d3d4c0fb0a88933' `
+    -DownloadUrl "https://github.com/batao9/ZenzInfer/releases/download/azookey-0.2.0-1cc9ad34/zenzinfer-win-avx2-x64.zip" `
+    -RequiredFiles $requiredFiles
+}
+
+function Copy-ZenzInferRuntimeOverlay {
+  param(
+    [string]$CacheRoot,
+    [string]$SourceDir,
+    [string]$TargetDir,
+    [ValidateSet('avx', 'avx2')][string]$Variant
+  )
+  $ErrorActionPreference = 'Stop'
+  $dest = Join-Path $TargetDir 'libzenzinfer.dll'
+  # Always remove any inherited/stale optional DLL so a failed or mismatched overlay never leaves a previous binary active.
+  if (Test-Path -LiteralPath $dest -PathType Leaf) {
+    Remove-Item -LiteralPath $dest -Force
+  }
+  $runtime = if ($Variant -eq 'avx2') {
+    Resolve-ZenzInferCpuAvx2Runtime -CacheRoot $CacheRoot -SourceDir $SourceDir
+  } else {
+    Resolve-ZenzInferCpuRuntime -CacheRoot $CacheRoot -SourceDir $SourceDir
+  }
+  $expectedHash = if ($Variant -eq 'avx2') {
+    '3fa0c22f638b638962297c55d658618cd68974d0e825e41b3fe2071eed58a2be'
+  } else {
+    '259244157770c4ed459b15b5f3c1ff3e7e767122c984b6d6fc5eac298a15a70b'
+  }
+  $candidate = Join-Path $runtime 'libzenzinfer.dll'
+  $actualHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actualHash -ne $expectedHash) {
+    throw "Invalid ZenzInfer ($Variant) DLL SHA256: expected $expectedHash, got $actualHash"
+  }
+  Copy-Item -LiteralPath $candidate -Destination $dest -Force
+  return $dest
+}

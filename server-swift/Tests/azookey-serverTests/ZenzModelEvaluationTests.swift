@@ -132,6 +132,17 @@ func zenzModelEvaluation() async throws {
         let coldStart = zenzNow()
         let coldResult = engine.requestCandidates(first, options: options)
         let coldMs = zenzNow() - coldStart
+        let backendDiagnostics = KanaKanjiConverterEngineRuntime.activeZenzBackendDiagnostics
+        if let requestedEngine = environment["AZOOKEY_ZENZ_ENGINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           requestedEngine == "zenzinfer" || requestedEngine == "llama"
+        {
+            try #require(
+                backendDiagnostics.engine == requestedEngine,
+                "Expected Zenz backend '\(requestedEngine)' but active backend was '\(backendDiagnostics.engine)' (dll=\(backendDiagnostics.dllPath ?? "nil"))"
+            )
+        }
         try #require(!fullCandidates(first, first, coldResult).isEmpty && engine.zenzStatus == expectedStatus)
         let memoryAfterCold = zenzMemory()
 
@@ -215,6 +226,12 @@ func zenzModelEvaluation() async throws {
         }
         let report: [String: Any] = [
             "schema_version": 1, "model_path": model.path, "model_status": engine.zenzStatus,
+            "backend": [
+                "engine": backendDiagnostics.engine,
+                "dll_path": backendDiagnostics.dllPath ?? "",
+                "threads": backendDiagnostics.threads,
+                "context_size": backendDiagnostics.contextSize,
+            ],
             "os": ProcessInfo.processInfo.operatingSystemVersionString,
             "processors": ProcessInfo.processInfo.activeProcessorCount,
             "options": ["dictionary": dictionary.path, "preload": true, "gpu_layers": 0,
