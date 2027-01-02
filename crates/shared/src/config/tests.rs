@@ -613,3 +613,56 @@ fn legacy_and_invalid_zenzai_model_fields_are_normalized_on_load() {
     .unwrap();
     assert_eq!(cpu_empty.zenzai.model, crate::zenzai::MODEL_V35_XSMALL);
 }
+
+#[test]
+fn live_conversion_reading_vertical_adjustment_is_clamped_on_load() {
+    use super::{
+        migration::parse_config, LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
+        LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
+    };
+    let path = Path::new("settings.json");
+
+    let negative = parse_config(
+        path,
+        r#"{
+            "version": "0.1.3",
+            "zenzai": { "enable": false, "profile": "", "backend": "cpu" },
+            "general": { "live_conversion_reading_vertical_adjustment": -8 }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        negative.general.live_conversion_reading_vertical_adjustment,
+        LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN
+    );
+
+    let above_max = parse_config(
+        path,
+        r#"{
+            "version": "0.1.3",
+            "zenzai": { "enable": false, "profile": "", "backend": "cpu" },
+            "general": { "live_conversion_reading_vertical_adjustment": 24 }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        above_max
+            .general
+            .live_conversion_reading_vertical_adjustment,
+        LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX
+    );
+
+    let in_range = parse_config(
+        path,
+        r#"{
+            "version": "0.1.3",
+            "zenzai": { "enable": false, "profile": "", "backend": "cpu" },
+            "general": { "live_conversion_reading_vertical_adjustment": 16 }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        in_range.general.live_conversion_reading_vertical_adjustment,
+        16
+    );
+}

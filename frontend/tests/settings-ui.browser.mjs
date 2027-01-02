@@ -18,7 +18,7 @@ function installMock() {
         user_dictionary: { entries: Array.from({ length: 25 }, (_, i) => ({ reading: `よみ${i}`, word: `単語${i}` })) },
     };
     const effectiveModel = (backend, model) => (backend === "cuda" || backend === "vulkan" || model === "v3.2-small") ? "v3.2-small" : "v3.5-xsmall";
-    window.settingsTest = { config, checks: 0, writes: 0, updateStarts: 0, failStart: false, holdStart: false, failCheck: false, failSave: false, failLoad: sessionStorage.getItem("failSettingsLoad") === "true", available: true, holdSave: false, links: [], callbacks: {}, listeners: {}, nextCallback: 0, destroys: 0 };
+    window.settingsTest = { config, checks: 0, writes: 0, completedWrites: 0, updateStarts: 0, failStart: false, holdStart: false, failCheck: false, failSave: false, failLoad: sessionStorage.getItem("failSettingsLoad") === "true", available: true, holdSave: false, links: [], callbacks: {}, listeners: {}, nextCallback: 0, destroys: 0 };
     Object.assign(window.settingsTest, { restartBackends: [], restartModels: [], holdRestart: false, failRestart: false, backendRestartPending: false, restartMarkerReason: null });
     Object.assign(window.settingsTest, {
         defaultImeStatus: { state: "not_default", registered: true, enabled: true, is_default: false, detail: null },
@@ -98,14 +98,18 @@ function installMock() {
                     return { zenzai: structuredClone(config.zenzai), backend_restart_pending: state.backendRestartPending };
                 case "update_config":
                     state.writes++;
-                    while (state.holdSave) await new Promise((resolve) => setTimeout(resolve, 20));
-                    if (state.failSave) throw new Error("mock save failure");
-                    if (effectiveModel(config.zenzai.backend, config.zenzai.model) === "v3.2-small" && config.zenzai.enable !== args.newConfig.zenzai.enable) {
-                        state.backendRestartPending = true;
-                        state.restartMarkerReason = "config";
+                    try {
+                        while (state.holdSave) await new Promise((resolve) => setTimeout(resolve, 20));
+                        if (state.failSave) throw new Error("mock save failure");
+                        if (effectiveModel(config.zenzai.backend, config.zenzai.model) === "v3.2-small" && config.zenzai.enable !== args.newConfig.zenzai.enable) {
+                            state.backendRestartPending = true;
+                            state.restartMarkerReason = "config";
+                        }
+                        Object.assign(config, structuredClone(args.newConfig));
+                        return { saved: true, server_applied: true, changed: true, config: structuredClone(config) };
+                    } finally {
+                        state.completedWrites++;
                     }
-                    Object.assign(config, structuredClone(args.newConfig));
-                    return { saved: true, server_applied: true, changed: true, config: structuredClone(config) };
                 case "check_for_updates":
                     state.checks++;
                     if (state.failCheck) throw new Error("mock update failure");
@@ -746,24 +750,182 @@ test("settings layout, editing safety, navigation and update badge", async () =>
         await page.getByText("Windows のキーボード設定を開けませんでした", { exact: true }).waitFor();
         await page.evaluate(() => { window.settingsTest.failOpenKeyboardSettings = false; });
 
-        // Live conversion reading height preview tracks slider adjustments in real time.
+        // Live conversion reading height preview tracks slider adjustments in real time
+        // without layout shifts or drag oscillation across the default value.
         await page.getByLabel("ライブ変換中の読みを表示", { exact: true }).waitFor();
         const readingSlider = page.locator("#reading-height");
+        const readingPreview = page.getByTestId("reading-height-preview");
         const readingPill = page.getByTestId("reading-height-preview-pill");
+        const readingSample = page.getByTestId("reading-height-preview-sample");
+        const sliderRow = page.getByTestId("reading-height-slider-row");
+        const resetReadingButton = page.getByRole("button", { name: "既定に戻す", exact: true });
         await readingPill.waitFor();
-        const pillAtDefault = await readingPill.boundingBox();
-        await readingSlider.fill("12");
-        const pillAtMax = await readingPill.boundingBox();
-        assert.ok(pillAtMax.y < pillAtDefault.y, "raising slider must move reading preview pill upward");
-        assert.ok(Math.abs((pillAtDefault.y - pillAtMax.y) - 8) <= 1, "moving +4px to +12px shifts preview up by 8px");
-        await readingSlider.fill("-12");
-        const pillAtMin = await readingPill.boundingBox();
-        assert.ok(pillAtMin.y > pillAtDefault.y, "lowering slider must move reading preview pill downward");
-        assert.ok(Math.abs((pillAtMin.y - pillAtDefault.y) - 16) <= 1, "moving +4px to -12px shifts preview down by 16px");
-        await page.getByRole("button", { name: "既定に戻す", exact: true }).click();
+        await readingSlider.scrollIntoViewIfNeeded();
+        assert.equal(await readingSlider.getAttribute("min"), "0");
+        assert.equal(await readingSlider.getAttribute("max"), "16");
         assert.equal(await readingSlider.inputValue(), "4");
-        const pillAfterReset = await readingPill.boundingBox();
-        assert.ok(Math.abs(pillAfterReset.y - pillAtDefault.y) <= 1);
+        assert.equal(await resetReadingButton.isDisabled(), true, "reset button stays mounted and disabled at default");
+
+        // Measure pill bottom relative to the sample line top so scroll changes cannot bias geometry checks.
+        const pillOffsetFromSample = async (pillLocator, sampleLocator) => {
+            const [pillBox, sampleBox] = await Promise.all([pillLocator.boundingBox(), sampleLocator.boundingBox()]);
+            return pillBox.y + pillBox.height - sampleBox.y;
+        };
+
+        const defaultOffset = await pillOffsetFromSample(readingPill, readingSample);
+        // At 100% DPI and +4px default: stem bottom = sampleTop + 6px, pill bottom = sampleTop + 2px.
+        assert.ok(
+            Math.abs(defaultOffset - 2) <= 0.5,
+            "pill bottom-to-sample top distance must match Rust desktop calculation without border drift",
+        );
+
+        const sliderBoxBefore = await readingSlider.boundingBox();
+        const rowBoxBefore = await sliderRow.boundingBox();
+        const previewBoxBefore = await readingPreview.boundingBox();
+
+        // Sweep across the slider with mouse drag (passing through +4px default) and verify
+        // monotonic movement with zero width/height/position jitter.
+        const dragY = sliderBoxBefore.y + sliderBoxBefore.height / 2;
+        await page.mouse.move(sliderBoxBefore.x + 2, dragY);
+        await page.mouse.down();
+        let previousValue = -1;
+        let previousOffset = Number.POSITIVE_INFINITY;
+        for (let step = 0; step <= 16; step += 1) {
+            const x = sliderBoxBefore.x + 2 + ((sliderBoxBefore.width - 4) * step) / 16;
+            await page.mouse.move(x, dragY);
+            const currentValue = Number(await readingSlider.inputValue());
+            const currentSliderBox = await readingSlider.boundingBox();
+            const currentRowBox = await sliderRow.boundingBox();
+            const currentPreviewBox = await readingPreview.boundingBox();
+            const currentOffset = await pillOffsetFromSample(readingPill, readingSample);
+            assert.ok(currentValue >= previousValue, `drag value must be monotonic (${previousValue} -> ${currentValue})`);
+            assert.ok(currentOffset <= previousOffset + 0.5, "pill must move monotonically upward relative to sample line during rightward drag");
+            assert.ok(Math.abs(currentSliderBox.width - sliderBoxBefore.width) <= 0.5, "slider track width must not shift");
+            assert.ok(Math.abs(currentRowBox.height - rowBoxBefore.height) <= 0.5, "slider row height must not shift");
+            assert.ok(Math.abs(currentPreviewBox.y - previewBoxBefore.y) <= 0.5, "preview box must not jump vertically");
+            previousValue = currentValue;
+            previousOffset = currentOffset;
+        }
+        await page.mouse.up();
+        assert.equal(await readingSlider.inputValue(), "16");
+        assert.equal(await resetReadingButton.isDisabled(), false);
+        const maxOffset = await pillOffsetFromSample(readingPill, readingSample);
+        assert.ok(maxOffset < defaultOffset, "raising slider must move reading preview pill upward");
+        assert.ok(Math.abs(maxOffset - (-10)) <= 0.5, "at +16px (100% DPI), pill bottom must sit 10px above sample line top");
+
+        await readingSlider.fill("0");
+        const minOffset = await pillOffsetFromSample(readingPill, readingSample);
+        assert.ok(minOffset > defaultOffset, "lowering slider must move reading preview pill downward");
+        assert.ok(Math.abs(minOffset - 6) <= 0.5, "at 0px (100% DPI), pill bottom must sit 6px below sample line top");
+
+        // Starting a new drag while an older slider save is in flight must not snap back.
+        const waitForRender = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const writesBeforeSliderRace = await page.evaluate(() => window.settingsTest.writes);
+        const completedBeforeSliderRace = await page.evaluate(() => window.settingsTest.completedWrites);
+        await page.evaluate(() => { window.settingsTest.holdSave = true; });
+        await readingSlider.fill("10");
+        await readingSlider.dispatchEvent("pointerup");
+        await page.waitForFunction((n) => window.settingsTest.writes > n, writesBeforeSliderRace);
+        await readingSlider.fill("14");
+        await page.evaluate(() => { window.settingsTest.holdSave = false; });
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeSliderRace);
+        await waitForRender();
+        assert.equal(await readingSlider.inputValue(), "14", "in-flight slider save completion must not overwrite newer drag value");
+        const completedBeforeCommit14 = await page.evaluate(() => window.settingsTest.completedWrites);
+        await readingSlider.dispatchEvent("pointerup");
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeCommit14);
+
+        // An unrelated general-config save completing during an active drag must not overwrite the slider.
+        const delayToggle = page.getByLabel("Space / Tab まで候補を非表示", { exact: true });
+        const writesBeforeToggleRace = await page.evaluate(() => window.settingsTest.writes);
+        const completedBeforeToggleRace = await page.evaluate(() => window.settingsTest.completedWrites);
+        await page.evaluate(() => { window.settingsTest.holdSave = true; });
+        await delayToggle.click();
+        await page.waitForFunction((n) => window.settingsTest.writes > n, writesBeforeToggleRace);
+        await readingSlider.fill("12");
+        await page.evaluate(() => { window.settingsTest.holdSave = false; });
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeToggleRace);
+        await waitForRender();
+        assert.equal(await readingSlider.inputValue(), "12", "unrelated config save completion must not overwrite active drag");
+        const completedBeforeCommit12 = await page.evaluate(() => window.settingsTest.completedWrites);
+        await readingSlider.dispatchEvent("pointerup");
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeCommit12);
+        // Restore delay toggle back to off.
+        const completedBeforeRestoreToggle = await page.evaluate(() => window.settingsTest.completedWrites);
+        await delayToggle.click();
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeRestoreToggle);
+
+        // Failed reset restores the persisted value (12) and re-enables the reset button.
+        const completedBeforeFailedReset = await page.evaluate(() => window.settingsTest.completedWrites);
+        await page.evaluate(() => { window.settingsTest.failSave = true; });
+        await resetReadingButton.click();
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeFailedReset);
+        await page.waitForFunction(() => document.querySelector("#reading-height")?.value === "12");
+        assert.equal(await resetReadingButton.isDisabled(), false, "reset button must remain enabled after failed reset");
+
+        // Failed save must not overwrite a newer in-progress drag.
+        const writesBeforeFailedDrag = await page.evaluate(() => window.settingsTest.writes);
+        const completedBeforeFailedDrag = await page.evaluate(() => window.settingsTest.completedWrites);
+        await page.evaluate(() => { window.settingsTest.holdSave = true; });
+        await readingSlider.fill("8");
+        await readingSlider.dispatchEvent("pointerup");
+        await page.waitForFunction((n) => window.settingsTest.writes > n, writesBeforeFailedDrag);
+        await readingSlider.fill("15");
+        await page.evaluate(() => { window.settingsTest.holdSave = false; });
+        await page.waitForFunction((n) => window.settingsTest.completedWrites > n, completedBeforeFailedDrag);
+        await waitForRender();
+        assert.equal(await readingSlider.inputValue(), "15", "failed older save must not overwrite newer drag value");
+        await page.evaluate(() => { window.settingsTest.failSave = false; });
+
+        // Queued reset while an earlier save is held must survive navigation and remount in order.
+        const writesBeforeNavRace = await page.evaluate(() => window.settingsTest.writes);
+        const completedBeforeNavRace = await page.evaluate(() => window.settingsTest.completedWrites);
+        await page.evaluate(() => { window.settingsTest.holdSave = true; });
+        await readingSlider.fill("10");
+        await readingSlider.dispatchEvent("pointerup");
+        await page.waitForFunction((n) => window.settingsTest.writes > n, writesBeforeNavRace);
+        await resetReadingButton.click();
+        await page.getByRole("link", { name: "入力と文字", exact: true }).click();
+        await generalLink.click();
+        await page.evaluate(() => { window.settingsTest.holdSave = false; });
+        await page.waitForFunction((n) => window.settingsTest.completedWrites >= n + 2, completedBeforeNavRace);
+        await readingPill.waitFor();
+        assert.equal(await readingSlider.inputValue(), "4", "remounted page must observe queued reset after held save");
+        assert.equal(
+            await page.evaluate(() => window.settingsTest.config.general.live_conversion_reading_vertical_adjustment),
+            4,
+            "persisted config must reflect final queued reset value",
+        );
+        assert.equal(await resetReadingButton.isDisabled(), true);
+        const offsetAfterReset = await pillOffsetFromSample(readingPill, readingSample);
+        assert.ok(Math.abs(offsetAfterReset - defaultOffset) <= 0.5);
+
+        // Verify high-DPI preview parity (125% and 150% scaling) with scroll-independent relative offsets.
+        for (const [scaleFactor, expectedDefaultOffset, expectedMaxOffset] of [[1.25, 1.6, -10.4], [1.5, 2.0, -10.0]]) {
+            const hidpiContext = await browser.newContext({ viewport: { width: 800, height: 600 }, deviceScaleFactor: scaleFactor });
+            const hidpiPage = await hidpiContext.newPage();
+            await hidpiPage.addInitScript(installMock);
+            await hidpiPage.goto(`${base}/`);
+            const hidpiPreview = hidpiPage.getByTestId("reading-height-preview");
+            const hidpiSlider = hidpiPage.locator("#reading-height");
+            const hidpiPill = hidpiPage.getByTestId("reading-height-preview-pill");
+            const hidpiSample = hidpiPage.getByTestId("reading-height-preview-sample");
+            await hidpiPill.waitFor();
+            await hidpiSlider.scrollIntoViewIfNeeded();
+            assert.equal(await hidpiPreview.getAttribute("data-scale-factor"), String(scaleFactor));
+            const hidpiDefaultOffset = await pillOffsetFromSample(hidpiPill, hidpiSample);
+            assert.ok(
+                Math.abs(hidpiDefaultOffset - expectedDefaultOffset) <= 0.5,
+                `at scale=${scaleFactor}, default pill bottom minus sample top must match ${expectedDefaultOffset}px (got ${hidpiDefaultOffset})`,
+            );
+            await hidpiSlider.fill("16");
+            const hidpiMaxOffset = await pillOffsetFromSample(hidpiPill, hidpiSample);
+            assert.ok(
+                Math.abs(hidpiMaxOffset - expectedMaxOffset) <= 0.5,
+                `at scale=${scaleFactor}, +16px pill bottom minus sample top must match ${expectedMaxOffset}px (got ${hidpiMaxOffset})`,
+            );
+            await hidpiContext.close();
+        }
         await screenshot("general");
 
         await page.getByRole("link", { name: "入力と文字", exact: true }).click();

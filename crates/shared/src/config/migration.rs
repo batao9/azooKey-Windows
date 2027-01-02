@@ -2,7 +2,8 @@ use super::{
     error::ConfigError,
     schema::{
         default_romaji_rows, default_symbol_fullwidth_map, AppConfig, CharacterWidthGroups,
-        NumpadInputMode, RomajiRule, WidthMode,
+        NumpadInputMode, RomajiRule, WidthMode, LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
+        LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
     },
     CONFIG_VERSION, LEGACY_MIGRATION_TARGET_VERSION,
 };
@@ -203,6 +204,13 @@ pub(super) fn parse_config(config_path: &Path, config_str: &str) -> Result<AppCo
 
     config.zenzai.model =
         crate::zenzai::effective_model(&config.zenzai.backend, &config.zenzai.model).to_string();
+    config.general.live_conversion_reading_vertical_adjustment = config
+        .general
+        .live_conversion_reading_vertical_adjustment
+        .clamp(
+            LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN,
+            LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX,
+        );
 
     repair_mojibake_default_romaji_table(&mut config);
 

@@ -135,9 +135,23 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
     const [romajiRows, setRomajiRows] = useState<RomajiRow[]>([]);
     const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
     const [loadAttempt, setLoadAttempt] = useState(0);
+    const mountedRef = useRef(true);
     const liveConversionReadingAdjustmentSaveRef = useRef<{
-        saving: boolean; pendingValue: number | null;
-    }>({ saving: false, pendingValue: null });
+        inFlightCount: number;
+        draftRevision: number;
+        savedRevision: number;
+        lastSavedValue: number | null;
+    }>({
+        inFlightCount: 0,
+        draftRevision: 0,
+        savedRevision: 0,
+        lastSavedValue: null,
+    });
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
 
     useEffect(() => {
         let cancelled = false;
@@ -151,7 +165,11 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
                 eisuToggle: shortcuts.eisu_toggle ?? false,
                 reconversionKey: normalizeReconversionKey(shortcuts.reconversion_key),
             });
-            setGeneralValue(normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>));
+            const normalizedGeneral = normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>);
+            setGeneralValue(normalizedGeneral);
+            const saveState = liveConversionReadingAdjustmentSaveRef.current;
+            saveState.lastSavedValue = normalizedGeneral.live_conversion_reading_vertical_adjustment;
+            saveState.savedRevision = saveState.draftRevision;
             setLearningMode(normalizeLearningMode(data.learning?.mode));
             setWidthGroups(normalizeWidthGroups(data.character_width?.groups as Partial<CharacterWidthGroups> & Record<string, unknown>));
             setRomajiRows(normalizeRomajiRows(data.romaji_table?.rows));
@@ -161,11 +179,30 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
     }, [page, loadAttempt]);
 
     const updateGeneralConfig = async <K extends keyof GeneralConfig>(key: K, nextValue: GeneralConfig[K]) => {
+        const startRevision = liveConversionReadingAdjustmentSaveRef.current.draftRevision;
         const data = await saveConfigWithToast((config) => {
             config.general = config.general ?? { ...DEFAULT_GENERAL_CONFIG };
             config.general[key] = nextValue;
         });
-        if (data) setGeneralValue(normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>));
+        if (data && mountedRef.current) {
+            const normalizedGeneral = normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>);
+            const saveState = liveConversionReadingAdjustmentSaveRef.current;
+            saveState.lastSavedValue = normalizedGeneral.live_conversion_reading_vertical_adjustment;
+            setGeneralValue((current) => {
+                if (
+                    saveState.inFlightCount > 0
+                    || saveState.draftRevision !== startRevision
+                    || saveState.draftRevision !== saveState.savedRevision
+                ) {
+                    return {
+                        ...normalizedGeneral,
+                        live_conversion_reading_vertical_adjustment:
+                            current.live_conversion_reading_vertical_adjustment,
+                    };
+                }
+                return normalizedGeneral;
+            });
+        }
     };
     const updateDictionaryConfig = async (key: "english_dictionary" | "katakana_english_dictionary", value: boolean) => {
         if (dictionarySaving) return;
@@ -214,26 +251,43 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
             toast("学習履歴を削除できませんでした", { description: String(error) });
         }
     };
-    const flushLiveConversionReadingVerticalAdjustmentSave = async () => {
-        const saveState = liveConversionReadingAdjustmentSaveRef.current;
-        if (saveState.saving) return;
-        saveState.saving = true;
-        try {
-            while (saveState.pendingValue !== null) {
-                const nextValue = saveState.pendingValue;
-                saveState.pendingValue = null;
-                const data = await saveConfigWithToast((config) => {
-                    config.general = config.general ?? { ...DEFAULT_GENERAL_CONFIG };
-                    config.general.live_conversion_reading_vertical_adjustment = nextValue;
-                });
-                if (data && saveState.pendingValue === null) setGeneralValue(normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>));
-            }
-        } finally { saveState.saving = false; }
-        if (saveState.pendingValue !== null) void flushLiveConversionReadingVerticalAdjustmentSave();
-    };
     const updateLiveConversionReadingVerticalAdjustment = (nextValue: number) => {
-        liveConversionReadingAdjustmentSaveRef.current.pendingValue = clampLiveConversionReadingVerticalAdjustment(nextValue);
-        void flushLiveConversionReadingVerticalAdjustmentSave();
+        const clamped = clampLiveConversionReadingVerticalAdjustment(nextValue);
+        const saveState = liveConversionReadingAdjustmentSaveRef.current;
+        if (saveState.inFlightCount === 0 && saveState.lastSavedValue === clamped) {
+            saveState.savedRevision = saveState.draftRevision;
+            return;
+        }
+        const targetRevision = saveState.draftRevision;
+        saveState.inFlightCount += 1;
+        // Enqueue directly on the global serialized config queue so a remounted page
+        // calling getConfigAfterPendingUpdates() always observes this write in order.
+        void saveConfigWithToast((config) => {
+            config.general = config.general ?? { ...DEFAULT_GENERAL_CONFIG };
+            config.general.live_conversion_reading_vertical_adjustment = clamped;
+        }).then((data) => {
+            saveState.inFlightCount = Math.max(0, saveState.inFlightCount - 1);
+            if (data) {
+                const normalizedGeneral = normalizeGeneralConfig(data.general as Partial<GeneralConfig> & Record<string, unknown>);
+                saveState.lastSavedValue = normalizedGeneral.live_conversion_reading_vertical_adjustment;
+                if (mountedRef.current && saveState.inFlightCount === 0 && saveState.draftRevision === targetRevision) {
+                    saveState.savedRevision = targetRevision;
+                    setGeneralValue(normalizedGeneral);
+                }
+            } else if (
+                mountedRef.current
+                && saveState.inFlightCount === 0
+                && saveState.draftRevision === targetRevision
+                && saveState.lastSavedValue !== null
+            ) {
+                const restoredValue = saveState.lastSavedValue;
+                saveState.savedRevision = targetRevision;
+                setGeneralValue((current) => ({
+                    ...current,
+                    live_conversion_reading_vertical_adjustment: restoredValue,
+                }));
+            }
+        });
     };
 
     if (loadState !== "ready") return (
@@ -261,13 +315,14 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
                         <SettingsRow label="読み表示の高さ" description="スライダーを動かしながら実際の表示位置を確認できます。" htmlFor="reading-height">
                             <div data-reading-height-control="" className="w-full space-y-2.5">
                                 <ReadingHeightPreview value={generalValue.live_conversion_reading_vertical_adjustment} />
-                                <div className="flex items-center gap-2 text-xs">
-                                    <span className="text-muted-foreground">下</span>
+                                <div data-testid="reading-height-slider-row" className="flex min-h-6 items-center gap-2 text-xs">
+                                    <span className="shrink-0 text-muted-foreground">下</span>
                                     <input id="reading-height" type="range" min={LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MIN} max={LIVE_CONVERSION_READING_VERTICAL_ADJUSTMENT_MAX} step={1}
                                         value={generalValue.live_conversion_reading_vertical_adjustment} className="min-w-0 w-full accent-primary"
                                         aria-valuetext={`${generalValue.live_conversion_reading_vertical_adjustment}px`}
                                         onChange={(event) => {
                                             const nextValue = clampLiveConversionReadingVerticalAdjustment(event.currentTarget.value);
+                                            liveConversionReadingAdjustmentSaveRef.current.draftRevision += 1;
                                             setGeneralValue((current) => ({ ...current, live_conversion_reading_vertical_adjustment: nextValue }));
                                         }}
                                         onPointerUp={(event) => updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber)}
@@ -277,26 +332,26 @@ export const General = ({ page }: { page: "general" | "input" | "conversion" | "
                                             }
                                         }}
                                         onBlur={(event) => updateLiveConversionReadingVerticalAdjustment(event.currentTarget.valueAsNumber)} />
-                                    <span className="text-muted-foreground">上</span>
+                                    <span className="shrink-0 text-muted-foreground">上</span>
                                     <span className="w-11 shrink-0 text-right font-medium tabular-nums">
                                         {generalValue.live_conversion_reading_vertical_adjustment > 0 ? "+" : ""}
                                         {generalValue.live_conversion_reading_vertical_adjustment}px
                                     </span>
-                                    {generalValue.live_conversion_reading_vertical_adjustment !== DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment && (
-                                        <Button
-                                            type="button"
-                                            size="sm"
-                                            variant="ghost"
-                                            className="h-6 px-2 text-xs"
-                                            onClick={() => {
-                                                const defaultValue = DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment;
-                                                setGeneralValue((current) => ({ ...current, live_conversion_reading_vertical_adjustment: defaultValue }));
-                                                updateLiveConversionReadingVerticalAdjustment(defaultValue);
-                                            }}
-                                        >
-                                            既定に戻す
-                                        </Button>
-                                    )}
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="ghost"
+                                        className="h-6 shrink-0 px-2 text-xs"
+                                        disabled={generalValue.live_conversion_reading_vertical_adjustment === DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment}
+                                        onClick={() => {
+                                            const defaultValue = DEFAULT_GENERAL_CONFIG.live_conversion_reading_vertical_adjustment;
+                                            liveConversionReadingAdjustmentSaveRef.current.draftRevision += 1;
+                                            setGeneralValue((current) => ({ ...current, live_conversion_reading_vertical_adjustment: defaultValue }));
+                                            updateLiveConversionReadingVerticalAdjustment(defaultValue);
+                                        }}
+                                    >
+                                        既定に戻す
+                                    </Button>
                                 </div>
                             </div>
                         </SettingsRow>
