@@ -6,6 +6,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,80 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_vm_pool():
+    spec = importlib.util.spec_from_file_location('vm_pool', Path(__file__).with_name('vm_pool.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+vm_pool = _load_vm_pool()
+
+
+def default_config_path():
+    local = ROOT / '.local/vm.json'
+    if local.exists():
+        return str(local)
+    try:
+        common = subprocess.check_output(
+            ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            cwd=ROOT, text=True, stderr=subprocess.DEVNULL, timeout=5,
+        ).strip()
+        if common:
+            candidate = Path(common).parent / '.local/vm.json'
+            if candidate.exists():
+                return str(candidate)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return str(local)
+
+
+def load_config_topology(config, active_profile=None, vbox_runner=None):
+    template_uuids = []
+    static_ports = []
+    try:
+        data = json.loads(Path(config).read_text())
+    except (OSError, ValueError) as error:
+        raise VmError(f'Failed to read VM config topology from {config}: {error}', 'blocked') from error
+    if not isinstance(data, dict):
+        raise VmError(f'Invalid VM config topology in {config}: expected JSON object', 'blocked')
+    defaults = data.get('defaults', {})
+    if not isinstance(defaults, dict):
+        raise VmError(f'Invalid VM config defaults in {config}', 'blocked')
+    profiles = data.get('profiles') or {}
+    if not isinstance(profiles, dict):
+        raise VmError(f'Invalid VM config profiles in {config}', 'blocked')
+    for name, entry in profiles.items():
+        if not isinstance(entry, dict):
+            raise VmError(f'Invalid profile entry {name!r} in {config}', 'blocked')
+        merged = {**defaults, **entry}
+        vm_id = merged.get('vm')
+        if not isinstance(vm_id, str) or not vm_id.strip():
+            raise VmError(f'Missing or invalid VM identifier in profile {name!r}', 'blocked')
+        template_uuids.append(vm_id)
+        port_val = merged.get('port')
+        if type(port_val) is not int or not 1 <= port_val <= 65535:
+            raise VmError(f'Missing or invalid SSH port in profile {name!r}: {port_val!r}', 'blocked')
+        static_ports.append(port_val)
+    if active_profile:
+        if active_profile.get('vm'):
+            template_uuids.append(active_profile['vm'])
+        if active_profile.get('port') is not None:
+            port_val = active_profile['port']
+            if type(port_val) is not int or not 1 <= port_val <= 65535:
+                raise VmError(f'Invalid SSH port in active profile: {port_val!r}', 'blocked')
+            static_ports.append(port_val)
+    resolved = set()
+    for raw_id in template_uuids:
+        if not raw_id:
+            continue
+        if vbox_runner is not None and not vm_pool.is_uuid_string(raw_id):
+            resolved.add(vm_pool.resolve_canonical_vm_uuid(vbox_runner, raw_id, error_cls=VmError))
+            continue
+        resolved.add(vm_pool.normalize_uuid(raw_id) or str(raw_id))
+    return sorted(resolved), sorted(set(static_ports))
 
 
 class VmError(RuntimeError):
@@ -119,6 +194,10 @@ class VM:
         self.resets = []
         self.evidence = []
         self.session_mode = 'verification'
+        self.known_hosts = profile.get('known_hosts')
+        self.expected_guest_uuid = profile.get('expected_guest_uuid')
+        self.vbox_lock_root = profile.get('vbox_lock_root')
+        self._destroyed = False
 
     def begin_operation(self, operation, **details):
         if self.reservation is not None:
@@ -137,6 +216,8 @@ class VM:
         value = {'pending': pending}
         state = self.state()['VMState']
         if state == 'running':
+            if self.expected_guest_uuid:
+                self.ready(seconds=min(int(self.p.get('query_timeout', 15)), 30))
             tasks = '$t=@(); '
             if pending and pending.get('task'):
                 tasks = (f"try {{ $t=@(Get-ScheduledTask -TaskName {ps_quote(pending['task'])} -ErrorAction Stop | "
@@ -253,8 +334,10 @@ class VM:
                           'blocked' if uncertain else 'failed', uncertain=uncertain)
         return proc
 
-    def vbox(self, *args):
-        return self.capture([self.p['vbox'], *args], timeout=20).stdout
+    def vbox(self, *args, timeout=20):
+        lock = vm_pool.vbox_ctl_lock(self.vbox_lock_root) if self.vbox_lock_root else contextlib.nullcontext()
+        with lock:
+            return self.capture([self.p['vbox'], *args], timeout=timeout).stdout
 
     def state(self):
         for attempt in range(3):
@@ -274,10 +357,13 @@ class VM:
         return {key: info.get(key) for key in ('VMState', 'UUID', 'CurrentSnapshotName', 'CurrentSnapshotUUID')}
 
     def ssh_args(self):
-        return ['ssh', '-i', self.p['key'], '-p', str(self.p['port']), '-o', 'BatchMode=yes',
-                 '-o', 'StrictHostKeyChecking=accept-new', '-o', f'ConnectTimeout={self.p.get("ssh_connect_timeout", 5)}',
-                '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-                f'{self.p["user"]}@{self.p["host"]}']
+        args = ['ssh', '-i', self.p['key'], '-p', str(self.p['port']), '-o', 'BatchMode=yes',
+                '-o', 'StrictHostKeyChecking=accept-new', '-o', f'ConnectTimeout={self.p.get("ssh_connect_timeout", 5)}',
+                '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2']
+        if self.known_hosts:
+            args.extend(['-o', f'UserKnownHostsFile={self.known_hosts}'])
+        args.append(f'{self.p["user"]}@{self.p["host"]}')
+        return args
 
     def ps_command(self, code):
         code = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false); " + code
@@ -292,16 +378,35 @@ class VM:
     def ready(self, seconds=90):
         end = time.monotonic() + seconds
         woke = False
+        probe_cmd = (
+            'powershell -NoProfile -NonInteractive -Command '
+            '"$u=(Get-CimInstance Win32_ComputerSystemProduct).UUID; Write-Output (\'VM_READY=\' + $u)"'
+            if self.expected_guest_uuid else
+            'powershell -NoProfile -NonInteractive -Command "Write-Output VM_READY"'
+        )
         while time.monotonic() < end:
             try:
                 # cmd.exe echo can work while the first PowerShell launch still
                 # stalls during cold boot. Probe the interpreter used by the
                 # following operations, within the same readiness deadline.
                 result = self.capture(
-                    self.ssh_args() + ['powershell -NoProfile -NonInteractive -Command "Write-Output VM_READY"'],
+                    self.ssh_args() + [probe_cmd],
                     timeout=min(self.p.get('query_timeout', 15), max(0.1, end-time.monotonic())), check=False)
-                if result.returncode == 0 and result.stdout.strip() == 'VM_READY':
-                    return
+                out = (result.stdout or '').strip()
+                if result.returncode == 0:
+                    if not self.expected_guest_uuid:
+                        if out == 'VM_READY':
+                            return
+                    elif out.startswith('VM_READY='):
+                        observed = out.split('=', 1)[1].strip()
+                        if observed:
+                            if not vm_pool.guest_uuid_matches(self.expected_guest_uuid, observed):
+                                raise VmError(
+                                    f'SSH port {self.p["port"]} reached unexpected guest UUID {observed} '
+                                    f'(expected {self.expected_guest_uuid}); refusing guest mutation',
+                                    'blocked',
+                                )
+                            return
             except VmError as error:
                 if not error.uncertain:
                     raise
@@ -353,6 +458,8 @@ class VM:
             return
         if state != 'running':
             raise VmError(f'Preserving shutdown requires running/poweroff, not {state}')
+        if self.expected_guest_uuid:
+            self.ready(seconds=min(int(self.p.get('query_timeout', 15)), 30))
         previous = json.loads(self.reservation.read_text()) if self.reservation is not None and self.reservation.exists() else None
         self.begin_operation('shutdown_current', previous_operation=previous)
         try:
@@ -472,6 +579,8 @@ class VM:
         argv = ['scp', '-i', self.p['key'], '-P', str(self.p['port']), '-o', 'BatchMode=yes',
                 '-o', 'StrictHostKeyChecking=accept-new', '-o', f'ConnectTimeout={self.p.get("ssh_connect_timeout", 5)}',
                 '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2']
+        if self.known_hosts:
+            argv.extend(['-o', f'UserKnownHostsFile={self.known_hosts}'])
         try:
             self.run(argv + ([endpoint, local] if download else [local, endpoint]),
                      timeout=timeout, idle_timeout=timeout)
@@ -481,6 +590,26 @@ class VM:
             raise
         else:
             completed()
+
+    def _capture_maintenance_session(self):
+        if self.session_mode != 'maintenance' or self.reservation is None or not self.reservation.exists():
+            return None
+        try:
+            raw_prev = self.reservation.read_bytes()
+            parsed_prev = json.loads(raw_prev.decode('utf-8'))
+            if parsed_prev.get('mode') == 'maintenance' and parsed_prev.get('operation') == 'session':
+                return raw_prev
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _restore_or_finish(self, previous_maint):
+        if previous_maint is not None and self.reservation is not None:
+            temporary = self.reservation.with_suffix('.tmp')
+            temporary.write_bytes(previous_maint)
+            temporary.replace(self.reservation)
+        else:
+            self.finish_operation()
 
     def script(self, source, arguments=None, interactive=False, timeout=120, hold_pending=False, prepared=None):
         token, normalized = prepared if prepared is not None else script_artifact(source, self.directory)
@@ -495,15 +624,16 @@ class VM:
                 "Add-Type 'using System.Runtime.InteropServices; public static class RunAwake { [DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint flags); }'; "
                 "if([RunAwake]::SetThreadExecutionState([uint32]2147483649) -eq 0){throw 'Sleep prevention failed'}; "
                 f"try {{ [Console]::Error.WriteLine('VM_SCRIPT_PHASE=run'); $global:LASTEXITCODE=0; & {ps_quote(remote)}{args}; $ok=$?; if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}; if(!$ok){{exit 1}} }} finally {{ [void][RunAwake]::SetThreadExecutionState([uint32]2147483648) }}")
+        previous_maint = self._capture_maintenance_session()
         self.begin_operation('script', remote_script=remote)
         try:
             output = self.ps(code, timeout=timeout)
         except VmError as error:
             if not error.uncertain:
-                self.finish_operation()
+                self._restore_or_finish(previous_maint)
             raise
         if not hold_pending:
-            self.finish_operation()
+            self._restore_or_finish(previous_maint)
         return output
 
     def interactive(self, remote, args, token, timeout):
@@ -518,6 +648,7 @@ class VM:
                     f"$_ | Out-File {ps_quote(output)} -Encoding UTF8 -Append; [IO.File]::WriteAllText({ps_quote(done)},'1') }} "
                    "finally { [void][TaskAwake]::SetThreadExecutionState([uint32]2147483648) }")
         encoded = base64.b64encode(content.encode('utf-8-sig')).decode()
+        previous_maint = self._capture_maintenance_session()
         self.begin_operation('interactive', task=token, remote_script=remote, output=output, done=done)
         try:
             self.ps(f"[IO.File]::WriteAllBytes({ps_quote(wrapper)},[Convert]::FromBase64String('{encoded}')); "
@@ -529,7 +660,7 @@ class VM:
             if error.uncertain:
                 raise
             self.remove_inactive_task(token)
-            self.finish_operation()
+            self._restore_or_finish(previous_maint)
             raise
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -537,7 +668,7 @@ class VM:
             if response.strip():
                 value = json.loads(response.lstrip('\ufeff'))
                 self.ps(f"Unregister-ScheduledTask -TaskName '{token}' -Confirm:$false", timeout=30)
-                self.finish_operation()
+                self._restore_or_finish(previous_maint)
                 if value['code'] != '0':
                     raise VmError(f'Interactive script failed; see {output} and {self.log}', 'failed')
                 return value['output']
@@ -686,15 +817,20 @@ def prepare_source(vm, directory, swift):
         cache = Path(os.environ.get('SWIFT_VENDOR_CACHE_DIR', ROOT / '.local/cache' / name))
         repo = os.environ.get('SWIFT_VENDOR_REPO_URL', 'https://github.com/batao9/' + name)
         revision = os.environ.get('SWIFT_VENDOR_REVISION', '06dea1a967c0ccde3177fcadbf0ff104f26ff0d4')
-        if not (cache / '.git').exists():
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            run('git', 'clone', '--no-checkout', '--', repo, cache)
-        else:
-            run('git', '-C', cache, 'fetch', '--tags', 'origin')
-        vendor = directory / name
-        # The pin can be reachable only from a remote-tracking branch in the cache.
-        run('git', 'init', vendor)
-        run('git', '-C', vendor, 'fetch', '--no-tags', '--', cache.resolve(), revision)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with (cache.parent / '.vendor-cache.lock').open('a+') as cache_lock:
+            fcntl.flock(cache_lock, fcntl.LOCK_EX)
+            try:
+                if not (cache / '.git').exists():
+                    run('git', 'clone', '--no-checkout', '--', repo, cache)
+                else:
+                    run('git', '-C', cache, 'fetch', '--tags', 'origin')
+                vendor = directory / name
+                # The pin can be reachable only from a remote-tracking branch in the cache.
+                run('git', 'init', vendor)
+                run('git', '-C', vendor, 'fetch', '--no-tags', '--', cache.resolve(), revision)
+            finally:
+                fcntl.flock(cache_lock, fcntl.LOCK_UN)
         run('git', '-C', vendor, 'checkout', '--detach', 'FETCH_HEAD')
         run('git', '-C', vendor, 'submodule', 'update', '--init', '--recursive')
         files['SwiftVendorTarPath'] = directory / 'vendor.tar.gz'
@@ -720,7 +856,7 @@ def source_job(vm, args, result):
     vm.job(args.command, params, timeout=14400 if args.command == 'build' else 7200)
     if args.command == 'build':
         slug = re.sub(r'[^A-Za-z0-9_.-]', '_', args.branch)
-        stem = ROOT / '.local/artifacts' / f"azookey-setup-{slug}-{params['BuildNumber']}"
+        stem = ROOT / '.local/artifacts' / f"azookey-setup-{slug}-{params['BuildNumber']}-{token[:6]}"
         for src, suffix in [('build-info.json', '.build-info.json'), ('azookey-setup.exe', '.exe')]:
             vm.transfer(params['ArtifactDir'] + '\\' + src, str(stem) + suffix, download=True, timeout=300)
         installer, identity, digest = installer_artifact(str(stem) + '.exe')
@@ -758,13 +894,23 @@ def installer_test(vm, args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', default=str(ROOT / '.local/vm.json'))
-    p.add_argument('--profile', required=True)
+    p.add_argument('--config', default=default_config_path())
+    p.add_argument('--profile', default=None)
+    p.add_argument('--exclusive', action='store_true', help='Require exclusive host execution (no parallel VMs); waits until other VMs finish')
+    p.add_argument('--allow-parallel', action='store_true', help='Override automatic benchmark exclusivity (never overrides maintenance or --exclusive)')
+    p.add_argument('--wait', type=int, default=None, help='Maximum seconds to wait for resources or exclusivity (0 = fail immediately)')
+    p.add_argument('--memory-mb', type=int, default=None, help='Override ephemeral clone RAM allocation in MiB')
+    p.add_argument('--cpus', type=int, default=None, help='Override ephemeral clone vCPU count')
     subs = p.add_subparsers(dest='command', required=True)
-    for name in ('status', 'reboot', 'doctor', 'prepare', 'handoff', 'diagnostics', 'operation-status', 'wake'):
+    for name in ('status', 'reboot', 'doctor', 'prepare', 'handoff', 'diagnostics', 'operation-status', 'wake', 'pool-status'):
         subs.add_parser(name)
+    gc_cmd = subs.add_parser('gc', help='Reclaim dead/orphaned ephemeral clones and inspect untracked VMs')
+    gc_cmd.add_argument('--include-sessions', action='store_true', help='Also reclaim open verification sessions')
+    gc_cmd.add_argument('--lease-id', default=None, help='Target a specific lease ID')
+    gc_cmd.add_argument('--workspace', default=None, help='Target leases belonging to a specific workspace path')
     reset = subs.add_parser('reset')
     reset.add_argument('--discard-session', action='store_true', help='Explicitly discard another workspace\'s idle session; active controller locks are never bypassed')
+    reset.add_argument('--lease-id', default=None, help='Target a specific ephemeral session lease ID when multiple sessions exist')
     stop = subs.add_parser('shutdown')
     stop.add_argument('--keep-current', action='store_true', help='Maintenance only: stop without restoring so a new baseline can be captured')
     resolve = subs.add_parser('resolve-operation', help='Explicitly release an inspected unresolved operation')
@@ -919,84 +1065,661 @@ def execute(vm, args, result):
         result['guest'] = vm.stage(args.installer, args.leave_running, prepared=getattr(args, 'installer_artifact', None))
 
 
+def _make_run_vbox_logger(directory, commands_list):
+    log_path = Path(directory) / 'commands.log'
+
+    def log_cb(argv, exit_code, output):
+        commands_list.append({'command': argv, 'exit_code': exit_code})
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps({'command': argv, 'exit_code': exit_code}, ensure_ascii=False) + '\n')
+            if output:
+                handle.write(output + '\n')
+
+    return log_cb
+
+
+def run_pool_status(args, lock_root, directory, result, commands_list):
+    data = json.loads(Path(args.config).read_text())
+    defaults = data.get('defaults', {})
+    profiles = data.get('profiles') or {}
+    vbox_exe = defaults.get('vbox')
+    if args.profile and args.profile in profiles:
+        vbox_exe = profiles[args.profile].get('vbox', vbox_exe)
+    elif not vbox_exe:
+        for entry in profiles.values():
+            if entry.get('vbox'):
+                vbox_exe = entry['vbox']
+                break
+    if not vbox_exe:
+        raise VmError('Missing vbox path in configuration')
+    vbox_exe = os.path.expandvars(os.path.expanduser(vbox_exe))
+    vbox_runner = vm_pool.make_vbox_runner(
+        vbox_exe, lock_root, logger=_make_run_vbox_logger(directory, commands_list), error_cls=VmError,
+    )
+    with vm_pool.scheduler_lock(lock_root):
+        ledger = vm_pool.load_ledger(lock_root)
+    leases_view = {}
+    for lid, lease in ledger['leases'].items():
+        item = dict(lease)
+        item['owner_alive'] = vm_pool.is_process_alive(lease.get('pid'), lease.get('pid_starttime'))
+        item['actual_disk_mb'] = vm_pool.directory_allocated_mb(lease.get('clone_dir_host'))
+        leases_view[lid] = item
+    queue_view = [
+        {**w, 'waiter_alive': vm_pool.is_process_alive(w.get('pid'), w.get('pid_starttime'))}
+        for w in ledger['exclusive_queue']
+    ]
+    tracked_uuids = [l.get('clone_uuid') for l in ledger['leases'].values()]
+    unmanaged_running = vm_pool.list_unmanaged_running_vms(vbox_runner, tracked_uuids)
+    all_vms = vm_pool.parse_vbox_vm_list(vbox_runner('list', 'vms', timeout=30))
+    tracked_set = {vm_pool.normalize_uuid(u) for u in tracked_uuids if u}
+    untracked_ephemeral = [
+        {'name': name, 'uuid': uid}
+        for name, uid in all_vms
+        if name.startswith(vm_pool.EPHEMERAL_PREFIX) and uid not in tracked_set
+    ]
+
+    # Pick a representative storage path for host resource probe.
+    storage_hint = defaults.get('ephemeral_base_folder')
+    if not storage_hint:
+        for name, entry in profiles.items():
+            merged = {**defaults, **entry}
+            if merged.get('ephemeral_base_folder'):
+                storage_hint = merged['ephemeral_base_folder']
+                break
+            if merged.get('vm'):
+                try:
+                    storage_hint = vm_pool.derive_ephemeral_base_folder(vbox_runner, merged['vm'])
+                    if storage_hint:
+                        break
+                except Exception:
+                    pass
+    host_probe = None
+    budgets = {}
+    try:
+        host_probe = vm_pool.probe_host_resources(vbox_exe, storage_hint or 'C:\\', error_cls=VmError)
+        _, static_ports = load_config_topology(args.config)
+        for name, entry in profiles.items():
+            merged = {**defaults, **entry}
+            if merged.get('ephemeral'):
+                s = vm_pool.resolve_ephemeral_settings(merged, error_cls=VmError)
+                b = vm_pool.evaluate_budget(
+                    host_probe, ledger,
+                    req_memory_mb=s['memory_mb'], req_cpus=s['cpus'], req_disk_mb=s['estimated_disk_mb'],
+                    min_free_ram_mb=s['min_free_ram_mb'], min_free_disk_mb=s['min_free_disk_mb'],
+                    max_total_vcpus=s['max_total_vcpus'], port_range=s['port_range'],
+                    static_ports=static_ports, host=merged.get('host', '127.0.0.1'),
+                )
+                budgets[name] = b
+    except Exception as err:
+        host_probe = {'error': str(err)}
+
+    serializable_probe = dict(host_probe) if isinstance(host_probe, dict) else host_probe
+    if isinstance(serializable_probe, dict) and isinstance(serializable_probe.get('listening_ports'), set):
+        serializable_probe['listening_ports_count'] = len(serializable_probe.pop('listening_ports'))
+
+    result['pool'] = {
+        'generation': ledger.get('generation', 0),
+        'host': serializable_probe,
+        'leases': leases_view,
+        'exclusive_queue': queue_view,
+        'unmanaged_running_vms': unmanaged_running,
+        'untracked_ephemeral_vms': untracked_ephemeral,
+        'budgets': budgets,
+    }
+
+
+def run_gc(args, lock_root, directory, result, commands_list):
+    data = json.loads(Path(args.config).read_text())
+    defaults = data.get('defaults', {})
+    profiles = data.get('profiles') or {}
+    vbox_exe = defaults.get('vbox')
+    if args.profile and args.profile in profiles:
+        vbox_exe = profiles[args.profile].get('vbox', vbox_exe)
+    elif not vbox_exe:
+        for entry in profiles.values():
+            if entry.get('vbox'):
+                vbox_exe = entry['vbox']
+                break
+    if not vbox_exe:
+        raise VmError('Missing vbox path in configuration')
+    vbox_exe = os.path.expandvars(os.path.expanduser(vbox_exe))
+    vbox_runner = vm_pool.make_vbox_runner(
+        vbox_exe, lock_root, logger=_make_run_vbox_logger(directory, commands_list), error_cls=VmError,
+    )
+    gc_report = vm_pool.collect_garbage(
+        vbox_runner, lock_root,
+        include_sessions=args.include_sessions,
+        target_lease_id=args.lease_id,
+        target_workspace=args.workspace,
+        delete_timeout=int(defaults.get('delete_timeout', vm_pool.DEFAULT_LIMITS['delete_timeout'])),
+        error_cls=VmError,
+    )
+    result['gc'] = gc_report
+    if gc_report['failed']:
+        raise VmError(f'GC failed to reclaim {len(gc_report["failed"])} lease(s)', 'failed')
+
+
+def run_single_vm_main(args, profile, directory, result, pre_acquired_reservation=None,
+                       vm_holder=None, require_maintenance_owner=None, expected_reservation_bytes=None):
+    vm = VM(profile, directory)
+    if vm_holder is not None:
+        vm_holder[0] = vm
+    if pre_acquired_reservation is not None:
+        lock = contextlib.nullcontext(pre_acquired_reservation)
+    else:
+        identity = {**profile, 'vm': vm.state()['UUID'] or profile['vm']}
+        lock = contextlib.nullcontext() if args.command == 'status' else ownership(
+            identity, Path.home() / '.cache/azookey-vm-locks',
+            allow_pending=args.command != 'detach-install-media')
+    with lock as reservation:
+        vm.reservation = reservation
+        result['before'] = vm.state()
+        result_path = directory / 'result.json'
+        result_path.write_text(json.dumps(result, indent=2))
+        cmd = args.command
+        managed = cmd in ('start', 'reboot', 'prepare', 'build', 'test', 'stage', 'install', 'installer-test', 'updater-test', 'exec', 'doctor', 'upload', 'download', 'handoff')
+        raw_reservation = reservation.read_bytes() if reservation is not None and reservation.exists() else None
+        pending = json.loads(raw_reservation.decode('utf-8')) if raw_reservation is not None else {}
+        if require_maintenance_owner is not None:
+            if pending.get('mode') != 'maintenance' or pending.get('workspace') != require_maintenance_owner:
+                raise VmError(
+                    'Maintenance reservation changed or ended before lock acquisition; retry the command',
+                    'blocked',
+                )
+        elif expected_reservation_bytes is not None:
+            if raw_reservation != expected_reservation_bytes or pending.get('mode') != 'maintenance':
+                raise VmError(
+                    'Foreign maintenance reservation ended or was replaced before lock acquisition; refusing template mutation',
+                    'blocked',
+                )
+        session = pending.get('operation') == 'session'
+        protected_maintenance = pending.get('mode') == 'maintenance'
+        if (session or protected_maintenance) and pending.get('workspace') != str(ROOT) and cmd not in ('status', 'operation-status', 'diagnostics', 'screenshot'):
+            if not (cmd == 'reset' and args.discard_session):
+                raise VmError('Another workspace owns this session; its owner must finish it, or explicitly reset --discard-session')
+        inspection_or_recovery = cmd in ('status', 'operation-status', 'diagnostics', 'screenshot', 'wake', 'resolve-operation', 'reset', 'restore', 'recover-poweroff')
+        if pending and not session and pending.get('mode') == 'maintenance' and not inspection_or_recovery:
+            raise VmError('Unresolved maintenance operation; inspect and resolve or explicitly reset before continuing')
+        if cmd == 'reboot' and not session:
+            raise VmError('Reboot requires an open verification or maintenance session')
+        preserve = cmd in ('start', 'shutdown') and args.keep_current
+        if (preserve or cmd == 'snapshot') and pending and not session:
+            raise VmError('Unresolved guest operation; reset or confirm resolution before preserving current state')
+        continuing = session and cmd in ('reboot', 'prepare', 'exec', 'doctor', 'upload', 'download', 'handoff')
+        if cmd == 'prepare' and pending.get('mode') != 'maintenance':
+            continuing = False
+        keep = cmd in ('start', 'reboot', 'prepare', 'upload') or (cmd in ('stage', 'install') and args.leave_running) or (continuing and cmd != 'handoff')
+        preserving_maint_recovery = protected_maintenance and cmd in ('shutdown', 'reset', 'restore', 'recover-poweroff', 'resolve-operation')
+        mode = 'maintenance' if cmd in ('prepare', 'snapshot') or preserve or preserving_maint_recovery else (pending.get('mode', 'verification') if continuing else 'verification')
+        vm.session_mode = mode
+        lifecycle = vm.clean_run(keep=keep, continuing=continuing or preserve or cmd in ('handoff', 'download'), mode=mode) if managed else contextlib.nullcontext()
+        with lifecycle:
+            execute(vm, args, result)
+        result['task_status'] = 'succeeded'
+        result['after'] = vm.state()
+    return vm
+
+
+def run_ephemeral_main(args, profile, settings, directory, result, commands_list, vm_holder=None):
+    lock_root = Path.home() / '.cache/azookey-vm-locks'
+    cmd = args.command
+    vbox_runner = vm_pool.make_vbox_runner(
+        profile['vbox'], lock_root, logger=_make_run_vbox_logger(directory, commands_list), error_cls=VmError,
+    )
+    # Resolve canonical template UUID once so name-based and UUID-based profiles share identical lock/reservation keys.
+    template_uuid = vm_pool.resolve_canonical_vm_uuid(vbox_runner, profile['vm'], error_cls=VmError)
+    profile = {**profile, 'vm': template_uuid}
+    all_template_uuids, static_ports = load_config_topology(args.config, profile, vbox_runner=vbox_runner)
+
+    # 1. Read-only status reports template + any open workspace session.
+    if cmd == 'status':
+        tpl_vm = VM({**profile, 'vbox_lock_root': str(lock_root)}, directory)
+        if vm_holder is not None:
+            vm_holder[0] = tpl_vm
+        result['before'] = tpl_vm.state()
+        result['after'] = result['before']
+        sessions = vm_pool.find_workspace_session(lock_root, str(ROOT), template_uuid)
+        if sessions:
+            lease = sessions[0]
+            clone_vm = VM({**profile, 'vm': lease['clone_uuid'], 'vbox_lock_root': str(lock_root)}, directory)
+            result['session'] = {'lease': lease, 'state': clone_vm.state()}
+        result['task_status'] = 'succeeded'
+        return tpl_vm
+
+    # 1b. Explicit --lease-id reset MUST be resolved before automatic maintenance or local-session routing.
+    explicit_lease_id = getattr(args, 'lease_id', None) if cmd == 'reset' else None
+    if explicit_lease_id is not None:
+        if not explicit_lease_id.strip():
+            raise VmError('--lease-id must be non-empty', 'failed')
+        with vm_pool.scheduler_lock(lock_root):
+            ledger_data = vm_pool.load_ledger(lock_root)
+            target_lease = dict(ledger_data['leases'].get(explicit_lease_id) or {})
+        if not target_lease:
+            raise VmError(f'No ephemeral lease found with --lease-id {explicit_lease_id}', 'failed')
+        if vm_pool.normalize_uuid(target_lease.get('template_vm')) != template_uuid:
+            raise VmError(
+                f'Lease {explicit_lease_id} does not belong to profile {args.profile}',
+                'failed',
+            )
+        if target_lease.get('workspace') != str(ROOT) and not args.discard_session:
+            raise VmError(
+                f'Lease {explicit_lease_id} belongs to another workspace ({target_lease.get("workspace")}); '
+                'pass --discard-session to explicitly discard it',
+                'blocked',
+            )
+        clone_lock = vm_pool.try_acquire_clone_lock(lock_root, target_lease['clone_uuid'])
+        if clone_lock is None:
+            raise VmError(f'Lease {explicit_lease_id} is currently locked by an active controller command', 'blocked')
+        try:
+            reclaim = vm_pool.destroy_clone(
+                vbox_runner, lock_root, target_lease, graceful=False,
+                delete_timeout=settings['delete_timeout'], error_cls=VmError,
+            )
+            (lock_root / (vm_pool.vm_hash(target_lease['clone_uuid']) + '.pending.json')).unlink(missing_ok=True)
+            result['lease'] = target_lease
+            result['reclamation'] = reclaim
+            result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+            result['task_status'] = 'succeeded'
+            return None
+        finally:
+            vm_pool.release_lock_handles([clone_lock])
+
+    # 2. Check for template maintenance operations or active template maintenance session.
+    tpl_reservation = lock_root / (vm_pool.vm_hash(template_uuid) + '.pending.json')
+    tpl_pending_bytes = None
+    tpl_pending = {}
+    try:
+        tpl_pending_bytes = tpl_reservation.read_bytes()
+    except FileNotFoundError:
+        tpl_pending_bytes = None
+    except OSError as error:
+        raise VmError(f'Unreadable template reservation {tpl_reservation}: {error}', 'blocked') from error
+    if tpl_pending_bytes is not None:
+        try:
+            tpl_pending = json.loads(tpl_pending_bytes.decode('utf-8'))
+        except ValueError as error:
+            raise VmError(f'Corrupt template reservation {tpl_reservation}: {error}', 'blocked') from error
+        if not isinstance(tpl_pending, dict):
+            raise VmError(f'Invalid template reservation {tpl_reservation}: expected JSON object', 'blocked')
+    preserve = cmd in ('start', 'shutdown') and bool(getattr(args, 'keep_current', False))
+    is_maint_cmd = cmd in vm_pool.MAINTENANCE_COMMANDS or preserve
+    tpl_maint_active = tpl_pending.get('mode') == 'maintenance'
+    is_maint_continuation = (
+        tpl_maint_active and tpl_pending.get('workspace') == str(ROOT) and
+        (cmd in vm_pool.SESSION_CONTINUATION_COMMANDS or cmd in ('prepare', 'snapshot', 'restore') or preserve)
+    )
+    is_foreign_maint_reset = (
+        tpl_maint_active and tpl_pending.get('workspace') != str(ROOT) and
+        cmd in ('reset', 'operation-status', 'diagnostics', 'screenshot')
+    )
+    if is_maint_cmd or is_maint_continuation or is_foreign_maint_reset:
+        if is_foreign_maint_reset and cmd == 'reset' and not args.discard_session:
+            raise VmError(
+                'Another workspace owns this template maintenance session; pass --discard-session to explicitly discard it',
+                'blocked',
+            )
+        result['scheduling'] = {'mode': 'exclusive', 'reason': 'maintenance', 'mandatory': True, 'target': 'template'}
+        maint_profile = {**profile, 'vbox_lock_root': str(lock_root)}
+        if is_maint_continuation and not (cmd == 'prepare' and tpl_pending.get('operation') != 'session'):
+            # Owner continuing an already-open maintenance session bypasses the writer queue to avoid self-deadlock,
+            # but MUST revalidate the maintenance reservation under the acquired template lock.
+            return run_single_vm_main(
+                args, maint_profile, directory, result,
+                vm_holder=vm_holder, require_maintenance_owner=str(ROOT),
+            )
+        foreign_expected = tpl_pending_bytes if (is_foreign_maint_reset and not is_maint_cmd) else None
+        with vm_pool.exclusive_maintenance_gate(
+            lock_root, vbox_runner, template_uuid, all_template_uuids,
+            str(ROOT), args.profile, settings['wait_timeout'],
+            allow_pending=(cmd != 'detach-install-media'),
+            expected_reservation_bytes=foreign_expected, error_cls=VmError,
+        ) as reservation:
+            return run_single_vm_main(
+                args, maint_profile, directory, result,
+                pre_acquired_reservation=reservation, vm_holder=vm_holder,
+                expected_reservation_bytes=foreign_expected,
+            )
+
+    # 3. Check for existing ephemeral session owned by this workspace.
+    sessions = vm_pool.find_workspace_session(lock_root, str(ROOT), template_uuid)
+    if len(sessions) > 1 and cmd in vm_pool.SESSION_CONTINUATION_COMMANDS:
+        choices = ', '.join(s['lease_id'] for s in sessions)
+        raise VmError(
+            f'Multiple open ephemeral sessions exist for workspace {ROOT} and profile {args.profile} ({choices}); '
+            'resolve with `reset --lease-id <id>` or `gc --include-sessions`',
+            'blocked',
+        )
+    if sessions and cmd in vm_pool.SESSION_CONTINUATION_COMMANDS:
+        lease = sessions[0]
+        if args.exclusive and lease.get('mode') != 'exclusive':
+            raise VmError(
+                'Cannot run --exclusive against an existing shared session; finish or handoff the session first',
+                'blocked',
+            )
+        clone_lock = vm_pool.try_acquire_clone_lock(lock_root, lease['clone_uuid'])
+        if clone_lock is None:
+            raise VmError('Another command is currently operating on this ephemeral session; wait for it to finish', 'blocked')
+        vm = None
+        try:
+            clone_profile = {
+                **profile,
+                'vm': lease['clone_uuid'],
+                'port': lease['port'],
+                'known_hosts': lease['known_hosts'],
+                'expected_guest_uuid': lease['clone_uuid'],
+                'vbox_lock_root': str(lock_root),
+            }
+            vm = VM(clone_profile, directory)
+            if vm_holder is not None:
+                vm_holder[0] = vm
+            vm.reservation = lock_root / (vm_pool.vm_hash(lease['clone_uuid']) + '.pending.json')
+            vm.session_mode = 'verification'
+            result['lease'] = lease
+            result['scheduling'] = {'mode': lease.get('mode', 'shared'), 'reason': 'session-continuation', 'mandatory': False}
+            result['before'] = vm.state()
+            (directory / 'result.json').write_text(json.dumps(result, indent=2))
+
+            clone_pending = {}
+            if vm.reservation.exists():
+                try:
+                    clone_pending = json.loads(vm.reservation.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    clone_pending = {'operation': 'unreadable'}
+            unresolved_clone_op = bool(clone_pending) and clone_pending.get('operation') != 'session'
+            inspection_or_recovery = cmd in (
+                'operation-status', 'resolve-operation', 'diagnostics', 'screenshot', 'wake',
+                'shutdown', 'reset', 'recover-poweroff',
+            )
+            if unresolved_clone_op and not inspection_or_recovery:
+                raise VmError(
+                    f'Unresolved guest operation ({clone_pending.get("operation")}) on ephemeral session {lease["lease_id"]}; '
+                    'inspect with operation-status, resolve with resolve-operation --reason, or discard with reset',
+                    'blocked',
+                )
+
+            if cmd in ('shutdown', 'reset', 'recover-poweroff'):
+                reclaim = vm_pool.destroy_clone(
+                    vbox_runner, lock_root, lease, graceful=(cmd == 'shutdown'),
+                    shutdown_timeout=int(profile.get('shutdown_timeout', 10)),
+                    delete_timeout=settings['delete_timeout'], error_cls=VmError,
+                )
+                vm.finish_operation()
+                vm._destroyed = True
+                result['reclamation'] = reclaim
+                result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+                result['task_status'] = 'succeeded'
+                return vm
+
+            if cmd == 'handoff':
+                try:
+                    execute(vm, args, result)
+                    result['after_guest'] = vm.state()
+                except BaseException as original:
+                    try:
+                        reclaim = vm_pool.destroy_clone(
+                            vbox_runner, lock_root, lease, graceful=False,
+                            delete_timeout=settings['delete_timeout'], error_cls=VmError,
+                        )
+                        vm.finish_operation()
+                        vm._destroyed = True
+                        result['reclamation'] = reclaim
+                        result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+                    except BaseException as recovery:
+                        raise VmError(f'{original}; ephemeral reclamation also failed: {recovery}', uncertain=True) from original
+                    raise
+                reclaim = vm_pool.destroy_clone(
+                    vbox_runner, lock_root, lease, graceful=True,
+                    shutdown_timeout=int(profile.get('shutdown_timeout', 10)),
+                    delete_timeout=settings['delete_timeout'], error_cls=VmError,
+                )
+                vm.finish_operation()
+                vm._destroyed = True
+                result['reclamation'] = reclaim
+                result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+                result['task_status'] = 'succeeded'
+                return vm
+
+            managed_continuation = cmd in ('exec', 'doctor', 'reboot', 'upload', 'download')
+            try:
+                execute(vm, args, result)
+            except BaseException as original:
+                if managed_continuation:
+                    try:
+                        reclaim = vm_pool.destroy_clone(
+                            vbox_runner, lock_root, lease, graceful=False,
+                            delete_timeout=settings['delete_timeout'], error_cls=VmError,
+                        )
+                        vm.finish_operation()
+                        vm._destroyed = True
+                        result['reclamation'] = reclaim
+                        result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+                    except BaseException as recovery:
+                        raise VmError(f'{original}; ephemeral reclamation also failed: {recovery}', uncertain=True) from original
+                raise
+            if cmd in ('reboot', 'resolve-operation') or not vm.reservation.exists():
+                vm.begin_operation('session', workspace=str(ROOT), mode='verification', lease_id=lease['lease_id'])
+            vm_pool.update_lease_state(lock_root, lease['lease_id'], state='session')
+            result['after'] = vm.state()
+            result['task_status'] = 'succeeded'
+            return vm
+        finally:
+            vm_pool.release_lock_handles([clone_lock])
+
+    # 4. Handle explicit foreign session discard via reset --discard-session.
+    if cmd == 'reset' and args.discard_session:
+        all_sessions = vm_pool.find_profile_sessions(lock_root, template_uuid)
+        if not all_sessions:
+            raise VmError('No matching ephemeral session found to discard', 'failed')
+        if len(all_sessions) > 1:
+            choices = ', '.join(f"{s['lease_id']} ({s.get('workspace')})" for s in all_sessions)
+            raise VmError(f'Multiple sessions exist for profile {args.profile}; specify --lease-id: {choices}', 'blocked')
+        lease = all_sessions[0]
+        clone_lock = vm_pool.try_acquire_clone_lock(lock_root, lease['clone_uuid'])
+        if clone_lock is None:
+            raise VmError('Target session is currently locked by an active controller command', 'blocked')
+        try:
+            reclaim = vm_pool.destroy_clone(
+                vbox_runner, lock_root, lease, graceful=False,
+                delete_timeout=settings['delete_timeout'], error_cls=VmError,
+            )
+            (lock_root / (vm_pool.vm_hash(lease['clone_uuid']) + '.pending.json')).unlink(missing_ok=True)
+            result['lease'] = lease
+            result['reclamation'] = reclaim
+            result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+            result['task_status'] = 'succeeded'
+            return None
+        finally:
+            vm_pool.release_lock_handles([clone_lock])
+
+    # 5. Commands that require an active session when none is open for this workspace.
+    if cmd in ('shutdown', 'reset', 'recover-poweroff', 'handoff', 'reboot',
+               'screenshot', 'wake', 'diagnostics', 'operation-status', 'resolve-operation'):
+        raise VmError(
+            f'No open ephemeral session for workspace {ROOT} and profile {args.profile}. '
+            'Use `gc` to reclaim orphaned clones or `reset --discard-session [--lease-id ...]` for another workspace.',
+            'failed',
+        )
+
+    # 6. Fresh ephemeral run (build, test, stage, install, installer-test, updater-test, start, standalone exec/doctor/upload/download).
+    mode, exclusive_reason, mandatory = vm_pool.classify_exclusivity(cmd, args, maintenance_active=False)
+    result['scheduling'] = {'mode': mode, 'reason': exclusive_reason, 'mandatory': mandatory}
+    keep = cmd in ('start', 'upload') or (cmd in ('stage', 'install') and bool(getattr(args, 'leave_running', False)))
+    base_folder = vm_pool.derive_ephemeral_base_folder(vbox_runner, template_uuid, settings['ephemeral_base_folder'])
+
+    lease, tpl_handles, clone_lock, budget = vm_pool.admit_ephemeral_lease(
+        lock_root=lock_root,
+        vbox_runner=vbox_runner,
+        profile_name=args.profile,
+        profile=profile,
+        settings=settings,
+        all_template_uuids=all_template_uuids,
+        static_ports=static_ports,
+        workspace=str(ROOT),
+        mode=mode,
+        exclusive_reason=exclusive_reason,
+        base_folder=base_folder,
+        wait_timeout=settings['wait_timeout'],
+        for_session=keep,
+        error_cls=VmError,
+    )
+    result['admission'] = budget
+    result['lease'] = dict(lease)
+    vm = None
+    reclaim_attempted = False
+    try:
+        clone_info = vm_pool.create_and_configure_clone(
+            vbox_runner, lease, clone_timeout=settings['clone_timeout'], error_cls=VmError,
+        )
+        updated = vm_pool.update_lease_state(
+            lock_root, lease['lease_id'],
+            state='active',
+            clone_dir_win=clone_info['clone_dir_win'],
+            clone_dir_host=clone_info['clone_dir_host'],
+        )
+        if updated:
+            lease = updated
+            result['lease'] = dict(lease)
+
+        clone_profile = {
+            **profile,
+            'vm': lease['clone_uuid'],
+            'port': lease['port'],
+            'known_hosts': lease['known_hosts'],
+            'expected_guest_uuid': lease['clone_uuid'],
+            'vbox_lock_root': str(lock_root),
+        }
+        vm = VM(clone_profile, directory)
+        if vm_holder is not None:
+            vm_holder[0] = vm
+        vm.reservation = lock_root / (vm_pool.vm_hash(lease['clone_uuid']) + '.pending.json')
+        vm.session_mode = 'verification'
+        result['before'] = vm.state()
+        (directory / 'result.json').write_text(json.dumps(result, indent=2))
+
+        execute(vm, args, result)
+        result['after_guest'] = vm.state()
+
+        if keep:
+            vm.begin_operation('session', workspace=str(ROOT), mode='verification', lease_id=lease['lease_id'])
+            vm_pool.update_lease_state(lock_root, lease['lease_id'], state='session')
+            result['after'] = result['after_guest']
+        else:
+            reclaim_attempted = True
+            reclaim = vm_pool.destroy_clone(
+                vbox_runner, lock_root, lease, graceful=True,
+                shutdown_timeout=int(profile.get('shutdown_timeout', 10)),
+                delete_timeout=settings['delete_timeout'], error_cls=VmError,
+            )
+            vm.finish_operation()
+            vm._destroyed = True
+            result['reclamation'] = reclaim
+            result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+        result['task_status'] = 'succeeded'
+        return vm
+    except BaseException as original:
+        if reclaim_attempted:
+            raise
+        try:
+            reclaim = vm_pool.destroy_clone(
+                vbox_runner, lock_root, lease, graceful=False,
+                delete_timeout=settings['delete_timeout'], error_cls=VmError,
+            )
+            if vm is not None:
+                vm.finish_operation()
+                vm._destroyed = True
+            else:
+                (lock_root / (vm_pool.vm_hash(lease['clone_uuid']) + '.pending.json')).unlink(missing_ok=True)
+            result['reclamation'] = reclaim
+            result['after'] = {'VMState': 'destroyed', 'registered': reclaim['registered'], 'directory_exists': reclaim['directory_exists']}
+        except BaseException as recovery:
+            raise VmError(f'{original}; ephemeral reclamation also failed: {recovery}', uncertain=True) from original
+        raise
+    finally:
+        vm_pool.release_lock_handles([clone_lock, *tpl_handles])
+
+
 def main():
     args = parser().parse_args()
     run_id = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
     directory = ROOT / '.local/logs/vm' / run_id
     result = {'task_status': 'running', 'profile': args.profile, 'operation': args.command, 'run_id': run_id}
-    vm = None
+    vm_holder = [None]
+    extra_commands = []
     try:
-        # Validate local inputs before acquiring or resetting the guest. Reuse
-        # the same identity/hash for transfer and installed-identity checks.
-        if args.command in ('build', 'test'):
-            args.parameters = source_parameters(args)
-        if args.command in ('stage', 'install', 'installer-test', 'updater-test'):
-            args.installer_artifact = installer_artifact(args.installer)
-        if args.command == 'updater-test':
-            args.base_artifact = installer_artifact(args.base) if args.base else args.installer_artifact
-        if args.command == 'installer-test':
-            if args.uninstall and args.case not in (None, 'SafeReinstall', 'LegacyNsisMigration', 'PreviousInnoMigration'):
-                raise VmError('Cannot uninstall after an expected failure or locked upgrade')
-            if ('PreviousInno' in (args.case or '')) != bool(args.previous):
-                raise VmError('Specify --previous exactly for PreviousInno cases')
-            if args.previous:
-                # Legacy Inno releases predate build-info.json.
-                with args.previous.open('rb') as stream:
-                    args.previous_artifact = args.previous.resolve(), None, hashlib.file_digest(stream, 'sha256').hexdigest()
-        if args.command == 'exec':
-            args.script_artifact = script_artifact(args.script, directory)
-        if args.command in ('upload', 'download'):
-            args.transfer_artifact = transfer_artifact(args.source, args.destination, args.command == 'download')
-        profile = load_profile(args.config, args.profile)
-        validate_command_profile(profile, args.command)
-        vm = VM(profile, directory)
-        identity = {**profile, 'vm': vm.state()['UUID'] or profile['vm']}
-        lock = contextlib.nullcontext() if args.command == 'status' else ownership(
-            identity, Path.home() / '.cache/azookey-vm-locks',
-            allow_pending=args.command != 'detach-install-media')
-        with lock as reservation:
-            vm.reservation = reservation
-            result['before'] = vm.state()
-            result_path = directory / 'result.json'
-            result_path.write_text(json.dumps(result, indent=2))
-            cmd = args.command
-            managed = cmd in ('start', 'reboot', 'prepare', 'build', 'test', 'stage', 'install', 'installer-test', 'updater-test', 'exec', 'doctor', 'upload', 'download', 'handoff')
-            pending = json.loads(reservation.read_text()) if reservation is not None and reservation.exists() else {}
-            session = pending.get('operation') == 'session'
-            protected_maintenance = pending.get('mode') == 'maintenance'
-            if (session or protected_maintenance) and pending.get('workspace') != str(ROOT) and cmd not in ('status', 'operation-status', 'diagnostics', 'screenshot'):
-                if not (cmd == 'reset' and args.discard_session):
-                    raise VmError('Another workspace owns this session; its owner must finish it, or explicitly reset --discard-session')
-            inspection_or_recovery = cmd in ('status', 'operation-status', 'diagnostics', 'screenshot', 'wake', 'resolve-operation', 'reset', 'restore', 'recover-poweroff')
-            if pending and not session and pending.get('mode') == 'maintenance' and not inspection_or_recovery:
-                raise VmError('Unresolved maintenance operation; inspect and resolve or explicitly reset before continuing')
-            if cmd == 'reboot' and not session:
-                raise VmError('Reboot requires an open verification or maintenance session')
-            preserve = cmd in ('start', 'shutdown') and args.keep_current
-            if (preserve or cmd == 'snapshot') and pending and not session:
-                raise VmError('Unresolved guest operation; reset or confirm resolution before preserving current state')
-            continuing = session and cmd in ('reboot', 'prepare', 'exec', 'doctor', 'upload', 'download', 'handoff')
-            if cmd == 'prepare' and pending.get('mode') != 'maintenance':
-                continuing = False
-            keep = cmd in ('start', 'reboot', 'prepare', 'upload') or (cmd in ('stage', 'install') and args.leave_running) or (continuing and cmd != 'handoff')
-            mode = 'maintenance' if cmd in ('prepare', 'snapshot') or preserve else (pending.get('mode', 'verification') if continuing else 'verification')
-            vm.session_mode = mode
-            lifecycle = vm.clean_run(keep=keep, continuing=continuing or preserve or cmd in ('handoff', 'download'), mode=mode) if managed else contextlib.nullcontext()
-            with lifecycle:
-                execute(vm, args, result)
+        if args.exclusive and args.allow_parallel:
+            raise VmError('Cannot combine --exclusive and --allow-parallel', 'failed')
+        if args.wait is not None and args.wait < 0:
+            raise VmError('--wait must be >= 0', 'failed')
+        if args.memory_mb is not None and args.memory_mb < 1024:
+            raise VmError('--memory-mb must be >= 1024', 'failed')
+        if args.cpus is not None and args.cpus < 1:
+            raise VmError('--cpus must be >= 1', 'failed')
+        if getattr(args, 'lease_id', None) is not None and not args.lease_id.strip():
+            raise VmError('--lease-id must be non-empty', 'failed')
+        if getattr(args, 'workspace', None) is not None and not args.workspace.strip():
+            raise VmError('--workspace must be non-empty', 'failed')
+
+        lock_root = Path.home() / '.cache/azookey-vm-locks'
+        if args.command == 'pool-status':
+            run_pool_status(args, lock_root, directory, result, extra_commands)
             result['task_status'] = 'succeeded'
-            result['after'] = vm.state()
+        elif args.command == 'gc':
+            run_gc(args, lock_root, directory, result, extra_commands)
+            result['task_status'] = 'succeeded'
+        else:
+            if not args.profile:
+                raise VmError('--profile is required for this command', 'failed')
+            # Validate local inputs before acquiring or resetting the guest. Reuse
+            # the same identity/hash for transfer and installed-identity checks.
+            if args.command in ('build', 'test'):
+                args.parameters = source_parameters(args)
+            if args.command in ('stage', 'install', 'installer-test', 'updater-test'):
+                args.installer_artifact = installer_artifact(args.installer)
+            if args.command == 'updater-test':
+                args.base_artifact = installer_artifact(args.base) if args.base else args.installer_artifact
+            if args.command == 'installer-test':
+                if args.uninstall and args.case not in (None, 'SafeReinstall', 'LegacyNsisMigration', 'PreviousInnoMigration'):
+                    raise VmError('Cannot uninstall after an expected failure or locked upgrade')
+                if ('PreviousInno' in (args.case or '')) != bool(args.previous):
+                    raise VmError('Specify --previous exactly for PreviousInno cases')
+                if args.previous:
+                    # Legacy Inno releases predate build-info.json.
+                    with args.previous.open('rb') as stream:
+                        args.previous_artifact = args.previous.resolve(), None, hashlib.file_digest(stream, 'sha256').hexdigest()
+            if args.command == 'exec':
+                args.script_artifact = script_artifact(args.script, directory)
+            if args.command in ('upload', 'download'):
+                args.transfer_artifact = transfer_artifact(args.source, args.destination, args.command == 'download')
+            profile = load_profile(args.config, args.profile)
+            validate_command_profile(profile, args.command)
+            ephemeral_settings = vm_pool.resolve_ephemeral_settings(profile, error_cls=VmError)
+            if args.memory_mb is not None:
+                ephemeral_settings['memory_mb'] = args.memory_mb
+            if args.cpus is not None:
+                ephemeral_settings['cpus'] = args.cpus
+            if args.wait is not None:
+                ephemeral_settings['wait_timeout'] = args.wait
+
+            if ephemeral_settings['ephemeral']:
+                run_ephemeral_main(args, profile, ephemeral_settings, directory, result, extra_commands, vm_holder=vm_holder)
+            else:
+                if getattr(args, 'lease_id', None) is not None:
+                    raise VmError('--lease-id is only valid for ephemeral profiles', 'failed')
+                run_single_vm_main(args, profile, directory, result, vm_holder=vm_holder)
     except (VmError, OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result['task_status'] = error.status if isinstance(error, VmError) else 'failed'
         result['error'] = str(error)
-        if vm:
+        vm = vm_holder[0]
+        if vm and not getattr(vm, '_destroyed', False) and 'after' not in result:
             try:
                 result['after'] = vm.state()
             except Exception:
                 result['after'] = {'VMState': 'unknown'}
+    vm = vm_holder[0]
     directory.mkdir(parents=True, exist_ok=True)
     result['log'] = str(directory / 'commands.log')
-    result['commands'] = vm.commands if vm else []
+    result['commands'] = extra_commands + (vm.commands if vm else [])
     result['resets'] = vm.resets if vm else []
     result['evidence'] = vm.evidence if vm else []
     (directory / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')

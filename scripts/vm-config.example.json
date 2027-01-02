@@ -9,10 +9,33 @@
     "query_timeout": 15,
     "shutdown_timeout": 10,
     "maintenance_shutdown_timeout": 120,
-    "idle_timeout": 120
+    "idle_timeout": 120,
+    "ephemeral": true,
+    "min_free_ram_mb": 10240,
+    "min_free_disk_mb": 25600,
+    "max_total_vcpus": 12,
+    "wait_timeout": 1800
   },
   "profiles": {
-    "build": {"role": "build", "vm": "<BUILD_VM_UUID>", "port": 2222, "snapshot": "<BUILD_SNAPSHOT_UUID>"},
-    "manual": {"role": "manual", "vm": "<MANUAL_VM_UUID>", "port": 2223, "snapshot": "<MANUAL_SNAPSHOT_UUID>"}
+    "build": {
+      "role": "build",
+      "vm": "<BUILD_VM_UUID>",
+      "port": 2222,
+      "snapshot": "<BUILD_SNAPSHOT_UUID>",
+      "memory_mb": 8192,
+      "cpus": 4,
+      "estimated_disk_mb": 18000,
+      "port_range": [2240, 2259]
+    },
+    "manual": {
+      "role": "manual",
+      "vm": "<MANUAL_VM_UUID>",
+      "port": 2223,
+      "snapshot": "<MANUAL_SNAPSHOT_UUID>",
+      "memory_mb": 6144,
+      "cpus": 3,
+      "estimated_disk_mb": 5000,
+      "port_range": [2260, 2279]
+    }
   }
 }
