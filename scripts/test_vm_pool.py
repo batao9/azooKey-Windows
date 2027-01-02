@@ -1593,6 +1593,53 @@ class VmPoolUnitTests(unittest.TestCase):
         self.assertFalse(report['directory_exists'])
         self.assertFalse(clone_dir.exists())
 
+    def test_explicit_exclusive_on_non_ephemeral_profile_blocks_while_ephemeral_lease_active(self):
+        my_pid, my_start = vm_pool.process_identity()
+        manual_uuid = '22222222-3333-4444-5555-666666666666'
+        non_eph_build = {k: v for k, v in self.base_profile.items() if k != 'ephemeral'}
+        non_eph_build['ephemeral'] = False
+        eph_manual = {**self.base_profile, 'role': 'manual', 'vm': manual_uuid, 'port': 2223, 'ephemeral': True}
+        cfg = self.root / '.local/vm.json'
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({'profiles': {'build': non_eph_build, 'manual': eph_manual}}))
+
+        with vm_pool.scheduler_lock(self.locks):
+            data = vm_pool.empty_ledger()
+            data['leases']['m-sess'] = {
+                'lease_id': 'm-sess', 'profile': 'manual', 'role': 'manual',
+                'template_vm': manual_uuid, 'clone_uuid': '77777777-2222-3333-4444-555555555555',
+                'clone_name': 'azookey-eph-manual-msess', 'port': 2260,
+                'memory_mb': 6144, 'cpus': 3, 'estimated_disk_mb': 5000,
+                'mode': 'shared', 'state': 'session',
+                'pid': my_pid, 'pid_starttime': my_start, 'workspace': '/other-ws',
+            }
+            vm_pool.save_ledger(self.locks, data)
+
+        # --exclusive on non-ephemeral build MUST block while manual clone session is open.
+        out = io.StringIO()
+        with patch.object(vm, 'ROOT', self.root), \
+                patch.object(vm.Path, 'home', return_value=self.root), \
+                patch.object(vm_pool, 'make_vbox_runner', return_value=Mock(return_value='')), \
+                patch.object(vm.VM, 'reset', side_effect=AssertionError('must not start while ephemeral session is open')), \
+                patch.object(vm.sys, 'argv', ['vm.py', '--config', str(cfg), '--profile', 'build', '--exclusive', '--wait', '0', 'doctor']), \
+                contextlib.redirect_stdout(out):
+            code = vm.main()
+        self.assertEqual(code, 1)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res['task_status'], 'blocked')
+        self.assertIn('active/session/orphaned lease', res['error'])
+        self.assertEqual(res['scheduling']['mode'], 'exclusive')
+
+        # --memory-mb / --cpus on non-ephemeral profile are rejected rather than silently ignored.
+        out_bad = io.StringIO()
+        with patch.object(vm, 'ROOT', self.root), \
+                patch.object(vm.Path, 'home', return_value=self.root), \
+                patch.object(vm.sys, 'argv', ['vm.py', '--config', str(cfg), '--profile', 'build', '--memory-mb', '4096', 'doctor']), \
+                contextlib.redirect_stdout(out_bad):
+            code_bad = vm.main()
+        self.assertEqual(code_bad, 1)
+        self.assertIn('only valid for ephemeral', json.loads(out_bad.getvalue())['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

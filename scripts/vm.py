@@ -1706,7 +1706,28 @@ def main():
             else:
                 if getattr(args, 'lease_id', None) is not None:
                     raise VmError('--lease-id is only valid for ephemeral profiles', 'failed')
-                run_single_vm_main(args, profile, directory, result, vm_holder=vm_holder)
+                if args.memory_mb is not None or args.cpus is not None:
+                    raise VmError('--memory-mb and --cpus are only valid for ephemeral profiles', 'failed')
+                if args.exclusive and args.command != 'status':
+                    vbox_runner = vm_pool.make_vbox_runner(
+                        profile['vbox'], lock_root, logger=_make_run_vbox_logger(directory, extra_commands), error_cls=VmError,
+                    )
+                    template_uuid = vm_pool.resolve_canonical_vm_uuid(vbox_runner, profile['vm'], error_cls=VmError)
+                    norm_profile = {**profile, 'vm': template_uuid, 'vbox_lock_root': str(lock_root)}
+                    all_template_uuids, _ = load_config_topology(args.config, norm_profile, vbox_runner=vbox_runner)
+                    result['scheduling'] = {'mode': 'exclusive', 'reason': 'explicit', 'mandatory': True, 'target': 'single-vm'}
+                    with vm_pool.exclusive_maintenance_gate(
+                        lock_root, vbox_runner, template_uuid, all_template_uuids,
+                        str(ROOT), args.profile, ephemeral_settings['wait_timeout'],
+                        allow_pending=(args.command != 'detach-install-media'),
+                        reason='explicit', error_cls=VmError,
+                    ) as reservation:
+                        run_single_vm_main(
+                            args, norm_profile, directory, result,
+                            pre_acquired_reservation=reservation, vm_holder=vm_holder,
+                        )
+                else:
+                    run_single_vm_main(args, profile, directory, result, vm_holder=vm_holder)
     except (VmError, OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result['task_status'] = error.status if isinstance(error, VmError) else 'failed'
         result['error'] = str(error)

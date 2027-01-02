@@ -1341,8 +1341,8 @@ def admit_ephemeral_lease(
 @contextlib.contextmanager
 def exclusive_maintenance_gate(lock_root, vbox_runner, target_template_uuid, all_template_uuids,
                                workspace, profile_name, wait_timeout, allow_pending=True,
-                               expected_reservation_bytes=None, error_cls=RuntimeError):
-    """Writer-preferred exclusive gate for template maintenance.
+                               expected_reservation_bytes=None, reason='maintenance', error_cls=RuntimeError):
+    """Writer-preferred host-wide exclusive gate for template maintenance or explicit --exclusive single-VM runs.
 
     Acquires all configured template locks in sorted order and yields the target reservation path.
     """
@@ -1363,7 +1363,7 @@ def exclusive_maintenance_gate(lock_root, vbox_runner, target_template_uuid, all
             'pid_starttime': my_start,
             'workspace': workspace,
             'profile': profile_name,
-            'reason': 'maintenance',
+            'reason': reason,
             'created_at': utc_now(),
         })
         save_ledger(lock_root, data)
