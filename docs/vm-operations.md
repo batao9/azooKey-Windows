@@ -16,7 +16,7 @@
 ## 設定と入口
 
 Python 3.11以降、OpenSSH、VirtualBox CLI を使う Linux/WSL ホスト用。
-`scripts/vm-config.example.json` を参考に **`.local/vm.json`** を作る。
+`scripts/vm-config.example.json` を参考に **`.local/vm.json`** を作る（別 git worktree で `ROOT/.local/vm.json` が無い場合は共通リポジトリルートの `.local/vm.json` を自動参照し、ログ・成果物は呼び出し元 worktree の `.local/` へ分離する）。
 鍵は秘密の内容ではなくパスを指定する。VM識別子は名前よりUUIDを推奨する。
 ホスト、ポート、Windowsユーザー、鍵、VBoxManageのパス、baseline名はこのローカルファイルだけに置く。
 `build` / `manual`は役割のprofile名で、VirtualBox上の表示名ではない。`vm`にUUIDを使えば、VM表示名の変更で公開scriptやprofile役割名を変更する必要はない。実際の表示名とsnapshot一覧・検証結果はローカルのinventory/reportに記録する。commandとprofile役割の適合はVM操作より前に確認し、実行不能な組み合わせでは既存セッションを変更しない。
@@ -82,6 +82,8 @@ python3 scripts/vm.py --profile manual updater-test <installer> --base <base-ins
 | 点検後の予約解除 | `resolve-operation --reason <確認根拠>` | 操作の終了を確認した後の明示的な解除。実行中の対象taskやbuild/install処理は拒否。interactive task以外のprocessは別途点検 |
 | 旧回復入口 | `recover-poweroff --reason <根拠>` | 即時リセットの互換入口。manual VMも対象 |
 | 導入メディアの保守 | `detach-install-media --controller <name> --port <n> [--device <n>]` | 電源offが前提。ISO/VISOだけを取り外し、ディスクは拒否 |
+| 並列プール状態確認 | `pool-status` | ホスト空きRAM/ディスク、稼働中エフェメラルリース、排他キュー、管理外稼働VM、未追跡VMを表示（`--profile`不要） |
+| 孤立クローン回収 | `gc [--include-sessions] [--lease-id <id>] [--workspace <path>]` | 終了済みPIDの非セッションリース・`orphaned`リースを停止・削除しディスクを解放。未追跡プレフィックスVMは報告のみで自動削除しない |
 
 `doctor`の成功は診断の実行成功であり、すべてのツールが揃っている意味ではない。`rust_ready` 等の結果を読む。手動VMにはビルドツールがない場合もある。
 
@@ -146,6 +148,24 @@ timeoutログには適用された上限・経過秒・取得済みの途中出�
 7. 最終的な両VMの電源状態、インストール識別子、snapshot UUID、未確認事項を報告する。
 
 これは保守として依頼された場合の手順であり、通常検証ごとにsnapshotを増やす理由にしない。
+
+## 並列実行（オンデマンド Linked Clone・リソース予算・排他制御）
+
+`.local/vm.json` の `defaults` または各プロファイルで `"ephemeral": true` を有効にすると、通常の使い捨て検証・ビルド・テスト・UIセッションは親VM（テンプレート）のベーススナップショットから一時 Linked Clone（`azookey-eph-<profile>-<id>`）を動的生成して実行する。`"ephemeral"` 未指定または `false` のプロファイルは従来の単一VM動作を維持する。
+
+- **リソース予算による自動並列（アドミッション制御）**：
+  - 既定の安全マージンはホスト空きRAM最低 10 GiB（`min_free_ram_mb: 10240`）、VM配置ボリューム空き容量最低 25 GiB（`min_free_disk_mb: 25600`）、稼働vCPU合計上限 `max_total_vcpus: 12`。
+  - 既定のクローン割り当ては `build`: 8192 MiB / 4 vCPU / 見積差分 18000 MiB（`port_range: [2240, 2259]`）、`manual`: 6144 MiB / 3 vCPU / 見積差分 5000 MiB（`port_range: [2260, 2279]`）。CLI の `--memory-mb` / `--cpus` で単発上書きもできる。
+  - ホスト空きRAM・ディスク空き容量・Windows側リスン中ポートをプローブし、未起動・稼働中リースの予約分（実測値で上限キャップした控除）を差し引いた実効余裕が足りる限り並列起動を許可する。不足時は `--wait <seconds>`（既定1800秒、`0` で即 `blocked`）まで待機する。プローブ失敗時は安全側（Fail-Closed）で新規起動を拒否する。
+  - 各クローンには事前割当の UUID とリース固有の `known_hosts` を付与し、SSH readiness 時にゲストの `Win32_ComputerSystemProduct.UUID` を照合してポート取り違えを防ぐ。
+- **終了時の確実なディスク解放と GC**：
+  - 通常終了・失敗・timeout・中断およびセッションの `handoff`/`shutdown`/`reset` で必ず `poweroff` → `unregistervm --delete` を実行し、VirtualBox登録の不在とクローンディレクトリの不在を独立確認してからリースを解除する。削除に失敗した場合は `state="orphaned"` として残しサイレントに忘れない。
+  - 起動時および `gc` コマンドで、死亡したコントローラーPIDの非セッションリースと `orphaned` リースを自動回収する。名前プレフィックスだけで台帳未登録のVMを自動削除しない（`untracked_ephemeral_vms` として報告のみ）。
+- **排他実行（`--exclusive`・ベンチマーク自動検出・親保守）**：
+  - `--exclusive` を指定すると Writer 優先の排他キューに入り、後続の新規共有起動をブロックしたうえで、稼働中リースおよび管理外稼働VM（`list runningvms`）が0台になるまで待ってから単独実行する。
+  - `test` で計測系フィルター（`zenzBackendABEvaluation`, `zenzModelEvaluation`, `rightContextEvaluation`, および `englishDictionaryResourceValidationAndDefaults` を除く `englishDictionary*`）を指定した場合は自動で `--exclusive` になる。自動ベンチマーク排他のみ `--allow-parallel` で上書きでき、明示 `--exclusive` や親保守は上書きできない。
+  - 親VMの保守（`prepare` / `start --keep-current` / `shutdown --keep-current` / `snapshot` / `restore` / `detach-install-media`）は排他ゲートと全テンプレートUUID排他ロックを通過してから親VMを直接操作する。既に開いている自ワークツリーのセッション／保守の継続コマンド（`exec` / `doctor` / `reboot` / `handoff` 等）は排他キュー待ちをバイパスしてデッドロックを防ぐ。
+  - 通常クローン実行中は親テンプレートの既存UUIDロックに共有ロック（`LOCK_SH`）を張るため、旧 `scripts/vm.py` の排他ロック（`LOCK_EX`）とも衝突せずに協調できる（ただしプロセス終了後に残る永続セッション中や外部の手動VirtualBox起動はOSロック外となるため、並列運用時は最新 `scripts/vm.py` を揃えて使う）。
 
 ## 検証
 
